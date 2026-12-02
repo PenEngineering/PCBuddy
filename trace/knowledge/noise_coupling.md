@@ -1,0 +1,34 @@
+# Noise coupling and shielding
+
+- **id** nc-cap-coupling: Reduce capacitive coupling by spacing traces apart, adding a shield or ground trace between them, routing close to a ground plane, and lowering impedance at susceptible nodes.
+  - why: a plane swallows fringing fields.
+  - source: AoE 3e ch.8 sect 8.16.1
+  - check: advice: separate high-impedance nodes from aggressors
+- **id** nc-magnetic: Minimise loop area; use twisted pairs; keep inductors shielded or toroidal near sensitive nodes.
+  - why: induced voltage scales with loop area.
+  - source: AoE 3e ch.8 sect 8.16.1
+  - check: signal and its return routed together
+- **id** nc-crosstalk-types: Remember inductive and capacitive crosstalk are of comparable size; far-end parts partially cancel and scale with slew rate, near-end parts add and give a pulse as wide as the round-trip time.
+  - why: guides spacing and termination choices.
+  - source: AoE 3e ch.8 sect 8.16.1
+  - check: advice
+- **id** nc-op-output-quiet: Prefer low impedance on susceptible nodes; op-amp outputs pick up less than inputs.
+  - why: lower impedance, lower induced voltage.
+  - source: AoE 3e ch.8 sect 8.16.1
+  - check: advice
+- **id** nc-rf-pickup: Keep leads short, avoid resonant loops, use ferrite beads, and put line filters and transient suppressors on the ac line (about 60 dB attenuation above a few hundred kHz).
+  - why: stray RF couples into inputs.
+  - source: AoE 3e ch.8 sect 8.16.1
+  - check: advice
+- **id** nc-ferrite-damp: Use lossy ferrite beads to damp unwanted wiring resonances.
+  - why: they reduce Q; they are not a cure-all.
+  - source: AoE 3e ch.5 sect 5.16.4
+  - check: advice
+- **id** nc-shield-cable: For unwanted interferers inside the signal bandwidth, use shielded cable and watch grounding paths.
+  - why: filtering cannot remove in-band noise.
+  - source: AoE 3e ch.5 sect 5.16.4
+  - check: advice
+- **id** nc-slow-edges: Slow down edges where timing allows, and clean noisy clocks with a gate; Schmitt inputs avoid multiple clocking.
+  - why: edge rate sets coupling and ringing.
+  - source: AoE 3e ch.10
+  - check: advice

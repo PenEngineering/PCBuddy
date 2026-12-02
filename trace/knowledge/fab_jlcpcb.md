@@ -1,0 +1,56 @@
+# JLCPCB fabrication limits
+
+- **id** jlc-trace-space-1oz: Minimum trace/space with 1 oz copper: 0.10/0.10 mm (4/4 mil) on 1-2 layer, 0.09/0.09 mm (3.5 mil) on multilayer (3 mil only in BGA fan-out).
+  - why: fab capability limit; margin recommended.
+  - exception: varies by copper: 2 oz 0.16 mm (1-2 layer) and 0.15 mm (multilayer); 2.5 oz 0.2; 3.5 oz 0.25; 4.5 oz 0.3.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities, (Trace and spacing table)
+  - check: min width >= 0.10 mm (2L) / 0.09 mm (4L+) and gap >= same; scale by copper weight.
+- **id** jlc-via-size: Minimum via drill/diameter 0.15/0.25 mm (preferred drill 0.2 mm); 0.1/0.2 mm only for boards <= 1 mm thick with ENIG/OSP and at extra cost; via diameter at least 0.1 mm over hole (0.15 preferred).
+  - why: capability limit.
+  - exception: 1-layer boards NPTH-style via 0.3/0.5 mm. A JLCPCB blog gives 0.3 mm minimum via hole for 1-2 layer (conflicts, treat 0.3 as safe for 2L).
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities, (Drilling and holes)
+  - check: advice
+- **id** jlc-annular-ring: Annular ring for PTH at least 0.20 mm general; 2-layer 1 oz recommended 0.25 mm (absolute min 0.18 mm); multilayer 1 oz recommended 0.20 mm (min 0.15 mm); 2 oz boards 0.254 mm or more.
+  - why: drill wander; breakout risk.
+  - exception: a JLCPCB blog lists 0.13 mm (2L) / 0.10 mm (4L+), conflicting with capabilities page; use the capabilities page.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities, (Annular ring)
+  - check: (pad_dia - drill)/2 >= 0.2 mm for PTH; via ring >= 0.15 mm on 4L.
+- **id** jlc-npth-min: Minimum non-plated hole 0.50 mm; NPTH pad ring at least 0.45 mm; recommended PTH 0.5 mm or more to avoid mask/tin plugging.
+  - why: capability limit.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities
+  - check: NPTH drill >= 0.5 mm.
+- **id** jlc-hole-spacing: Via hole-to-hole 0.2 mm; pad hole-to-hole 0.45 mm; PTH-to-track 0.28 mm minimum (0.35 recommended); NPTH-to-track 0.2 mm; via-to-track 0.2 mm.
+  - why: drill breakout and registration.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities, (Hole-to-hole section)
+  - check: min edge-to-edge hole gap per class; PTH to track >= 0.28 mm.
+- **id** jlc-slots: Plated slot minimum width 0.5 mm (2-layer) or 0.35 mm (multilayer); non-plated slot minimum 1.0 mm.
+  - why: router bit limits.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities
+  - check: slot width on Edge/hole shapes.
+- **id** jlc-mask-bridge: Solder mask bridge minimum 0.10 mm (green/red/yellow/blue/purple) or 0.13 mm (black/white) on 1 oz; 0.20 mm on 2 oz; mask opening to neighbouring trace at least 0.09 mm; mask expansion 1:1 (opening equals pad), ink at least 10 um.
+  - why: below the bridge the mask peels; fine-pitch pads may lose mask web.
+  - exception: varies by copper weight and mask color.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities, (Solder mask)
+  - check: pad-to-pad gap with mask margin: gap - 2*mask_margin >= 0.10 mm (else drop to mask-defined openings per gang).
+- **id** jlc-silk: Silkscreen line width at least 0.15 mm, text height at least 1.0 mm (40 mil), width:height about 1:6; keep silkscreen at least 0.15 mm from pads.
+  - why: legibility; silk on pads is clipped.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities, (Legend)
+  - check: text height >= 1.0 mm, stroke >= 0.15 mm, silk-to-pad >= 0.15 mm.
+- **id** jlc-edge-clearance: Copper to routed board edge at least 0.2 mm; V-cut copper clearance at least 0.4 mm (V-cuts 2 mm min apart, 3 mm recommended); mouse-bite non-bite edges 0.2 mm; routed edge tolerance +/-0.2 mm.
+  - why: routing tolerance exposes copper.
+  - exception: IPC-2221 guidance via a JLCPCB blog says 0.25 mm; use 0.3 mm to cover both.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities,; search summary
+  - check: copper-to-Edge.Cuts >= 0.3 mm (0.5 mm for V-cut panels).
+- **id** jlc-hole-tolerance: PTH size tolerance +0.13/-0.08 mm; hole position +/-0.075 mm.
+  - why: connector/pin fit.
+  - source: JLCPCB PCB Manufacturing and Assembly Capabilities
+  - check: advice
+- **id** jlc-via-in-pad: Via-in-pad (resin-filled, capped) is free on 6-20 layer boards; not supported on 1-2 layer; for 2/4 layer expect extra cost or unfilled open vias in pads that wick solder.
+  - why: open via in pad steals solder paste.
+  - source: JLCPCB design rules blog
+  - check: via center inside SMD pad on 2L/4L -> warn.
+- **id** jlc-4layer-stackup: The standard 4-layer stackup ("JLC04161H-7628" no-requirement option) is outer Cu 35 um, outer prepreg 7628 0.2104 mm, core 1.065 mm, inner Cu 15.2 um, total about 1.6 mm; other options use 3313 (0.0994), 1080 (0.0764), or 2116 (0.1164) prepreg.
+  - why: needed to compute impedance; thinner prepreg gives narrower 50 ohm traces.
+  - exception: option labels vs totals do not always sum; confirm before order.
+  - source: JLCPCB Impedance page (read 2026-12-02)
+  - check: advice, see stackup_impedance_diffpairs.md.

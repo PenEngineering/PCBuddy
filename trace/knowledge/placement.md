@@ -1,0 +1,26 @@
+# General placement and routing
+
+- **id** place-noisy-vs-sensitive: Separate switching regulators, inductors, motors and clocks from crystals, RF, ADC and USB pairs; do not route USB near switchers/mounting holes.
+  - why: coupling.
+  - source: TI SPRABT8A sec 2.1
+  - check: advice
+- **id** place-analog-ground: Do not split ground planes for analog/digital; tie analog, digital and PLL grounds to one low-impedance plane and place return vias next to signal vias.
+  - why: splits create return-path breaks.
+  - source: TI SPRABT8A sec 2.2, 2.7
+  - check: no GND zone splits.
+- **id** place-plane-overlap: Do not overlap power planes that are not referenced to each other (e.g. analog over digital power).
+  - why: capacitive coupling of noise.
+  - source: TI SPRABT8A sec 2.7
+  - check: advice.
+- **id** place-fill-unused: Fill unused top/bottom area with ground copper stitched to the ground plane through vias.
+  - why: shielding and lower EMI.
+  - source: TI SPRABT8A sec 2.7
+  - check: advice (but keep out of antenna keepouts).
+- **id** place-high-current-short: Keep high-current power traces short and wide; example: 3 A over 20 in 2 oz copper loses 0.14 V at 0.1 in width.
+  - why: IR drop.
+  - source: TI TPS25810-Q1 layout
+  - check: advice
+- **id** place-test-points: Do not put test points on high-speed pairs or CC lines; put test points on power rails and debug UART instead.
+  - why: stubs.
+  - source: TI SPRABT8A 2.6; TI TPS25810-Q1
+  - check: no TP pad on pair nets.

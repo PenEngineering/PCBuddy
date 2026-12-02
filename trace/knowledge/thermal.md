@@ -1,0 +1,76 @@
+# Thermal design, exposed pads and thermal vias
+
+- **id** th-chain: Model junction temperature as TJ = TA + (RthJC + RthCS + RthSA) * P and size copper to meet it.
+  - why: simple series thermal resistance.
+  - source: AoE 3e ch.9 sect 9.4
+  - check: computed TJ <= 100 C target for 50 C ambient (book example)
+- **id** th-max-tj: Stay well below the maximum junction temperature (150 C plastic, 200 C metal).
+  - why: life drops fast near the maximum.
+  - source: AoE 3e ch.9 sect 9.4
+  - check: advice: keep TJ margin
+- **id** th-smt-copper: A SOT-223, DPAK or D2PAK handles about 3 W on about 6 cm2 of copper; smaller packages about 0.5 W.
+  - why: heat spreads through the board copper.
+  - source: AoE 3e ch.9 sect 9.4
+  - check: copper pad area under tab >= 6 cm2 for 3 W regulators
+- **id** th-bare-copper: Leave heatsinking copper exposed where possible.
+  - why: solder mask over copper lowers effectiveness.
+  - source: AoE 3e ch.9 sect 9.4
+  - check: advice
+- **id** th-neighbours: Account for neighbouring heat sources, board stacking and orientation.
+  - why: they reduce effective dissipation.
+  - source: AoE 3e ch.9 sect 9.4
+  - check: advice
+- **id** th-orientation: Mount heatsink fins vertical or horizontal rather than fins up or down; penalties on RthSA: horizontal +20%, fins up +45%, fins down +70%.
+  - why: convection.
+  - source: AoE 3e ch.9 sect 9.4
+  - check: advice
+- **id** th-keep-cool: Keep hot parts away from heat-sensitive ones.
+  - why: a hot case shortens the life of other components; resistor self-heating adds offset.
+  - source: AoE 3e ch.9 sect 9.4; ch.5
+  - check: advice
+- **id** th-linear-dissipation: Estimate linear regulator dissipation as (Vin - Vout) * I and place it with copper to match.
+  - why: the whole drop becomes heat (LM317 at 4.7 W needs total RthJA <= 10.6 C/W in the example).
+  - source: AoE 3e ch.9 sect 9.4
+  - check: P = dV * I computed per regulator
+- **id** th-insulator: Include insulator thermal resistance (about 0.14 to 0.5 C/W) when electrically isolating a tab.
+  - why: adds to the chain.
+  - source: AoE 3e ch.9 sect 9.4
+  - check: advice
+- **id** th-airflow: Allow airflow; it lowers RthSA significantly.
+  - why: forced convection.
+  - source: AoE 3e ch.9 sect 9.4
+  - check: advice
+- **id** therm-ep-solder: Solder every exposed pad to a matching PCB thermal pad; do not leave it unsoldered.
+  - why: main heat path; also board-level reliability.
+  - source: TI SCBA017D QFN/SON PCB Attachment sec 2.4; TI TPS25810-Q1 layout
+  - check: thermal-pad footprint has copper pad and paste.
+- **id** therm-via-array: Under an exposed pad use a via array to an inner ground plane; TI guidance is about 0.3 mm vias or smaller on roughly 1.0 mm pitch (JEDEC JESD 51-5 uses 0.30 mm vias on 1.2 mm pitch).
+  - why: lowers junction-to-ambient resistance a lot.
+  - exception: smaller 0.2 mm (8 mil hole) is used by newer TI notes; follow the device datasheet figure first.
+  - source: TI SLUA271C; TI SLOA120; TI SCBA017D sec 2.4; TI SLVA959B
+  - check: via count = floor(pad_w/pitch)*floor(pad_h/pitch) with pitch 1.0-1.2 mm; drill >= 0.2 mm (JLC min).
+- **id** therm-via-solder-wick: Prevent solder loss into thermal vias: tent/cover the via bottoms with mask, use small vias, or use filled vias (via-in-pad free only on 6+ layer JLC).
+  - why: open vias wick paste away, giving voids/tilt.
+  - source: TI SLUA271C summary; JLCPCB blog
+  - check: vias in SMD pad on 2/4L boards have mask on back (tented) or are flagged.
+- **id** therm-paste-windows: Use a segmented (slotted/windowed) stencil on large exposed pads to limit floating and voids; leave room for outgassing; stencil 0.1016-0.125 mm for QFN.
+  - why: 100% paste on a large pad floats the package.
+  - source: TI SCBA017D sec 3.3
+  - check: advice
+- **id** therm-qfn-pad-extension: Extend QFN terminal pads 0.2-0.5 mm beyond the package edge and 0.05 mm toward centre; use maximum pad width at pitch below 0.65 mm.
+  - why: solder fillet and inspectability.
+  - source: TI SCBA017D sec 3.2
+  - check: pad length per IPC-7351 footprint; advice.
+- **id** therm-copper-area: Spread heat into large copper area on multiple layers (top pour, inner GND, bottom pour connected by vias); thermal performance scales with copper area, not just via count.
+  - why: board is the heat sink.
+  - source: TI SCBA017D fig. 13-16; TI TPS25810 layout
+  - check: advice.
+- **id** therm-gnd-via-regulator: Connect a regulator thermal pad to inner ground with multiple vias directly under it.
+  - why: rated power is only reached with it.
+  - source: TI TPS25810-Q1 layout
+  - check: advice
+- **id** therm-relief-power: Use direct (solid) connection on high-current and thermal pads; thermal relief spokes on small signal ground pads only if hand soldering matters.
+  - why: relief spokes limit current and heat transfer.
+  - exception: reflow-only assembly tolerates solid connection on small pads.
+  - source: general practice
+  - check: advice.

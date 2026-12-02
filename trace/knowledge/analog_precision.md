@@ -1,0 +1,46 @@
+# Analog precision layout
+
+- **id** ap-leakage-guard: Surround high-impedance input nodes with a guard ring driven to the same potential (summing junction or buffered input).
+  - why: PCB surface leakage (about 5 pA in one budget, far worse when damp) shunts pA-scale currents.
+  - source: AoE 3e ch.8 sect 8.12-8.13; ch.5 sect 5.5
+  - check: guard ring present around all inputs with source impedance > 10 Mohm
+- **id** ap-teflon-standoff: For nanoamp or smaller currents, mount the summing node on insulating standoffs instead of the board surface.
+  - why: board leakage and surface charge.
+  - source: AoE 3e ch.8 sect 8.11
+  - check: advice
+- **id** ap-thermocouple-symmetry: Lay out components and traces symmetrically and avoid thermal gradients, drafts and heat sources near precision inputs.
+  - why: dissimilar-metal junctions give Seebeck voltages (Cu-Cu below 0.3 uV/C; Sn-Pb solder about 5; Kovar about 42).
+  - source: AoE 3e ch.5 sect 5.11.4
+  - check: advice: power resistors and regulators not adjacent to input stage
+- **id** ap-cm-to-diff-capacitance: Keep capacitance of the two inputs of a differential path matched and low.
+  - why: capacitance unbalance converts common mode to differential, degrading CMRR (an 80 dB match at 1 MHz with 500 ohm needs about 0.03 pF matching).
+  - source: AoE 3e ch.5 sect 5.15.3
+  - check: differential pair traces equal length and same layer
+- **id** ap-guard-drive: Drive guards from a buffered common-mode replica, with a small series resistor.
+  - why: reduces effective cable capacitance and leakage.
+  - source: AoE 3e ch.5 sect 5.15.3
+  - check: advice
+- **id** ap-cap-dielectric: Use C0G/film in filters, integrators and low-distortion paths; avoid X7R there.
+  - why: high-K ceramics have strong voltage coefficients (swapping to X7R raised oscillator distortion about 100x) and dielectric absorption varies.
+  - source: AoE 3e ch.4 sect 4.x; ch.7
+  - check: signal-path capacitors in analog filters flagged if X5R/X7R
+- **id** ap-rf-rectification: Suppress RF at op-amp inputs with short leads, ferrite beads and input filtering.
+  - why: RF rectifies inside input stages, giving offsets; traces and cables can resonate.
+  - source: AoE 3e ch.5 sect 5.16.4; ch.8 sect 8.16.1
+  - check: advice: RC at input connector
+- **id** ap-cap-load-isolation: Put 25-100 ohm in series with an op-amp output driving a capacitive load such as a long cable (coax is about 100 pF/m).
+  - why: capacitive loads can make followers oscillate.
+  - source: AoE 3e ch.4 sect 4.x
+  - check: advice
+- **id** ap-small-parts: Prefer small SMT parts for high-frequency analog.
+  - why: less parasitic inductance (a 0603/SOT-23 board was 22% of the DIP area).
+  - source: AoE 3e ch.4
+  - check: advice
+- **id** ap-bias-path: Provide a DC bias return for every high-impedance input (resistor to ground or mid-supply).
+  - why: otherwise the amp saturates.
+  - source: AoE 3e ch.5 sect 5.16.7
+  - check: no input pin without a DC path
+- **id** ap-input-trace-short: Keep high-impedance input traces short and away from fast signals.
+  - why: capacitive pickup scales with impedance; outputs pick up less than inputs.
+  - source: AoE 3e ch.8 sect 8.16.1
+  - check: advice

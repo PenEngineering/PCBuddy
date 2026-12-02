@@ -1,0 +1,71 @@
+# USB and USB-C layout
+
+- **id** usb-diff-impedance: Route USB 2.0 D+/D- as a coupled pair with 90 ohm differential impedance (about 45 ohm per line), tolerance +/-10% target.
+  - why: cable spec is 90 ohm +/-15%; vendors ask for a tighter board target to leave margin.
+  - source: TI SPRABT8A sec 2.5; Espressif ESP32-S3 Hardware Design Guidelines sec 1.4.8
+  - check: stackup-derived Zdiff in [81, 99] ohm for nets USB_DP/USB_DM (needs impedance calculator).
+- **id** usb-length-match: Keep D+/D- length mismatch under 50 mil (1.27 mm) as a goal; never exceed 150 mil (3.8 mm).
+  - why: TI gives 100-150 mil as the maximum in USB layout notes; some TI hub datasheets use 50 mil.
+  - source: TI SPRABT8A sec 2.1 and 2.5
+  - check: abs(len(DP)-len(DM)) <= 1.27 mm warn, > 3.8 mm error.
+- **id** usb-short-route: Place the USB controller or SoC as close to the connector as practical and keep the pair as short as possible.
+  - why: 400 mV high-speed swing; long unshielded pairs pick up noise and degrade the eye.
+  - source: TI SPRABT8A sec 2.5
+  - check: advice: keep the pair as short as the placement allows
+- **id** usb-3w-spacing: Separate D+ from D- by about 3x trace width at most, and keep other signals at least 5x trace width away from the pair.
+  - why: limits crosstalk while keeping tight coupling.
+  - source: TI SPRABT8A sec 2.1
+  - check: clearance(pair, other signal net) >= 5*w on same layer.
+- **id** usb-continuous-ref: Run the pair over an unbroken ground plane on the adjacent layer; never cross plane splits or anti-etch.
+  - why: a broken return path creates impedance steps and radiating loops.
+  - source: TI SPRABT8A sec 2.1, 2.7; Espressif HDG 1.4.8
+  - check: no zone gap/keepout polygon under pair segments on the reference layer.
+- **id** usb-min-vias: Use as few vias and corners as possible on D+/D-; if a via is unavoidable use identical vias on both lines and add a ground return via pair at the transition.
+  - why: each via is an impedance discontinuity.
+  - source: TI SPRABT8A sec 2.1, 2.6; Espressif HDG 1.4.8
+  - check: via count on USB pair nets <= 2 (advice: 0 ideal); DP/DM via counts equal.
+- **id** usb-no-90deg: Turn corners with two 45 degree bends or an arc, not a single 90 degree bend.
+  - why: reduces reflections.
+  - source: TI SPRABT8A sec 2.1
+  - check: no angle < 135 degrees between consecutive pair segments.
+- **id** usb-no-stubs-testpoints: No stubs, test points, or branches to a second connector on D+/D-.
+  - why: stubs reflect; TI forbids test points on the pair.
+  - source: TI SPRABT8A sec 2.1, 2.5, 2.6
+  - check: DP/DM nets have exactly the expected pad set (connector, ESD, series R, IC); flag extra pads/TPs.
+- **id** usb-keep-away-noise: Keep the pair away from crystals, oscillators, switching regulators, inductors, mounting holes and RF antenna zones.
+  - why: coupling of noise into low-swing differential signals.
+  - source: TI SPRABT8A sec 2.1; Espressif HDG antenna keep-out section
+  - check: advice
+- **id** usb-series-footprints: Reserve series-resistor (22/33 ohm start) and capacitor-to-ground footprints on D+/D- close to the ESP32-S3 pins; caps default unpopulated.
+  - why: allows tuning of edge rate/EMI after bring-up.
+  - source: Espressif ESP32-S3 Schematic Checklist
+  - check: advice
+- **id** usb-no-termination: Do not add termination resistors or decoupling caps on the D+/D- pair for USB 2.0 full/high speed.
+  - why: termination is inside the PHY.
+  - source: TI SPRABT8A sec 2.5
+  - check: advice.
+- **id** usb-esd-at-connector: Put the USB ESD clamp and any common-mode choke at the connector, clamp nearest, with the pair running through the clamp pad (no stub).
+  - why: sends ESD current to the clamp before it reaches the IC.
+  - source: TI SPRABT8A sec 2.5; TI SLVA680A
+  - check: advice
+- **id** usb-shield-ferrite: Tie connector shell to a chassis ground island under the connector, and put a ferrite (10-50 ohm at 100 MHz) in the shield-to-ground link if EMI requires.
+  - why: shunts EMI/ESD at the connector before it couples to the cable.
+  - exception: single-point/chassis-less devices use RC from shield to GND.
+  - source: TI SPRABT8A sec 2.4
+  - check: advice.
+- **id** usb-c-cc-pulldown: On a USB-C device port place a 5.1 kohm pull-down on each of CC1 and CC2 (one per pin).
+  - why: advertises sink role/default current; USB-C spec.
+  - source: Espressif USB Type-C Hardware Guide
+  - check: nets CC1, CC2 each have R=5.1k to GND.
+- **id** usb-c-dp-dm-tie: On a USB-C receptacle for USB 2.0, short A6 with B6 (D+) and A7 with B7 (D-) at the connector with a very short stub.
+  - why: orientation-independent operation.
+  - source: Espressif USB Type-C Hardware Guide
+  - check: receptacle pins A6/B6 share net; A7/B7 share net.
+- **id** usb-c-cc-routing: Keep CC traces short (a few cm, under ~2 inch), without stubs/test points and with few vias, and keep CC1/CC2 similar length.
+  - why: protects CC signalling; TI controller layout notes.
+  - source: TI TPS25810-Q1 layout section
+  - check: len(CC1), len(CC2) < 50 mm.
+- **id** usb-c-vbus-cap: Put about 10 uF ceramic bulk capacitance near the receptacle on VBUS, with wide VBUS tracks via-ed to the plane promptly.
+  - why: hot-plug surge damping and low inductance.
+  - source: TI TPS25810-Q1 layout; TI SPRABT8A sec 2.4
+  - check: advice

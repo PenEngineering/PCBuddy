@@ -1,0 +1,43 @@
+# Decoupling and bypass
+
+- **id** dec-cap-per-ic: Place a 0.1 uF ceramic from V+ to ground at every IC, on the same side as the IC with the cap between the pin and its ground via; sharing one cap between two or three quiet ICs is acceptable.
+  - why: each IC draws fast current spikes that the supply wiring is too inductive to deliver.
+  - exception: slow, low-power parts spaced close together may share a cap.
+  - source: AoE 3e ch.12 sect 12.9.1
+  - check: advice: every IC power pin has its own cap, as close to the pin as the layout allows
+- **id** dec-wire-inductance: Budget about 5 nH per cm of trace; keep the cap loop (cap, pin, ground pin, back) as short as possible.
+  - why: 3.3 V swing into 25 pF in 2 ns is about 40 mA; 1 inch of wire gives roughly 0.2 V of bounce, and a switching octal buffer more than 1 V.
+  - source: AoE 3e ch.12 sect 12.9.1
+  - check: advice
+- **id** dec-bulk-electrolytic: Add a few 1-10 uF (electrolytic or tantalum) bulk caps in addition to the 0.01-0.1 uF ceramics.
+  - why: ceramics give low impedance at high frequency; bulk parts give charge storage and damp resonances.
+  - source: AoE 3e ch.9 sect 9.1; ch.12 sect 12.9.1
+  - check: advice: one bulk cap per board region / per supply entry
+- **id** dec-parallel-ceramic-resonance: Expect multiple parallel ceramics plus rail inductance to ring (about 5-20 MHz for bus wiring, tens to hundreds of MHz in RF work); include one lossy (higher ESR) cap to damp it.
+  - why: inductance between caps forms a parasitic tuned circuit; ESR supplies the damping.
+  - source: AoE 3e ch.12 fn 54; ch.8 sect 8.16.1
+  - check: advice: do not stack many identical low-ESR caps with long wiring between them
+- **id** dec-opamp-rails: Bypass the supply rails of every op-amp locally; one cap pair can serve neighbouring op-amps.
+  - why: unbypassed rails cause oscillation and signal pickup.
+  - source: AoE 3e ch.4 fn 7
+  - check: advice
+- **id** dec-lc-resonance-numbers: Treat 25 nH with 0.01 uF as a 10 MHz resonance (about 1.6 ohm reactance); damp with a parallel electrolytic of about 0.5 ohm ESR or more.
+  - why: low-Q LC resonance on the rail amplifies noise at that frequency.
+  - source: AoE 3e ch.4 fn 7
+  - check: advice
+- **id** dec-ground-plane-smt: Use SMT parts, multiple ground pins, and a ground plane or low-inductance ground (gridded ground on 2-layer boards) with thermal-relief vias for fast logic.
+  - why: fast CMOS ground bounce can reach 1-2 V with long ground wiring.
+  - source: AoE 3e ch.10 sect 10.8.3; ch.12 sect 12.9.1
+  - check: advice
+- **id** dec-no-faster-logic: Choose the slowest logic family that meets timing; synchronous bursts of outputs cause pattern-sensitive errors.
+  - why: edge rate sets transient current and ground bounce.
+  - source: AoE 3e ch.12 sect 12.9.1
+  - check: advice
+- **id** dec-unused-inputs: Tie unused CMOS inputs to a rail.
+  - why: floating inputs oscillate, draw current and inject noise.
+  - source: AoE 3e ch.10 sect 10.8.3
+  - check: no floating logic input pins in ERC
+- **id** dec-bypass-reference: Bypass any shared bias or reference node used by several op-amp stages.
+  - why: prevents signal coupling between stages through the bias line.
+  - source: AoE 3e ch.4 sect 4.3
+  - check: advice

@@ -1,0 +1,61 @@
+# Conductor current, clearance and creepage
+
+- **id** ipc-current-formula: Estimate conductor current with the IPC-2221 curve fit I = k * dT^0.44 * A^0.725, with I in amps, dT the allowed rise in C, A the cross-section in mil^2, k = 0.048 for external layers and 0.024 for internal layers.
+  - why: fast first-pass sizing; the constants are curve-fit values, not physics. Cross-section A = width_mil * oz * 1.378 mil.
+  - exception: the fit is a conservative curve fit valid within the range of the original charts; IPC-2152 gives better figures when a nearby plane is known.
+  - source: Qorvo PCB trace calculator ; Altium IPC-2221 calculator ; DigiKey trace width calculator
+  - check: I_load <= k * dT^0.44 * (w_mil*oz*1.378)^0.725 with dT = 10.
+- **id** ipc-width-inverse: To get the width for a target current use A = (I / (k * dT^0.44))^(1/0.725) mil^2, then width_mil = A / (oz * 1.378).
+  - why: the same formula rearranged.
+  - source: Qorvo calculator page above
+  - check: use directly in a trace-width tool.
+- **id** ipc-current-table-1oz: Results of the formula for 1 oz copper, dT = 10 C: 0.25 mm = 0.88 A external / 0.44 A internal; 0.5 mm = 1.45 / 0.72; 1.0 mm = 2.39 / 1.20; 2.0 mm = 3.95 / 1.98. For 2 oz the same current needs half the width (0.25 mm at 2 oz external equals 1.45 A like 0.5 mm at 1 oz).
+  - why: quick lookup values.
+  - exception: computed from the formula above, not a printed table. Internal layers need about 2.6 times the width of external layers for the same current (width factor 2^(1/0.725)).
+  - source: computed from the IPC-2221 constants above
+  - check: lookup by layer, copper weight and temperature rise
+- **id** ipc-2152-caveat: IPC-2221 (the older, polyimide-board based charts) tends to overestimate the width needed; IPC-2152 (2009) replaced the charts with measurements that include board thickness, thermal conductivity, distance to and area of a nearby plane, copper weight, and internal vs external position.
+  - why: a nearby copper plane spreads heat and lets the same trace carry more; internal traces run cooler than 2221 implied.
+  - exception: 2152 is given as charts, not one formula; its calculators assume traces more than about 1 inch apart and ignore heat sinks, convection and enclosure conduction; closely bunched traces run hotter. Jouppi's measurements suggest even 2152 can be conservative.
+  - source: Altium, Using an IPC-2152 calculator ; IPC-2152 table of contents
+  - check: advice: use 2221 as the conservative bound, 2152 tools only when a plane is known.
+- **id** ipc-derate-for-margin: Size power traces for at least 2x the load current (TI practice) and for 10 C rise or less on ordinary boards.
+  - why: tolerance on etch width, hot spots, ambient above 25 C, vias.
+  - source: TI TPS25810-Q1 layout section (2x full-load current); 10 C rise is a common default (practice)
+  - check: rated_current(w) >= 2 * I_load.
+- **id** ipc-via-current: Where a power net changes layers, use at least two vias; increase the count with current.
+  - why: a via barrel is much thinner than the trace and is the usual weak link.
+  - source: Espressif ESP32-S3 Hardware Design Guidelines, PCB layout (two or more vias for main power)
+  - check: at least 2 vias per layer change on power nets
+- **id** ipc-spacing-table-lowv: IPC-2221 Table 6-1 minimum spacing in mm between conductors, voltage as DC or peak AC (B1 internal; B2 external uncoated, sea level to 3050 m; B3 external uncoated above 3050 m; B4 external with permanent polymer coating; A6 component lead uncoated to 3050 m): 0-15 V: B1 0.05, B2 0.10, B3 0.10, B4 0.05, A6 0.13; 16-30 V: 0.05, 0.10, 0.10, 0.05, A6 0.25; 31-50 V: 0.10, 0.6, 0.6, 0.13, A6 0.4; 51-100 V: 0.10, 0.6, 1.5, 0.13, A6 0.5.
+  - why: arc and surface leakage avoidance.
+  - exception: 2221B figures. The B4 and later columns differ in 2221C (B4 0.075 at 0-30 V, 0.30 at 31-100 V; the coated column is solder-mask coated in C). B2 reads 0.6 in one source and 0.64 in the other (rounding). A6-A7 column letters vary by revision. Use B2 values for ordinary bare outer copper with solder mask only as a conservative case.
+  - source: San Francisco Circuits, IPC-2221B conductor spacing ; open-source IPC-2221C Table 6-1 transcription (pcb-toolkit, claims all cells checked)
+  - check: clearance(netA, netB) >= table(layer type, max voltage difference).
+- **id** ipc-spacing-table-highv: Continuing Table 6-1 in mm: 101-150 V: B1 0.2, B2 0.6 (0.64), B3 3.2, B4 0.4 (2221C: 0.8), A6 0.8; 151-170 V: 0.2, 1.25, 3.2, 0.4, 0.8; 171-250 V: 0.2, 1.25, 6.4, 0.4, 0.8; 251-300 V: 0.2, 1.25, 12.5, 0.4, 0.8; 301-500 V: 0.25, 2.5, 12.5, 0.8, 1.5.
+  - why: the dominant mains-range numbers (for example 230 V rms is about 325 V peak, so the 301-500 V row, 2.5 mm external uncoated).
+  - exception: use peak, not rms. Above 3050 m (B3) the spacing is several times larger.
+  - source: same two sources as above
+  - check: same lookup; for 325 V peak external uncoated sea level >= 2.5 mm.
+- **id** ipc-spacing-above-500v: Above 500 V add a per-volt amount to the 301-500 V value: B1 0.0025 mm/V, B2 0.005 mm/V, B3 0.025 mm/V, B4/A6 0.00305 mm/V (2221C A-column values differ slightly).
+  - why: spacing grows roughly linearly past the table.
+  - exception: example B2 at 580 V = 2.5 + 80*0.005 = 2.9 mm.
+  - source: same two sources
+  - check: spacing(V) = table(500) + (V - 500) * slope.
+- **id** ipc-spacing-vs-fab: The IPC table only sets an electrical lower bound; the real limit is the larger of it and the fab minimum (for example 0.09-0.10 mm at JLCPCB, see fab_jlcpcb_rules.md).
+  - why: low-voltage rows (0.05 mm) are below what can be built.
+  - source: JLCPCB capabilities
+  - check: clearance = max(IPC table, fab min, design default).
+- **id** ipc-clearance-vs-creepage: Clearance is the straight air gap between conductors; creepage is the shortest path along the insulating surface. Creepage is never less than clearance, and a milled slot raises creepage without changing air gap.
+  - why: surface tracking, humidity and dust shorten safe distance over time.
+  - source: Altium creepage and clearance article
+  - check: advice.
+- **id** ipc-creepage-factors: Required creepage depends on working voltage, material CTI group (FR-4 typically IIIa/IIIb, so poor), pollution degree (1 clean/sealed to 3 industrial) and altitude; IPC-2221 Table 6-1 does not cover it for mains, so use IEC 60664-1, IEC 62368-1 or IEC 61010-1.
+  - why: IPC spacing covers conductors in general, not safety isolation.
+  - exception: reinforced insulation is double the basic distance.
+  - source: Altium creepage article above; SF Circuits page above (EN 61010 mains, overvoltage category II: clearance 0.5 mm up to 150 V line-to-neutral, 1.5 mm for 150-300 V; reinforced = 2x basic; pollution degree 3 minimum clearance 0.8 mm)
+  - check: flag any net above 50 V peak; require explicit user safety standard before routing mains.
+- **id** ipc-copper-weight-inner: State copper weight when quoting widths: JLCPCB 4-layer inner copper is 15.2 um (about 0.5 oz) unless ordered thicker, so inner layers carry about 0.6x the 1 oz current at equal width (0.5^0.725 = 0.6).
+  - why: width tables are per ounce.
+  - source: JLCPCB impedance page (copper thicknesses); factor from formula
+  - check: use inner oz = 0.5 unless ordered otherwise.

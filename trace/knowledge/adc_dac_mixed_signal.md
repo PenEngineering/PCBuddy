@@ -1,0 +1,26 @@
+# ADC, DAC and mixed signal
+
+- **id** ms-separate-grounds-pins: Wire AGND and DGND pins of converters to their respective sections, joined as the datasheet says.
+  - why: digital return current must not flow in analog ground.
+  - source: AoE 3e ch.13 sect 13.8.4
+  - check: advice
+- **id** ms-buffer-digital: Buffer digital outputs of converters, or isolate them, so bus activity stays out of the analog path.
+  - why: digital edges inject noise.
+  - source: AoE 3e ch.13 sect 13.8.4
+  - check: advice
+- **id** ms-bypass-converter: Bypass liberally right at the converter.
+  - why: conversion draws pulsed current.
+  - source: AoE 3e ch.13 sect 13.8.4
+  - check: advice
+- **id** ms-no-read-critical: Do not read the output word during the critical conversion period; use BUSY.
+  - why: bus activity couples noise into the integrator.
+  - source: AoE 3e ch.13 sect 13.8.4
+  - check: firmware advice
+- **id** ms-isolate-serial: Isolate the serial port to the converter when ground noise is a concern.
+  - why: keeps digital hash and ground currents out of the analog section.
+  - source: AoE 3e ch.13
+  - check: advice
+- **id** ms-clock-jitter: Keep ADC clock jitter low (about 0.2 ps or less for 75-78 dB SNR on a fast 16-bit-class part).
+  - why: jitter limits SNR at high input frequency.
+  - source: AoE 3e ch.13
+  - check: clock routed away from digital noise, own clean supply

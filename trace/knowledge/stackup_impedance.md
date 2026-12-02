@@ -1,0 +1,46 @@
+# Stackup, impedance and differential pairs
+
+- **id** stack-4layer-order: For mixed digital/RF/USB boards use 4 layers: L1 signal+parts, L2 unbroken GND, L3 power (plus few signals), L4 signals/no parts.
+  - why: gives each outer signal an adjacent solid reference.
+  - source: Espressif ESP32-S3 HDG PCB Layout; TI SPRABT8A table 2-1
+  - check: L2 zone fill GND covers board; no routed signal tracks on L2.
+- **id** stack-2layer-fallback: On 2-layer boards keep the bottom layer a mostly complete GND plane under chip, RF and crystal, with minimal bottom traces and no parts.
+  - why: reference plane for RF/USB; USB spec guidance prefers 4 layers.
+  - source: Espressif HDG PCB Layout
+  - check: advice: the bottom layer is a near-complete ground plane under chip, RF and crystal
+- **id** stack-impedance-from-stackup: Compute trace width for 50 ohm single-ended and 90 ohm differential from the real fab stackup (prepreg thickness, Dk, copper), not a rule of thumb.
+  - why: JLC 4-layer outer prepreg varies 0.076 to 0.2104 mm by option; width changes 2-3x.
+  - source: JLCPCB Impedance page: Dk 7628 4.4, 3313 4.1, 1080 3.91, 2116 4.16, core 4.6, mask 3.8; outer Cu 0.035 mm
+  - check: advice, feed numbers to field solver.
+- **id** stack-ref-adjacent-gnd: Put the 50/90 ohm trace on the layer directly over a solid ground (not over power with splits).
+  - why: impedance is defined against that plane.
+  - source: Espressif HDG; TI SPRABT8A 2.1
+  - check: layer-adjacent copper under net is GND zone with no cutouts.
+- **id** pair-no-plane-crossing: Do not let a differential pair or clock cross a plane split or slot.
+  - why: return current detours.
+  - source: TI SPRABT8A 2.7
+  - check: no zone boundary under pair.
+- **id** pair-via-ground-return: When a pair or controlled line changes layers, add a ground return via next to each signal via.
+  - why: keeps return path continuous.
+  - source: Espressif HDG USB section
+  - check: advice
+- **id** pair-equal-length-parallel: Route pair as equal-length parallel traces; match inside the pair, not only overall; fix skew near the source of mismatch.
+  - why: skew converts differential to common mode.
+  - source: Espressif HDG USB; TI SPRABT8A
+  - check: intra-pair skew <= 1.27 mm (USB).
+- **id** pair-3w-isolation: Separate pairs from other signals by at least 3-5x trace width.
+  - why: crosstalk.
+  - source: TI SPRABT8A 2.1 (3W and 5x width)
+  - check: clearance >= 3w to 5w.
+- **id** single-50ohm-sdio: SDIO/RF-class single-ended lines 50 ohm +/-10%; SDIO CMD/DATA lengths within +/-50 mil (1.27 mm) of CLK, GPIO-to-host length ideally under 2000 mil (50.8 mm); no layer changes.
+  - why: setup/hold timing.
+  - source: Espressif HDG SDIO
+  - check: group length spread <= 1.27 mm of CLK; total <= 50.8 mm.
+- **id** psram-octal-match: Octal SPI flash/PSRAM lines are length-matched; keep series 0 ohm footprints near the chip and route on inner layer with ground copper/vias around CLK and data.
+  - why: timing at up to 80/120 MHz.
+  - source: Espressif HDG Flash and PSRAM
+  - check: advice
+- **id** bend-angle: Use 45 degree or arc bends on controlled and RF lines; Espressif uses 135 degree bends for RF.
+  - why: reduces discontinuity.
+  - source: TI SPRABT8A 2.1; Espressif HDG RF
+  - check: angle >= 135 degrees.

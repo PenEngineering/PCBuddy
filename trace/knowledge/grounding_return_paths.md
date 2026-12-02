@@ -1,0 +1,43 @@
+# Grounding and return paths
+
+- **id** gnd-plane: Use a solid ground plane on an inner layer; on 2-layer boards use a dense gridded ground.
+  - why: low inductance gives low ground bounce and compact current loops.
+  - source: AoE 3e ch.12 sect 12.9.1
+  - check: advice: ground plane continuous under all fast signals
+- **id** gnd-heavy-lines: Make power and ground traces wide.
+  - why: a 10 mil, 1 oz trace is about 53 mohm per inch, enough to produce visible IR error with amps or mA-level precision currents.
+  - source: AoE 3e ch.4 sect 4.8.2; ch.12
+  - check: advice
+- **id** gnd-separate-currents: Keep high-current load return paths away from the low-level input ground; join them only at the regulator or supply sense point.
+  - why: load current IR drops otherwise appear in series with small signals.
+  - exception: the single-point scheme is a guide, not a rule; first understand where the large currents actually flow.
+  - source: AoE 3e ch.8 sect 8.16.2
+  - check: no shared copper segment between power-stage return and sensitive reference ground
+- **id** gnd-rc-lowlevel-rail: Decouple a low-level analog rail from a noisy one with about 10 ohm and 10 uF, optionally followed by a zener or small regulator.
+  - why: a series RC filters supply noise at the input stage.
+  - source: AoE 3e ch.8 sect 8.16.2
+  - check: advice
+- **id** gnd-differential-between-boards: For small signals between boxes or boards, use a differential receiver, or a 10 ohm resistor plus bypass between local common and ground.
+  - why: separate grounds differ by 100 mV or more.
+  - source: AoE 3e ch.8 sect 8.16.2
+  - check: advice
+- **id** gnd-shield-termination: Terminate a cable shield to the case at both ends, or at one end plus a capacitor at the other.
+  - why: controls shield current and ground loops.
+  - source: AoE 3e ch.8 sect 8.16.2
+  - check: advice
+- **id** gnd-keep-critical-on-card: Keep timing-critical circuits on one board; between boards use a gate or differential receiver on each clock input.
+  - why: ground offsets and edge distortion between cards corrupt clocks.
+  - source: AoE 3e ch.12 sect 12.9.2
+  - check: advice
+- **id** gnd-ground-bounce-fix: Fix ground-current noise with ground plane plus bypass caps, not with series filtering.
+  - why: the noise is switching current through ground impedance.
+  - source: AoE 3e ch.12 sect 12.9.1
+  - check: advice
+- **id** gnd-kelvin-sense: Wire current-sense and voltage-sense with four-wire (Kelvin) connections taken directly at the resistor pads or at the load.
+  - why: for a 0.01 ohm shunt, 1 mohm of connection resistance is a 10% error.
+  - source: AoE 3e ch.4 sect 4.8.2; ch.5
+  - check: sense traces connect only at the shunt pads, routed as a pair
+- **id** gnd-ina-sense-ref: Connect instrumentation-amp SENSE and REF at the load; drive REF from a very low impedance (about 1e-6 times Rf).
+  - why: REF impedance adds directly into CMRR error.
+  - source: AoE 3e ch.5 sects 5.16.5-5.16.6
+  - check: advice

@@ -1,0 +1,58 @@
+# ESD and connector protection
+
+- **id** esd-tvs-near-connector: Place the TVS/ESD array as close to the connector (the ESD entry point) as design rules allow, and farther away place the protected IC.
+  - why: makes the inductance to the IC larger than the path into the TVS so surge current goes to the TVS.
+  - source: TI SLVA680A ESD Protection Layout Guide, sec 2.1
+  - check: advice
+- **id** esd-no-stub: Route the protected line directly onto the TVS pad (line runs connector -> TVS -> IC); no stub branch from the line to the TVS.
+  - why: stub inductance adds L2*dI/dt; 0.25 nH at an 8 kV strike adds roughly 10 V.
+  - source: TI SLVA680A sec 2.1
+  - check: TVS signal pad lies on the track path (no T-junction); stub length < 1 mm.
+- **id** esd-short-ground-path: Connect the TVS ground pad to a ground plane with a short, wide connection and a via adjacent to the pad; stitch to an adjacent ground layer (TI example uses 4 stitching vias).
+  - why: TVS-to-ground inductance dominates the clamped voltage.
+  - source: TI SLVA680A sec 2.4
+  - check: advice
+- **id** esd-avoid-vias-before-tvs: No vias between the connector and the TVS; if the layer must change, do it after the TVS pad.
+  - why: vias add inductance and let current bypass the TVS.
+  - source: TI SLVA680A sec 2.3
+  - check: zero vias on protected net between connector pad and TVS pad.
+- **id** esd-chassis-ground-near: Where a chassis screw or shield ground exists, connect it close to the TVS ground and connector shield.
+  - why: keeps ground shift at the protected IC small.
+  - source: TI SLVA680A sec 1
+  - check: advice.
+- **id** esd-via-geometry: Make ground vias for a TVS as large as the fab allows and place them on a solid plane without breaking it nearby.
+  - why: skin effect lowers inductance with more surface area.
+  - source: TI SLVA680A sec 2.4
+  - check: advice
+- **id** esd-main-power-entry: Put an ESD/TVS diode and a bulk cap of at least 10 uF at the main power entrance of the ESP32-S3 board.
+  - why: protects regulator and chip from hot-plug spikes.
+  - source: Espressif ESP32-S3 Hardware Design Guidelines
+  - check: advice
+- **id** esd-antenna: Add ESD protection on an external antenna connector if the RF port is exposed.
+  - why: exposed RF pins are ESD entry points.
+  - source: Espressif HDG schematic checklist (RF section)
+  - check: advice.
+- **id** esd-hot-plug-lowc: On fast lines such as USB, choose a low-capacitance clamp so the pair is not detuned, and put it in the signal path with the trace width unchanged.
+  - why: excess capacitance breaks eye and impedance.
+  - source: TI SPRABT8A sec 2.5; capacitance figure from general practice
+  - check: advice.
+- **id** esd-hbm: Design external protection for a human-body model of 100 pF through 1.5 kohm at 1-2.5 kV.
+  - why: unprotected chips fail; a 2.5 kV event is about 15 uJ at the clamp.
+  - source: AoE 3e ch.12 sect 12.1.5
+  - check: connector-facing pins have protection
+- **id** esd-series-clamp: Use a series resistor plus clamp diodes (external diodes handle more energy than on-chip ones).
+  - why: resistor limits current into the clamp.
+  - source: AoE 3e ch.12 sect 12.1.5
+  - check: advice
+- **id** esd-rc-schmitt: Use about 100 ns RC plus Schmitt input to filter spikes on slow inputs.
+  - why: absorbs transient and avoids false triggering.
+  - source: AoE 3e ch.12 sect 12.1.5
+  - check: advice
+- **id** esd-gate-resistor: Put about 1k in series with MOSFET gates driven from off-board; clamps downstream; never leave gates floating.
+  - why: limits fault current and prevents gate oxide damage.
+  - source: AoE 3e ch.3
+  - check: gate resistor present on off-board gate nets
+- **id** esd-parallel-fet: Give each paralleled FET its own gate resistor (few to tens of ohms); ferrite beads on gate or drain leads if needed.
+  - why: prevents parasitic switching oscillation.
+  - source: AoE 3e ch.3 fn 113
+  - check: one gate R per FET

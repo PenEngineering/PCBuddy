@@ -1,0 +1,59 @@
+# ESP32 and ESP32-S3 layout
+
+- **id** esp-power-width: Main 3.3 V traces at least 25 mil (0.64 mm); VDD3P3 feed at pin 2/3 at least 20 mil (0.51 mm); other power traces 10 mil (0.25 mm).
+  - why: supply drop and current peaks (RF TX).
+  - source: Espressif HDG PCB Layout, Power
+  - check: width of net +3V3 >= 0.64 mm.
+- **id** esp-supply-current: Provide a 3.3 V supply of at least 500 mA.
+  - why: Wi-Fi TX bursts.
+  - source: Espressif Schematic Checklist
+  - check: regulator rating >= 500 mA (advice: 1 A with USB host loads).
+- **id** esp-bulk-entry: Place 10 uF at the power entry and a 10 uF on each of the analog VDD3P3 pins (2 and 3), optionally 0.1/1 uF parallel, with an LC/CLC filter near those pins (0201 parts except the 10 uF).
+  - why: RF rail noise.
+  - source: Espressif HDG PCB Layout, Power; Schematic Checklist
+  - check: advice
+- **id** esp-decap-pins: Put 0.1 uF close to each digital supply pin (VDD3P3_CPU, VDD3P3_RTC); VDD_SPI wants 0.1 uF plus 1 uF; each decoupling cap gets its own ground via beside its ground pad.
+  - why: inductive loop minimisation.
+  - source: Espressif Schematic Checklist; HDG Power
+  - check: advice
+- **id** esp-epad-vias: Connect the chip ground pad to the GND plane with at least 9 vias on a square grid; for a module EPAD, soldering is optional but helps heat.
+  - why: ground and thermal path.
+  - source: Espressif HDG PCB Layout; ESP32-S3-WROOM-1 datasheet
+  - check: >= 9 vias in EPAD area for bare chip.
+- **id** esp-strapping: Strapping pins are GPIO0, GPIO3, GPIO45, GPIO46. GPIO0 gets a pull-up with no big capacitor (a large cap can force download boot); default GPIO46 low, GPIO45 low (VDD_SPI 3.3 V).
+  - why: boot mode and flash voltage.
+  - source: Espressif Schematic Checklist
+  - check: advice: no large capacitor on GPIO0; do not tie strapping pins to loads that drive them at reset
+- **id** esp-en-rc: CHIP_PU/EN uses 10 kohm pull-up and 1 uF to ground (RC delay); keep the trace short and never float it; low-pulse of at least 50 us resets.
+  - why: reliable power-up sequence.
+  - source: Espressif Schematic Checklist
+  - check: EN net has R=10k up, C=1uF.
+- **id** esp-uart0-series: 499 ohm series on U0TXD, placed near the chip and away from the crystal; keep U0TXD/U0RXD traces short and surrounded by ground.
+  - why: suppress harmonics near the radio.
+  - source: Espressif Schematic Checklist; HDG UART
+  - check: advice
+- **id** esp-rf-trace: RF trace is 50 ohm, constant width, short, no branches, no vias, dense ground vias both sides, over a solid ground; use 135 degree or arc bends and place 0201 CLC match close to the pin.
+  - why: RF loss and mismatch.
+  - source: Espressif HDG RF
+  - check: advice
+- **id** esp-rf-stub: A ground-pad stub of about 15 mil (0.38 mm) on the first chip-side shunt cap is used with 0201 match parts (100 ohm +/-10% over layer 3 ground reference); not needed with 0402 or larger.
+  - why: compensates RF match parasitics.
+  - source: Espressif HDG RF
+  - check: advice.
+- **id** esp-antenna-keepout: Place a module's PCB antenna beyond the board edge, with the feed point at the edge; if inside, cut the board away on both sides and below; never center the module with cutouts on four sides; keep at least 15 mm free of housing/other material around the antenna.
+  - why: board copper detunes PCB antenna.
+  - exception: ESP32-S3-WROOM-1U (connector) has no antenna keep-out.
+  - source: Espressif HDG 1.4.7; ESP32-S3-WROOM-1 datasheet
+  - check: no copper, tracks, or parts in the module antenna keep-out region; antenna side at board edge.
+- **id** esp-noisy-away: Keep crystals/high-speed clocks, USB, USB-UART chips and UART lines (including vias, headers) away from the antenna; ground-shield UART with copper and vias.
+  - why: harmonics coupling into RF.
+  - source: Espressif HDG RF
+  - check: advice
+- **id** esp-adc-filter: 0.1 uF cap from each ADC pin to ground; keep ADC pin below 1.4 V or above 2.0 V in the first 5 ms after CHIP_PU, else add power control.
+  - why: avoids boot interference.
+  - source: Espressif Schematic Checklist
+  - check: advice.
+- **id** esp-touch: Keep touch sensor traces thin and short, separated from ground by a small gap, with hatched ground nearby and a series resistor close to the chip; follow the Espressif touch sensor guide for exact figures.
+  - why: sensitivity; parasitic C.
+  - source: Espressif HDG Touch Sensor, Schematic Checklist
+  - check: advice.

@@ -1,0 +1,47 @@
+# Power supplies and regulators
+
+- **id** psu-ldo-cap-esr: Choose LDO output capacitors to the datasheet value and ESR window; read the ESR-vs-load-current stable-region plot.
+  - why: examples in the book: a 0.1 uF ceramic on an LP2950 gave no output, and 0.22 uF instead of 22 uF on an LM2940 oscillated.
+  - exception: 78xx parts may omit caps when the supply and load are bypassed close by; 79xx need larger ones.
+  - source: AoE 3e ch.9 sect 9.3.12; sect 9.3
+  - check: LDO output cap value >= datasheet minimum; ceramic ESR (5-10 mohm) checked against the stable range
+- **id** psu-layout-transient: Use compact SMT layout with low-inductance power and ground copper and ample SMT caps around regulators.
+  - why: in the book test a 6 A load step dip fell about 10x (40 mV to 4 mV) versus protoboard.
+  - source: AoE 3e ch.9 sect 9.3.12
+  - check: advice
+- **id** psu-onboard-regulator: Power low-voltage ICs from an on-board regulator, not from a long off-board lead.
+  - why: wiring drop and noise.
+  - source: AoE 3e ch.9 sect 9.3.12
+  - check: advice
+- **id** psu-input-tvs: Add a TVS at the input of any regulator fed from off-board power.
+  - why: automotive load dump can exceed 50 V and CMOS LDOs often have a 5.5 V max input.
+  - source: AoE 3e ch.9 sect 9.3.12 fn 24
+  - check: off-board supply connector has TVS in schematic
+- **id** psu-reverse-discharge-diode: Add a diode so output bypass caps cannot discharge backwards through the regulator when the input is shorted; likewise for an ADJ-pin cap.
+  - why: sudden capacitor discharge can destroy the regulator.
+  - source: AoE 3e ch.9 sect 9.3
+  - check: advice for large output caps or high Vout
+- **id** psu-switcher-keep-away: Keep switching regulators away from circuits needing noise of about 100 uV or less, or follow them with an LDO or LC filter.
+  - why: switchers produce 10-100 mVpp ripple at the switching frequency, plus common-mode and radiated noise.
+  - source: AoE 3e ch.9 sect 9.6
+  - check: advice: switcher inductor not adjacent to analog front end
+- **id** psu-noise-not-local: Do not assume a bypassed node is clean everywhere; switching noise is still seen several inches away.
+  - why: noise propagates through ground and radiation.
+  - source: AoE 3e ch.9 sect 9.6
+  - check: advice
+- **id** psu-bulk-quiet-supply: To quiet a low-level supply use an RC or capacitance multiplier.
+  - why: gives much lower ripple than the raw rail.
+  - source: AoE 3e ch.8 sect 8.16
+  - check: advice
+- **id** psu-input-caps-paralleled: Parallel several low-ESR/ESL caps on switcher inputs.
+  - why: input pulsed current needs low impedance.
+  - source: AoE 3e ch.9 sect 9.6
+  - check: advice
+- **id** psu-snubber: Add an RC (or RCD) snubber where transformer leakage inductance rings the switch node.
+  - why: leakage inductance causes a drain voltage spike.
+  - source: AoE 3e ch.9 sect 9.6
+  - check: advice
+- **id** psu-offline-filter: Make the mains-input filter attenuate the converter's parasitic ring frequency (for example 2.5 MHz); spread-spectrum only moves the peaks.
+  - why: emissions limits.
+  - source: AoE 3e ch.9 sect 9.6
+  - check: advice
