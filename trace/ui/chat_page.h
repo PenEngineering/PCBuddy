@@ -1,0 +1,391 @@
+/*
+ * This program source code file is part of Trace, a fork of KiCad.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef TRACE_CHAT_PAGE_H
+#define TRACE_CHAT_PAGE_H
+
+// The Trace panel's page: transcript, review bar and composer.  The string "/*VARS*/" in the style is
+// replaced with the theme colours before loading.  The page talks to C++ by navigating to
+// "trace:<action>?<argument>" (see TRACE_CHAT_VIEW); C++ calls its functions with RunScript.  The head,
+// the script and the @-mention popup are separate literals, each under 16 KB for MSVC, joined at load.
+
+inline const char* TRACE_CHAT_PAGE_HEAD = R"HTML(<!doctype html><meta charset="utf-8">
+<style>
+:root { /*VARS*/ --sans: "Inter", system-ui, "Segoe UI", sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+body { font: 13px/1.5 var(--sans); display: flex; flex-direction: column; }
+button { font: inherit; color: inherit; }
+.head { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.head b { flex: 1; font-weight: 600; }
+.ico { border: 0; background: none; border-radius: 4px; width: 24px; height: 24px; cursor: pointer; color: var(--muted); font-size: 16px; line-height: 1; }
+.ico:hover { background: var(--code); color: var(--fg); }
+#m { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 10px; display: flex; flex-direction: column; gap: 12px; }
+.empty { color: var(--muted); text-align: center; margin-top: 40px; }
+.me { background: var(--user); border-radius: 6px; padding: 8px 10px; overflow-wrap: anywhere; }
+.ai { overflow-wrap: anywhere; }
+.note { color: var(--muted); font-size: 12px; }
+.err { background: var(--bad-bg); border-radius: 6px; padding: 8px 10px; overflow-wrap: anywhere; }
+.h { font-weight: 600; margin: 6px 0 2px; }
+.li { padding-left: 10px; text-indent: -10px; }
+hr { border: 0; border-top: 1px solid var(--code); margin: 6px 0; }
+code { font-family: var(--mono); font-size: 12px; background: var(--code); padding: 1px 4px; border-radius: 3px; }
+.steps { border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.steps .h { padding: 5px 10px; color: var(--muted); background: var(--panel2); cursor: pointer; user-select: none; }
+.steps .h::before { content: "\25B8  "; }
+.steps.open .h::before { content: "\25BE  "; }
+.tool { display: none; gap: 8px; align-items: baseline; padding: 4px 10px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.steps.open .tool { display: flex; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); flex: none; }
+.dot.run { background: var(--accent); animation: pulse 1s infinite; }
+@keyframes pulse { 50% { opacity: .3; } }
+.ask { border: 1px solid var(--accent); border-radius: 6px; padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ask .d { flex-basis: 100%; font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.ask .btn { margin-right: 2px; }
+.restore { float: right; margin-left: 8px; }
+#ring { width: 18px; height: 18px; display: inline-block; }
+#ring[hidden] { display: none; }
+.btn { border: 1px solid var(--line); background: var(--panel2); border-radius: 4px; padding: 2px 10px; cursor: pointer; }
+.btn:hover { border-color: var(--accent); }
+.btn.pri { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.btn.sm { padding: 0 8px; font-size: 12px; }
+#chg { border-top: 1px solid var(--line); background: var(--panel2); padding: 6px 10px; }
+#chg .bar, .file { display: flex; align-items: center; gap: 6px; }
+#chg b { flex: 1; font-weight: 600; }
+#files { max-height: 130px; overflow-y: auto; margin-top: 4px; }
+.file { padding: 2px 0; font-size: 12px; }
+.file span { flex: 1; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#queue { padding: 0 10px 4px; }
+.qi { display: flex; align-items: center; gap: 6px; padding: 3px 8px; margin-top: 3px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel2); opacity: .8; }
+.qi span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#queue[hidden], #chg[hidden], #rev[hidden], #menu[hidden], #hl[hidden] { display: none; }
+#rev { padding: 4px 10px 0; text-align: right; }
+#stat { padding: 4px 12px 0; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+#stat[hidden] { display: none; }
+#stat i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: pulse 1s infinite; }
+.link { color: var(--accent); cursor: pointer; background: none; border: 0; padding: 0; font-size: 12px; }
+#comp { border-top: 1px solid var(--line); padding: 8px 10px 10px; position: relative; }
+#sel { display: inline-block; max-width: 100%; margin-bottom: 6px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--user); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sel[hidden] { display: none; }
+#box { border: 1px solid var(--line); border-radius: 6px; background: var(--panel2); padding: 8px 10px 6px; }
+#box:focus-within { border-color: var(--accent); }
+#in { width: 100%; border: 0; outline: 0; resize: none; background: none; color: var(--fg); font: inherit; min-height: 38px; max-height: 160px; display: block; }
+.row { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.pick { border: 1px solid var(--line); background: var(--bg); border-radius: 4px; padding: 1px 8px; font-size: 12px; cursor: pointer; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick::after { content: " \25BE"; color: var(--muted); font-size: 10px; }
+.pick:hover { border-color: var(--accent); }
+#send { margin-left: auto; width: 26px; height: 26px; border-radius: 50%; border: 0; background: var(--accent); color: var(--accent-fg); display: grid; place-items: center; cursor: pointer; flex: none; }
+#menu { position: absolute; left: 10px; bottom: 74px; width: 240px; border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
+#menu .it { padding: 4px 8px; border-radius: 4px; cursor: pointer; }
+#menu .it:hover { background: var(--code); }
+#menu .it.sel { background: var(--user); }
+#hl { position: fixed; top: 36px; left: 10px; right: 10px; max-height: 60vh; overflow: auto; border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.25); z-index: 5; }
+#hl .it { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 4px; cursor: pointer; }
+#hl .it:hover { background: var(--code); }
+#hl .it span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#hl .it small { display: block; color: var(--muted); font-size: 11.5px; }
+#hl .it.none { color: var(--muted); cursor: default; }
+#hl .x { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 15px; }
+#hl .x:hover { color: var(--bad); }
+#chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+#chips[hidden] { display: none; }
+.chip { position: relative; }
+.chip img, .th img { height: 44px; max-width: 80px; object-fit: cover; border-radius: 4px; border: 1px solid var(--line); display: block; }
+.chip button { position: absolute; top: -5px; right: -5px; width: 16px; height: 16px; padding: 0; border-radius: 50%; border: 0; background: var(--fg); color: var(--bg); font-size: 12px; line-height: 16px; cursor: pointer; }
+.th { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+#menu .it small { display: block; color: var(--muted); font-size: 11.5px; }
+</style>
+<div class="head"><b>Trace</b><span id="ring" title="" hidden></span><button class="ico" id="hist" title="Chat history"><svg width="15" height="15" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.5V8l2.5 1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button><button class="ico" id="new" title="New chat">+</button></div>
+<div id="hl" hidden></div>
+<div id="m"></div>
+<div id="chg" hidden><div class="bar"><b id="cn"></b><button class="btn sm" id="rej">Undo all</button><button class="btn sm pri" id="acc">Keep all</button></div><div id="files"></div></div>
+<div id="rev" hidden><button class="link" id="rv">Revert run</button></div>
+<div id="stat" hidden><i></i><span></span></div>
+<div id="comp">
+<div id="menu" hidden></div>
+<div id="sel" hidden></div>
+<div id="queue" hidden></div>
+<div id="box"><div id="chips" hidden></div><textarea id="in" rows="1" placeholder="Ask Trace to route, place or review"></textarea>
+<div class="row"><button class="pick" id="mode"></button><button class="pick" id="model"></button><button id="send" title="Send"></button></div></div>
+</div>
+)HTML";
+
+inline const char* TRACE_CHAT_PAGE_SCRIPT = R"HTML(<script>
+const box = document.getElementById('m'), $ = id => document.getElementById(id), inp = $('in');
+const IMG_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], MAX_BYTES = 5 * 1048576, MAX_SIDE = 1568, CHUNK = 32768;
+let imgs = [], sending = [], up = null, entries = [], open = false, expanded = new Set(), seq = 0, st = { running: false, review: false, changes: [], auto: false, restore: false, mode: 1, model: '' };
+const MODES = [['Plan', 'Reads and answers; changes nothing'], ['Manual', 'Edits wait for you to keep or undo'], ['Auto', 'Edits apply at once; revert the run if needed']];
+const SEND = '<svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 10V2M2.5 5.5 6 2l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const STOP = '<svg width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10" rx="1.5" fill="currentColor"/></svg>';
+const post = (a, arg) => { location.href = 'trace:' + a + '?' + encodeURIComponent(arg || '') + '&n=' + (++seq); };
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const inl = s => s.replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+// Headings, bullets and rules per line, then the inline marks; those rows are blocks so they take no <br>
+const fmt = s => esc(s).split('\n').map(l => {
+  let m = /^#{1,6}\s+(.*)$/.exec(l);
+  if (m) return '<div class="h">' + inl(m[1]) + '</div>';
+  m = /^\s*[-*]\s+(.*)$/.exec(l);
+  if (m) return '<div class="li">• ' + inl(m[1]) + '</div>';
+  return /^-{3,}$/.test(l.trim()) ? '<hr>' : inl(l) + '<br>';
+}).join('');
+// What the agent is doing, from the last thing it did; shown only while a run is going
+function status() {
+  const last = entries[entries.length - 1];
+  let t = 'Thinking';
+  if (last && last.k === 'text' && open) t = 'Writing';
+  else if (last && last.k === 'ask' && last.a === 0) t = 'Waiting for your approval';
+  else if (last && last.k === 'tool') {
+    const n = last.t;
+    t = /drc|erc/.test(n) ? 'Checking the design' : /route|track|via|zone/.test(n) ? 'Routing'
+      : /place|move|rotate|footprint/.test(n) ? 'Placing' : /^(get|list|find|read|lookup)/.test(n) ? 'Reading the design' : 'Working';
+  }
+  $('stat').hidden = !st.running; $('stat').lastChild.textContent = t + '\u2026';
+}
+function render(scroll) {
+  status();
+  let h = '', lastUser = -1;
+  entries.forEach((e, i) => { if (e.k === 'user') lastUser = i; });
+  if (!entries.length) h = '<div class="empty">Ask Trace to route, place or review.</div>';
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.k === 'tool') {
+      let j = i; while (j + 1 < entries.length && entries[j + 1].k === 'tool') j++;
+      const n = j - i + 1, o = expanded.has(i), live = st.running && j === entries.length - 1;
+      h += '<div class="steps' + (o ? ' open' : '') + '"><div class="h" data-i="' + i + '">' + (live ? 'Working, ' : 'Completed ') + n + (n === 1 ? ' step' : ' steps') + '</div>';
+      for (let t = i; t <= j; t++) h += '<div class="tool"><span class="dot' + (live && t === j ? ' run' : '') + '"></span>' + esc(entries[t].t) + '</div>';
+      h += '</div>'; i = j;
+    } else {
+      if (e.k === 'ask') {
+        const nl = e.t.indexOf('\n'), nm = nl < 0 ? e.t : e.t.slice(0, nl), dt = nl < 0 ? '' : e.t.slice(nl + 1);
+        h += e.a === 0 ? '<div class="ask"><span>Allow <code>' + esc(nm) + '</code>?</span><button class="btn sm pri" data-ask="1" data-i="' + i + '">Allow once</button><button class="btn sm" data-ask="0" data-i="' + i + '">Skip</button><div class="d">' + esc(dt) + '</div></div>'
+          : '<div class="note">' + (e.a === 1 ? 'Allowed ' : 'Skipped ') + esc(nm) + '</div>';
+      } else {
+        const rs = e.k === 'user' && i === lastUser && st.restore && !st.running ? '<button class="link restore" data-restore="1" title="Rewind the chat to before this message and undo its unreviewed changes">Restore</button>' : '';
+        const th = e.im ? '<div class="th">' + e.im.map(u => '<img src="' + u + '">').join('') + '</div>' : '';
+        h += '<div class="' + ({ user: 'me', text: 'ai', err: 'err', note: 'note' }[e.k]) + '">' + rs + fmt(e.t) + th + '</div>';
+      }
+    }
+  }
+  box.innerHTML = h;
+  if (scroll) box.scrollTop = box.scrollHeight;
+}
+box.addEventListener('click', ev => {
+  const q = ev.target.closest('[data-ask]');
+  if (q) { entries[+q.dataset.i].a = +q.dataset.ask ? 1 : 2; post(+q.dataset.ask ? 'allow' : 'skip'); render(false); return; }
+  if (ev.target.closest('[data-restore]')) { post('restore'); return; }
+  const h = ev.target.closest('.h'); if (!h) return;
+  const i = +h.dataset.i; expanded.has(i) ? expanded.delete(i) : expanded.add(i); render(false);
+});
+$('queue').addEventListener('click', ev => { const b = ev.target.closest('[data-q]'); if (b) post(b.dataset.q, b.dataset.i); });
+function add(k, t, im) {
+  if (k === 'end') { open = false; return; }
+  if (k === 'usage') { const p = t.split('/'); ring(+p[0], +p[1] || 0); return; }
+  if (k === 'ask') { entries.push({ k, t, a: 0 }); open = false; render(true); return; }
+  const last = entries[entries.length - 1];
+  if (k === 'text' && open && last && last.k === 'text') last.t += t;
+  else {
+    const e = { k, t };
+    if (k === 'user') { if (im && im.length) e.im = im; sending = []; }
+    entries.push(e); open = k === 'text';
+  }
+  render(true);
+}
+function ring(n, w) {
+  // w is what the provider reports; when it does not, guess by model family and step up if the count passes it
+  let WINDOW = w || (/deepseek|gemini/i.test(st.model || '') ? 1000000 : 200000);
+  while (n > WINDOW) WINDOW *= 2;
+  const f = Math.min(1, n / WINDOW), c = 2 * Math.PI * 7;
+  $('ring').hidden = false; $('ring').title = 'Context: about ' + Math.round(n / 1000) + 'k of ' + Math.round(WINDOW / 1000) + 'k tokens (' + (w ? 'from the provider' : 'estimated window') + ')';
+  $('ring').innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7" fill="none" stroke="var(--line)" stroke-width="2.5"/><circle cx="9" cy="9" r="7" fill="none" stroke="' + (f > .85 ? 'var(--bad)' : 'var(--accent)') + '" stroke-width="2.5" stroke-dasharray="' + (f * c) + ' ' + c + '" transform="rotate(-90 9 9)"/></svg>';
+}
+function restored() {
+  let i = entries.length - 1; while (i >= 0 && entries[i].k !== 'user') i--;
+  if (i < 0) return;
+  const t = entries[i].t; entries.length = i; expanded.clear(); open = false; render(true); setInput(t);
+}
+function selection(t) { $('sel').hidden = !t; $('sel').textContent = t ? 'Selected: ' + t : ''; }
+function clearAll() { entries = []; expanded.clear(); open = false; $('ring').hidden = true; $('hl').hidden = true; render(false); }
+function chats(list) {
+  $('hl').hidden = false;
+  $('hl').innerHTML = list.length ? list.map(c => '<div class="it" data-id="' + esc(c.id) + '"><span>' + esc(c.title) + '<small>' + new Date(c.when * 1000).toLocaleString() + '</small></span><button class="x" data-del="1" title="Delete chat">&times;</button></div>').join('') : '<div class="it none">No saved chats</div>';
+}
+$('hist').onclick = () => { if ($('hl').hidden) post('history'); else $('hl').hidden = true; };
+$('hl').onclick = e => {
+  const it = e.target.closest('.it'); if (!it || !it.dataset.id) return;
+  if (e.target.closest('[data-del]')) post('delete', it.dataset.id); else { $('hl').hidden = true; post('open', it.dataset.id); }
+};
+function setInput(t) {
+  // A send that could not start gives its pictures back too
+  if (sending.length) { imgs = sending.concat(imgs); sending = []; chips(); }
+  inp.value = t; grow(); sync(); inp.focus();
+}
+function grow() { inp.style.height = 'auto'; inp.style.height = Math.min(inp.scrollHeight, 160) + 'px'; }
+function sync() {
+  const stop = st.running && !inp.value.trim() && !imgs.length;
+  $('send').innerHTML = stop ? STOP : SEND; $('send').title = stop ? 'Stop' : (st.running ? 'Add to queue' : 'Send');
+}
+function setState(s) {
+  if (!s.running) entries.forEach(e => { if (e.k === 'ask' && e.a === 0) e.a = 2; });
+  st = s; const n = s.changes.length; $('chg').hidden = !(s.review && n > 0);
+  $('cn').textContent = n + (n === 1 ? ' change' : ' changes');
+  $('files').innerHTML = s.changes.map(c => '<div class="file"><span title="' + esc(c.t) + '">' + esc(c.t) + '</span><button class="btn sm" data-a="undo" data-id="' + c.id + '">Undo</button><button class="btn sm" data-a="keep" data-id="' + c.id + '">Keep</button></div>').join('');
+  $('rev').hidden = !(s.auto && !s.running);
+  const q = s.queue || []; $('queue').hidden = !q.length;
+  $('queue').innerHTML = q.map((t, i) => '<div class="qi"><span title="' + esc(t) + '">' + esc(t) + '</span><button class="btn sm" data-q="qsend" data-i="' + i + '" title="Stop the current run and send this now">Send now</button><button class="btn sm" data-q="qdel" data-i="' + i + '" title="Remove from queue">\u2715</button></div>').join('');
+  $('mode').textContent = MODES[s.mode][0]; $('model').textContent = s.model || 'Model';
+  sync(); render(false);
+}
+// The URL is too short for a picture, so each is sent in pieces, one per ack() from C++: "<type>|<F, N or C>|<base64>"
+function submit() {
+  const t = inp.value.trim();
+  if (!t && !imgs.length) { if (st.running) post('stop'); return; }
+  if (up) return;
+  sending = imgs; imgs = []; inp.value = ''; grow(); chips();
+  const q = [];
+  sending.forEach(x => { for (let o = 0, n = 0; o < x.d.length; o += CHUNK, n++) q.push(x.m + '|' + (q.length ? (n ? 'C' : 'N') : 'F') + '|' + x.d.slice(o, o + CHUNK)); });
+  up = { q, t }; ack();
+}
+function ack() {
+  if (!up) return;
+  if (up.q.length) { post('img', up.q.shift()); return; }
+  const t = up.t; up = null; post('send', t);
+}
+function chips() {
+  $('chips').hidden = !imgs.length; sync();
+  $('chips').innerHTML = imgs.map((x, i) => '<span class="chip"><img src="' + x.t + '"><button data-x="' + i + '" title="Remove">&times;</button></span>').join('');
+}
+// Keeps the picture if it is a supported type under 5 MB; one over MAX_SIDE is redrawn smaller
+function attach(f) {
+  if (!f || !IMG_TYPES.includes(f.type)) return;
+  if (f.size > MAX_BYTES) { add('err', (f.name || 'The image') + ' is over 5 MB'); return; }
+  const r = new FileReader();
+  r.onload = () => {
+    const im = new Image();
+    im.onerror = () => add('err', 'That image could not be read');
+    im.onload = () => {
+      const k = Math.min(1, MAX_SIDE / Math.max(im.naturalWidth, im.naturalHeight)), draw = (s, m) => {
+        const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.naturalWidth * s)); c.height = Math.max(1, Math.round(im.naturalHeight * s));
+        const g = c.getContext('2d'); g.fillStyle = '#fff'; if (m === 'image/jpeg') g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(im, 0, 0, c.width, c.height); return c.toDataURL(m, .85);
+      };
+      let m = f.type, u = r.result;
+      if (k < 1) { m = m === 'image/png' ? m : 'image/jpeg'; u = draw(k, m); }
+      imgs.push({ m, d: u.slice(u.indexOf(',') + 1), t: draw(Math.min(1, 64 / Math.max(im.naturalWidth, im.naturalHeight)), 'image/jpeg') });
+      chips();
+    };
+    im.src = r.result;
+  };
+  r.readAsDataURL(f);
+}
+inp.addEventListener('paste', e => {
+  const fs = [...(e.clipboardData ? e.clipboardData.items : [])].filter(i => i.kind === 'file' && i.type.startsWith('image/')).map(i => i.getAsFile());
+  if (fs.length) { e.preventDefault(); fs.forEach(attach); }
+});
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => { e.preventDefault(); [...e.dataTransfer.files].forEach(attach); });
+$('chips').onclick = e => { const b = e.target.closest('[data-x]'); if (b) { imgs.splice(+b.dataset.x, 1); chips(); } };
+inp.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } });
+inp.addEventListener('input', () => { grow(); sync(); });
+$('send').onclick = submit;
+$('files').onclick = e => { const b = e.target.closest('button'); if (b) post(b.dataset.a, b.dataset.id); };
+$('acc').onclick = () => post('accept'); $('rej').onclick = () => post('reject');
+$('rv').onclick = () => post('revert'); $('new').onclick = () => post('new');
+$('model').onclick = () => { $('menu').hidden = true; post('model'); };
+$('mode').onclick = e => {
+  const m = $('menu'); if (!m.hidden) { m.hidden = true; return; }
+  m.innerHTML = MODES.map((x, i) => '<div class="it' + (i === st.mode ? ' sel' : '') + '" data-i="' + i + '">' + x[0] + '<small>' + x[1] + '</small></div>').join('');
+  m.hidden = false; e.stopPropagation();
+};
+$('menu').onclick = e => { const it = e.target.closest('.it'); if (it) { post('mode', it.dataset.i); $('menu').hidden = true; } };
+document.addEventListener('click', () => { $('menu').hidden = true; });
+setState(st); render(false); sync();
+</script>
+)HTML";
+
+inline const char* TRACE_CHAT_PAGE_MENTIONS = R"HTML(<style>
+#at { position: fixed; width: 260px; max-height: 220px; overflow-y: auto; border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.25); z-index: 6; }
+#at[hidden] { display: none; }
+#at .it { display: flex; gap: 8px; align-items: baseline; padding: 3px 8px; border-radius: 4px; cursor: pointer; white-space: nowrap; }
+#at .it.sel { background: var(--user); }
+#at .it b { font-family: var(--mono); font-size: 12px; font-weight: 500; }
+#at .it small { flex: 1; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+#at .none { color: var(--muted); padding: 3px 8px; }
+</style>
+<script>
+// @-mentions: typing "@" asks C++ for the design's parts, nets, sheets and datasheets ("mentions" -> setMentions)
+// and lists those that match what follows; the pick is inserted as "@U3" or "@net:USB_DP".
+let ments = [], at = null, atShut = -1;
+const pop = document.createElement('div'); pop.id = 'at'; pop.hidden = true; document.body.appendChild(pop);
+function setMentions(l) { ments = l || []; if (at) atUpdate(); }
+// Candidates {t, d} for the typed text q: tokens starting with it (with or without their "net:" prefix) first,
+// then any whose token or description contains it
+function mfilter(l, q) {
+  q = q.toLowerCase();
+  const a = [], b = [];
+  for (const m of l) {
+    const t = m.t.toLowerCase();
+    if (t.startsWith(q) || t.slice(t.indexOf(':') + 1).startsWith(q)) a.push(m);
+    else if ((t + ' ' + (m.d || '').toLowerCase()).includes(q)) b.push(m);
+  }
+  return a.concat(b).slice(0, 50);
+}
+// The "@" word the caret is in, as [start of the "@", text after it], or null
+function atWord(v, c) { const m = /(^|\s)@([^\s@]*)$/.exec(v.slice(0, c)); return m ? [c - m[2].length - 1, m[2]] : null; }
+function atClose() { at = null; pop.hidden = true; }
+function atUpdate() {
+  const w = atWord(inp.value, inp.selectionStart);
+  if (!w) atShut = -1;
+  if (!w || w[0] === atShut) { atClose(); return; }
+  if (!at || at.s !== w[0]) { at = { s: w[0], i: 0 }; atShut = -1; post('mentions'); }
+  at.list = mfilter(ments, w[1]); at.i = Math.min(at.i, Math.max(0, at.list.length - 1));
+  pop.innerHTML = at.list.length ? at.list.map((m, i) => '<div class="it' + (i === at.i ? ' sel' : '') + '" data-i="' + i + '"><b>@' + esc(m.t) + '</b><small>' + esc(m.d || '') + '</small></div>').join('') : '<div class="none">No matches</div>';
+  // Place the list above the "@": a hidden copy of the text up to it shows where the browser put it
+  const cs = getComputedStyle(inp), d = document.createElement('div'), sp = document.createElement('span');
+  d.style.cssText = 'position:absolute;visibility:hidden;white-space:pre-wrap;overflow-wrap:break-word;box-sizing:border-box;width:' + inp.offsetWidth + 'px;font:' + cs.font + ';padding:' + cs.padding;
+  d.textContent = inp.value.slice(0, at.s); sp.textContent = '@'; d.appendChild(sp); document.body.appendChild(d);
+  const r = inp.getBoundingClientRect(), x = r.left + sp.offsetLeft, y = r.top + sp.offsetTop - inp.scrollTop;
+  d.remove();
+  pop.style.left = Math.max(4, Math.min(x, innerWidth - 264)) + 'px'; pop.style.bottom = Math.max(4, innerHeight - y + 2) + 'px';
+  pop.hidden = false;
+  const s = pop.querySelector('.sel'); if (s) s.scrollIntoView({ block: 'nearest' });
+}
+function atPick(i) {
+  const m = at && at.list[i]; if (!m) return;
+  const c = inp.selectionStart, rest = inp.value.slice(c);
+  inp.value = inp.value.slice(0, at.s) + '@' + m.t + (/^\s/.test(rest) ? '' : ' ') + rest;
+  const p = at.s + m.t.length + 2; inp.setSelectionRange(p, p); atClose(); grow(); sync(); inp.focus();
+}
+// Runs before the composer's own Enter handler, so Enter picks from the list instead of sending
+document.addEventListener('keydown', e => {
+  if (!at || pop.hidden || e.target !== inp) return;
+  const n = at.list.length;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { if (n) { at.i = (at.i + (e.key === 'ArrowDown' ? 1 : n - 1)) % n; atUpdate(); } }
+  else if ((e.key === 'Enter' || e.key === 'Tab') && n && !e.shiftKey) atPick(at.i);
+  else if (e.key === 'Escape') { atShut = at.s; atClose(); }
+  else return;
+  e.preventDefault(); e.stopPropagation();
+}, true);
+inp.addEventListener('input', atUpdate);
+inp.addEventListener('click', atUpdate);
+inp.addEventListener('blur', atClose);
+pop.addEventListener('mousedown', e => { e.preventDefault(); const it = e.target.closest('.it'); if (it) atPick(+it.dataset.i); });
+</script>
+)HTML";
+
+#endif
