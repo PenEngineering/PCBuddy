@@ -25,6 +25,7 @@ add_subdirectory( libs )
 add_subdirectory( mdw/git )
 add_subdirectory( mdw/runtime )
 add_subdirectory( pcbnew )
+add_subdirectory( trace )
 
 if( KICAD_SPICE_QA )
     add_subdirectory( spice )

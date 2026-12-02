@@ -1,0 +1,143 @@
+# This program source code file is part of Trace, a fork of KiCad.
+#
+# This program is free software; you can redistribute it and/or
+# modify it under the terms of the GNU General Public License
+# as published by the Free Software Foundation; either version 3
+# of the License, or (at your option) any later version.
+
+# Code that touches the board or schematic model (COMMIT, EDA_ITEM) cannot live in a shared
+# library: the kifaces link common statically and its symbols are hidden.  It is a static
+# library the kifaces link, so each editor has its own copy.
+add_library( trace_model STATIC
+    core/proposal.cpp
+    core/guideline_lookup.cpp
+    core/datasheet_tools.cpp
+    core/sourcing_tools.cpp
+    core/web_tools.cpp
+    core/digikey_tools.cpp
+    editor/frame_dispatcher.cpp
+    ui/model_picker.cpp
+    ui/chat_view.cpp
+    ui/mentions.cpp
+)
+
+set_target_properties( trace_model PROPERTIES POSITION_INDEPENDENT_CODE ON )
+
+# The chat view feeds its page through a WebKit URI scheme on GTK (see chat_view.cpp)
+if( UNIX AND NOT APPLE )
+    find_package( PkgConfig REQUIRED )
+    pkg_check_modules( WEBKIT2GTK REQUIRED IMPORTED_TARGET webkit2gtk-4.1 )
+    target_link_libraries( trace_model PRIVATE PkgConfig::WEBKIT2GTK )
+    target_compile_definitions( trace_model PRIVATE TRACE_CHAT_SCHEME=1 )
+endif()
+
+# Knowledge files are found beside the binary once installed; this is the source tree fallback
+target_compile_definitions( trace_model PRIVATE
+    TRACE_KNOWLEDGE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/knowledge" )
+
+install( DIRECTORY knowledge DESTINATION ${KICAD_DATA}/trace
+    COMPONENT resources FILES_MATCHING PATTERN "*.md" )
+
+# Headers only: the library that provides the symbols is the kiface's own static common
+target_include_directories( trace_model PUBLIC
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+    $<TARGET_PROPERTY:kicommon,INTERFACE_INCLUDE_DIRECTORIES>
+)
+
+# The agent loop knows no editor.  One copy is shared by the kifaces, so one agent can serve a project.
+# PCB tools, rules and review: need BOARD, so they link into the kiface (and qa_trace), never into kitrace
+add_library( trace_pcb STATIC
+    pcb/footprint_mover.cpp
+    pcb/clearance_check.cpp
+    pcb/rules_table.cpp
+    pcb/net_roles.cpp
+    pcb/track_builder.cpp
+    pcb/finding_store.cpp
+    pcb/rule_engine.cpp
+    pcb/rules/geometry_rules.cpp
+    pcb/rules/footprint_rules.cpp
+    pcb/rules/plane_rules.cpp
+    pcb/report.cpp
+    ui/trace_panel.cpp
+    pcb/board_tools.cpp
+    pcb/rules_edit_tools.cpp
+    pcb/feature_tools.cpp
+    pcb/footprint_gen.cpp
+    pcb/library_tools.cpp
+    pcb/view_tools.cpp
+    pcb/zone_tools.cpp
+    pcb/diff_pair_router.cpp
+    pcb/net_router.cpp
+    pcb/board_router.cpp
+    pcb/length_tuner.cpp
+    pcb/routing_tools.cpp
+    pcb/output_tools.cpp
+    pcb/pcb_tools.cpp
+    pcb/pcb_review.cpp
+    pcb/pcb_mentions.cpp
+    pcb/findings_summary.cpp
+    pcb/rules_prompt.cpp
+    pcb/rules/register_first_set.cpp
+    pcb/placement_tools.cpp
+    pcb/review_tools.cpp
+)
+set_target_properties( trace_pcb PROPERTIES POSITION_INDEPENDENT_CODE ON )
+target_compile_definitions( trace_pcb PRIVATE PCBNEW )
+target_include_directories( trace_pcb PUBLIC
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/pcbnew
+    ${CMAKE_SOURCE_DIR}/thirdparty/nlohmann_json
+    $<TARGET_PROPERTY:kicommon,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_link_libraries( trace_pcb PUBLIC trace_model kitrace )
+
+# Schematic tools: need SCHEMATIC, so they link into the eeschema kiface (and qa_trace_sch)
+add_library( trace_sch STATIC
+    sch/sch_review.cpp
+    sch/sch_tools.cpp
+    sch/sch_mentions.cpp
+    sch/sch_edit_tools.cpp
+    sch/sch_structure_tools.cpp
+    sch/sch_library_tools.cpp
+    sch/sch_part_tools.cpp
+    ui/sch_trace_panel.cpp
+)
+set_target_properties( trace_sch PROPERTIES POSITION_INDEPENDENT_CODE ON )
+target_compile_definitions( trace_sch PRIVATE EESCHEMA )
+target_include_directories( trace_sch PUBLIC
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/eeschema
+    ${CMAKE_SOURCE_DIR}/thirdparty/nlohmann_json
+    $<TARGET_PROPERTY:kicommon,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_link_libraries( trace_sch PUBLIC trace_model kitrace )
+
+add_library( kitrace SHARED
+    agent/agent.cpp
+    llm/llm_client.cpp
+    core/trace_session.cpp
+    core/mcp_client.cpp
+)
+
+set_target_properties( kitrace PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    OUTPUT_NAME kitrace
+)
+
+target_compile_definitions( kitrace PRIVATE KITRACE_DLL=1 )
+
+target_include_directories( kitrace PUBLIC
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+)
+
+target_link_libraries( kitrace PUBLIC kicommon )
+
+install( TARGETS kitrace
+    RUNTIME DESTINATION ${KICAD_LIB}
+    LIBRARY DESTINATION ${KICAD_LIB}
+    COMPONENT binary
+)
