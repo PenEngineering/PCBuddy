@@ -1,0 +1,831 @@
+/*
+ * This program source code file is part of Trace, a fork of KiCad.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <boost/test/unit_test.hpp>
+
+#include <trace/agent/agent.h>
+#include <trace/agent/tool_approval.h>
+
+#include <deque>
+#include <thread>
+
+
+namespace
+{
+
+using json = nlohmann::json;
+
+
+/// One scripted reply: either a final message (with optional streamed pieces) or an error.
+struct REPLY
+{
+    json        message;
+    std::string error;       ///< non-empty: Stream() fails with this
+    size_t      thinkingChars = 0;
+    std::function<void()> duringStream;
+};
+
+
+class FAKE_BACKEND : public LLM_BACKEND
+{
+public:
+    bool Stream( const json& aRequest, LLM_EVENTS& aEvents, const std::atomic<bool>& aCancel,
+                 std::string& aError ) override
+    {
+        requests.push_back( aRequest );
+        BOOST_REQUIRE( !script.empty() );
+
+        REPLY reply = script.front();
+        script.pop_front();
+
+        for( size_t c = 100; c <= reply.thinkingChars; c += 100 )
+            aEvents.onThinking( c );
+
+        if( reply.duringStream )
+            reply.duringStream();
+
+        if( aCancel )
+        {
+            aError = "cancelled";
+            return false;
+        }
+
+        if( !reply.error.empty() )
+        {
+            aError = reply.error;
+            return false;
+        }
+
+        for( const json& block : reply.message["content"] )
+        {
+            if( block["type"] == "text" )
+                aEvents.onText( block["text"] );
+        }
+
+        aEvents.onDone( reply.message );
+        return true;
+    }
+
+    long ContextWindow() override { return window; }
+
+    std::deque<REPLY> script;
+    std::vector<json> requests;
+    long              window = 0;
+};
+
+
+class SYNC_DISPATCHER : public UI_DISPATCHER
+{
+public:
+    json Run( std::function<json()> aFn, std::chrono::seconds ) override
+    {
+        ++runs;
+        return aFn();
+    }
+
+    int runs = 0;
+};
+
+
+json textMessage( const std::string& aText, const std::string& aStop = "end_turn", int aOut = 10 )
+{
+    return { { "role", "assistant" },
+             { "content", json::array( { { { "type", "text" }, { "text", aText } } } ) },
+             { "stop_reason", aStop },
+             { "usage", { { "output_tokens", aOut } } } };
+}
+
+
+json toolUseMessage( const std::string& aName, const json& aInput )
+{
+    return { { "role", "assistant" },
+             { "content", json::array( { { { "type", "tool_use" },
+                                           { "id", "t1" },
+                                           { "name", aName },
+                                           { "input", aInput } } } ) },
+             { "stop_reason", "tool_use" },
+             { "usage", { { "output_tokens", 5 } } } };
+}
+
+
+struct AGENT_FIXTURE
+{
+    AGENT_FIXTURE() : agent( backend, tools, dispatcher, [this]( const json& e ) { events.push_back( e ); } )
+    {
+        tools.Register( { "get_board_summary", "Summary", json::object(), false, TOOL_DOMAIN::PCB,
+                          [this]( const json& ) { summaryRuns++; return json{ { "footprints", 3 } }; } } );
+        tools.Register( { "move_footprint", "Move", json::object(), true, TOOL_DOMAIN::PCB,
+                          [this]( const json& ) { moveRuns++; return json{ { "ok", true } }; } } );
+    }
+
+    std::vector<std::string> types() const
+    {
+        std::vector<std::string> out;
+
+        for( const json& e : events )
+            out.push_back( e["type"] );
+
+        return out;
+    }
+
+    bool has( const std::string& aType ) const
+    {
+        for( const json& e : events )
+        {
+            if( e["type"] == aType )
+                return true;
+        }
+
+        return false;
+    }
+
+    FAKE_BACKEND    backend;
+    TOOL_REGISTRY   tools;
+    SYNC_DISPATCHER dispatcher;
+    AGENT           agent;
+    std::vector<json> events;
+    int             summaryRuns = 0;
+    int             moveRuns = 0;
+};
+
+/// \a aTurns finished exchanges: question, tool call, a long tool result, answer.
+json longHistory( int aTurns, size_t aResultChars )
+{
+    json messages = json::array();
+
+    for( int i = 0; i < aTurns; i++ )
+    {
+        std::string id = "c" + std::to_string( i );
+
+        messages.push_back( { { "role", "user" }, { "content", json::array( { { { "type", "text" }, { "text", "question " + id } } } ) } } );
+        messages.push_back( { { "role", "assistant" },
+                              { "content", json::array( { { { "type", "tool_use" }, { "id", id },
+                                                            { "name", "get_board_summary" }, { "input", json::object() } } } ) } } );
+        messages.push_back( { { "role", "user" },
+                              { "content", json::array( { { { "type", "tool_result" }, { "tool_use_id", id },
+                                                            { "content", std::string( aResultChars, 'x' ) } } } ) } } );
+        messages.push_back( textMessage( "answer " + id ) );
+        messages.back().erase( "stop_reason" );
+        messages.back().erase( "usage" );
+    }
+
+    return messages;
+}
+
+
+/// Messages start with the user, alternate, and every tool result follows the call it answers.
+void checkPairing( const json& aMessages )
+{
+    BOOST_REQUIRE( !aMessages.empty() );
+    BOOST_CHECK_EQUAL( aMessages[0]["role"], "user" );
+
+    for( size_t i = 0; i < aMessages.size(); i++ )
+    {
+        if( i > 0 )
+            BOOST_CHECK_NE( aMessages[i]["role"], aMessages[i - 1]["role"] );
+
+        for( const json& block : aMessages[i]["content"] )
+        {
+            if( block["type"] != "tool_result" )
+                continue;
+
+            bool found = false;
+
+            for( const json& call : aMessages[i - 1]["content"] )
+                found |= call["type"] == "tool_use" && call["id"] == block["tool_use_id"];
+
+            BOOST_CHECK_MESSAGE( found, "tool_result " << block["tool_use_id"] << " without its call" );
+        }
+    }
+}
+
+} // namespace
+
+
+BOOST_FIXTURE_TEST_SUITE( AgentLoop, AGENT_FIXTURE )
+
+
+BOOST_AUTO_TEST_CASE( UserMessageCarriesImages )
+{
+    backend.script = { { textMessage( "A resistor." ) } };
+
+    agent.Run( "what is this?", AGENT_MODE::PLAN, { { "image/png", "QUJD" }, { "image/jpeg", "REVG" } } );
+
+    json content = agent.Messages()[0]["content"];
+
+    BOOST_REQUIRE_EQUAL( content.size(), 3u );
+    BOOST_CHECK_EQUAL( content[0], ( json{ { "type", "text" }, { "text", "what is this?" } } ) );
+    BOOST_CHECK_EQUAL( content[1], ( json{ { "type", "image" },
+                                           { "source", { { "type", "base64" }, { "media_type", "image/png" }, { "data", "QUJD" } } } } ) );
+    BOOST_CHECK_EQUAL( content[2]["source"]["media_type"], "image/jpeg" );
+
+    // Sent as kept, apart from the cache breakpoint on the last block
+    json sent = backend.requests[0]["messages"][0]["content"];
+    sent.back().erase( "cache_control" );
+    BOOST_CHECK_EQUAL( sent, content );
+}
+
+
+BOOST_AUTO_TEST_CASE( ImageWithoutTextHasNoEmptyTextBlock )
+{
+    backend.script = { { textMessage( "ok" ) } };
+
+    agent.Run( "", AGENT_MODE::PLAN, { { "image/png", "QUJD" } } );
+
+    BOOST_REQUIRE_EQUAL( agent.Messages()[0]["content"].size(), 1u );
+    BOOST_CHECK_EQUAL( agent.Messages()[0]["content"][0]["type"], "image" );
+}
+
+
+BOOST_AUTO_TEST_CASE( ImageRejectedByModelSaysSo )
+{
+    backend.script = { { json(), "HTTP 400: unsupported content type: image" } };
+
+    agent.Run( "look", AGENT_MODE::PLAN, { { "image/png", "QUJD" } } );
+
+    BOOST_REQUIRE( has( "error" ) );
+    BOOST_CHECK( events.back()["message"].get<std::string>().find( "read images" ) != std::string::npos );
+    BOOST_CHECK( agent.Messages().empty() );
+
+    // Without a picture the error is passed on unchanged
+    backend.script = { { json(), "HTTP 400: bad" } };
+    agent.Run( "look", AGENT_MODE::PLAN );
+    BOOST_CHECK_EQUAL( events.back()["message"], "HTTP 400: bad" );
+}
+
+
+BOOST_AUTO_TEST_CASE( ToolRoundTrip )
+{
+    backend.script = { { toolUseMessage( "get_board_summary", json::object() ) },
+                       { textMessage( "Three footprints." ) } };
+
+    agent.Run( "what is on the board?", AGENT_MODE::MANUAL );
+
+    BOOST_CHECK_EQUAL( summaryRuns, 1 );
+
+    std::vector<std::string> expected = { "user", "usage", "tool_call", "tool_result", "checkpoint", "text", "usage", "done" };
+    std::vector<std::string> actual = types();
+    BOOST_CHECK_EQUAL_COLLECTIONS( actual.begin(), actual.end(), expected.begin(), expected.end() );
+
+    // The second request carries the assistant tool_use and the user tool_result
+    const json& msgs = backend.requests[1]["messages"];
+    BOOST_REQUIRE_EQUAL( msgs.size(), 3u );
+    BOOST_CHECK_EQUAL( msgs[1]["content"][0]["type"], "tool_use" );
+    BOOST_CHECK_EQUAL( msgs[2]["content"][0]["type"], "tool_result" );
+    BOOST_CHECK_EQUAL( msgs[2]["content"][0]["tool_use_id"], "t1" );
+}
+
+
+BOOST_AUTO_TEST_CASE( BackgroundToolSkipsUiDispatcher )
+{
+    TRACE_TOOL search{ "search_parts", "Search", json::object(), false, TOOL_DOMAIN::ANY,
+                       []( const json& ) { return json{ { "parts", 0 } }; } };
+    search.background = true;
+    tools.Register( search );
+
+    backend.script = { { toolUseMessage( "search_parts", json::object() ) }, { textMessage( "None." ) } };
+    agent.Run( "find a part", AGENT_MODE::MANUAL );
+
+    BOOST_CHECK_EQUAL( dispatcher.runs, 0 );
+    BOOST_CHECK( backend.requests[1].dump().find( "parts" ) != std::string::npos );
+}
+
+
+BOOST_AUTO_TEST_CASE( PlanModeHidesEditTools )
+{
+    backend.script = { { textMessage( "ok" ) } };
+
+    agent.Run( "plan", AGENT_MODE::PLAN );
+
+    const json& specs = backend.requests[0]["tools"];
+    BOOST_REQUIRE_EQUAL( specs.size(), 1u );
+    BOOST_CHECK_EQUAL( specs[0]["name"], "get_board_summary" );
+}
+
+
+BOOST_AUTO_TEST_CASE( PlanModeRejectsEditCall )
+{
+    backend.script = { { toolUseMessage( "move_footprint", json::object() ) },
+                       { textMessage( "sorry" ) } };
+
+    agent.Run( "plan", AGENT_MODE::PLAN );
+
+    BOOST_CHECK_EQUAL( moveRuns, 0 );
+
+    const json& result = backend.requests[1]["messages"][2]["content"][0];
+    BOOST_CHECK_EQUAL( result["type"], "tool_result" );
+    BOOST_CHECK( result["is_error"] == true );
+}
+
+
+BOOST_AUTO_TEST_CASE( MaxTokensEmitsError )
+{
+    // Two cut-off replies are continued; the third ends the run
+    backend.script = { { textMessage( "cut", "max_tokens", 32000 ) },
+                       { textMessage( "cut", "max_tokens", 32000 ) },
+                       { textMessage( "cut", "max_tokens", 32000 ) } };
+
+    agent.Run( "write a lot", AGENT_MODE::MANUAL );
+
+    BOOST_CHECK_EQUAL( backend.requests.size(), 3u );
+    BOOST_CHECK( has( "error" ) );
+    BOOST_CHECK( !has( "done" ) );
+
+    for( const json& e : events )
+    {
+        if( e["type"] == "error" )
+            BOOST_CHECK_NE( e["message"].get<std::string>().find( "32000" ), std::string::npos );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( CutOffReplyContinuesWithoutItsToolCall )
+{
+    json cut = toolUseMessage( "read_thing", json::object() );
+    cut["content"].insert( cut["content"].begin(), json::object( { { "type", "text" }, { "text", "placing" } } ) );
+    cut["stop_reason"] = "max_tokens";
+
+    backend.script = { { cut }, { textMessage( "done" ) } };
+
+    agent.Run( "place everything", AGENT_MODE::MANUAL );
+
+    BOOST_CHECK( has( "done" ) );
+    BOOST_CHECK( !has( "error" ) );
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 2u );
+
+    // The second request carries the kept text, no tool call, and the note to continue
+    const json& sent = backend.requests[1]["messages"];
+    const json& assistant = sent[sent.size() - 2];
+    BOOST_CHECK_EQUAL( assistant["content"][0]["text"], "placing" );
+
+    for( const json& block : assistant["content"] )
+        BOOST_CHECK_NE( block["type"], "tool_use" );
+
+    BOOST_CHECK_NE( sent.back()["content"][0]["text"].get<std::string>().find( "output limit" ), std::string::npos );
+}
+
+
+BOOST_AUTO_TEST_CASE( StreamEndingWithoutMessageIsAnError )
+{
+    REPLY empty;
+    empty.message = json::object();
+    backend.script = { empty, { textMessage( "again" ) } };
+
+    agent.Run( "hello", AGENT_MODE::MANUAL );
+
+    BOOST_CHECK( has( "error" ) );
+    BOOST_CHECK( !has( "done" ) );
+
+    // History stayed valid, so the next run works
+    events.clear();
+    agent.Run( "hello again", AGENT_MODE::MANUAL );
+    BOOST_CHECK( has( "done" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( MalformedToolCallIsReportedNotThrown )
+{
+    json call = { { "role", "assistant" },
+                  { "content", json::array( { { { "type", "tool_use" }, { "id", "t1" }, { "input", json::object() } } } ) },
+                  { "stop_reason", "tool_use" } };
+    backend.script = { { call } };
+
+    BOOST_CHECK_NO_THROW( agent.Run( "go", AGENT_MODE::MANUAL ) );
+    BOOST_CHECK( has( "error" ) );
+}
+
+
+
+BOOST_AUTO_TEST_CASE( ThinkingProgressThrottled )
+{
+    REPLY reply{ textMessage( "ok" ) };
+    reply.thinkingChars = 5000;
+    backend.script = { reply };
+
+    agent.Run( "think", AGENT_MODE::MANUAL );
+
+    int    count = 0;
+    double last = -1;
+
+    for( const json& e : events )
+    {
+        if( e["type"] != "thinking" )
+            continue;
+
+        count++;
+        BOOST_CHECK_GE( e["tokens"].get<double>(), last );
+        last = e["tokens"].get<double>();
+    }
+
+    BOOST_CHECK_GE( count, 1 );
+    BOOST_CHECK_LE( count, 13 );
+}
+
+
+BOOST_AUTO_TEST_CASE( StopMidStream )
+{
+    REPLY reply{ toolUseMessage( "get_board_summary", json::object() ) };
+    reply.duringStream = [this]() { agent.Stop(); };
+    backend.script = { reply };
+
+    agent.Run( "go", AGENT_MODE::MANUAL );
+
+    BOOST_CHECK( has( "stopped" ) );
+    BOOST_CHECK( !has( "done" ) );
+
+    // Only the user message remains; no tool_use without its tool_result
+    json msgs = agent.Messages();
+    BOOST_REQUIRE_EQUAL( msgs.size(), 1u );
+    BOOST_CHECK_EQUAL( msgs[0]["role"], "user" );
+}
+
+
+BOOST_AUTO_TEST_CASE( BackendErrorKeepsAgentUsable )
+{
+    REPLY bad;
+    bad.error = "401";
+    backend.script = { bad, { textMessage( "hi" ) } };
+
+    agent.Run( "first", AGENT_MODE::MANUAL );
+    BOOST_CHECK( has( "error" ) );
+    BOOST_CHECK_EQUAL( agent.Messages().size(), 0u );
+
+    events.clear();
+    agent.Run( "second", AGENT_MODE::MANUAL );
+    BOOST_CHECK( has( "done" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( ToolExceptionReported )
+{
+    tools.Register( { "find", "Find", json::object(), false, TOOL_DOMAIN::PCB,
+                      []( const json& ) -> json { throw TOOL_ERROR( "no footprint J9" ); } } );
+    backend.script = { { toolUseMessage( "find", json::object() ) }, { textMessage( "ok" ) } };
+
+    agent.Run( "find J9", AGENT_MODE::MANUAL );
+
+    const json& result = backend.requests[1]["messages"][2]["content"][0];
+    BOOST_CHECK( result["is_error"] == true );
+    BOOST_CHECK_NE( result["content"].get<std::string>().find( "no footprint J9" ), std::string::npos );
+    BOOST_CHECK( has( "done" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( UnknownToolNamesTheEditor )
+{
+    // Only the schematic editor is open; the model asks for a PCB tool
+    tools.Unregister( TOOL_DOMAIN::PCB );
+    tools.Register( { "add_symbol", "Add", json::object(), true, TOOL_DOMAIN::SCH,
+                      []( const json& ) { return json::object(); } } );
+    backend.script = { { toolUseMessage( "set_board_outline", json::object() ) }, { textMessage( "ok" ) } };
+
+    agent.Run( "make the board", AGENT_MODE::AUTO );
+
+    const json&  result = backend.requests[1]["messages"][2]["content"][0];
+    std::string  text = result["content"].get<std::string>();
+
+    BOOST_CHECK( result["is_error"] == true );
+    BOOST_CHECK_NE( text.find( "Unknown tool: set_board_outline" ), std::string::npos );
+    BOOST_CHECK_NE( text.find( "never report it as done" ), std::string::npos );
+    BOOST_CHECK_NE( text.find( "schematic editor" ), std::string::npos );
+    BOOST_CHECK_NE( text.find( "switch to the PCB editor" ), std::string::npos );
+}
+
+
+BOOST_AUTO_TEST_CASE( ConfirmToolAsksFirst )
+{
+    tools.RequireConfirm( "move_footprint" );
+    std::vector<std::string> asked;
+    agent.SetApprover( [&]( const std::string& aName, const json& ) { asked.push_back( aName ); return false; } );
+    backend.script = { { toolUseMessage( "move_footprint", json::object() ) }, { textMessage( "ok" ) } };
+
+    agent.Run( "move it", AGENT_MODE::MANUAL );
+
+    BOOST_CHECK_EQUAL( moveRuns, 0 );
+    BOOST_REQUIRE_EQUAL( asked.size(), 1u );
+    BOOST_CHECK_EQUAL( asked[0], "move_footprint" );
+    BOOST_CHECK( backend.requests[1]["messages"][2]["content"][0]["is_error"] == true );
+
+    // Allowed: the tool runs.  A tool not marked confirm never asks.
+    asked.clear();
+    agent.SetApprover( [&]( const std::string& aName, const json& ) { asked.push_back( aName ); return true; } );
+    backend.script = { { toolUseMessage( "move_footprint", json::object() ) }, { textMessage( "ok" ) },
+                       { toolUseMessage( "get_board_summary", json::object() ) }, { textMessage( "ok" ) } };
+    agent.Run( "move it", AGENT_MODE::MANUAL );
+    agent.Run( "look", AGENT_MODE::MANUAL );
+
+    BOOST_CHECK_EQUAL( moveRuns, 1 );
+    BOOST_CHECK_EQUAL( asked.size(), 1u );
+}
+
+
+BOOST_AUTO_TEST_CASE( AutoModeNeverAsks )
+{
+    tools.RequireConfirm( "move_footprint" );
+    std::vector<std::string> asked;
+    agent.SetApprover( [&]( const std::string& aName, const json& ) { asked.push_back( aName ); return false; } );
+    backend.script = { { toolUseMessage( "move_footprint", json::object() ) }, { textMessage( "ok" ) } };
+
+    agent.Run( "move it", AGENT_MODE::AUTO );
+
+    BOOST_CHECK( asked.empty() );
+    BOOST_CHECK_EQUAL( moveRuns, 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( ApprovalAnswerAndCancel )
+{
+    TOOL_APPROVAL approval;
+    bool          result = false;
+    std::thread   asker( [&]() { result = approval.Ask( [] {} ); } );
+
+    // Answer() is ignored until the question is open; retry until the asker has it
+    for( int i = 0; i < 200 && asker.joinable(); i++ )
+    {
+        approval.Answer( true );
+        std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+
+        if( result )
+            break;
+    }
+
+    asker.join();
+    BOOST_CHECK( result );
+
+    bool        second = true;
+    std::thread waiter( [&]() { second = approval.Ask( [] {} ); } );
+    std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+    approval.Cancel();
+    waiter.join();
+    BOOST_CHECK( !second );
+}
+
+
+BOOST_AUTO_TEST_CASE( OnlyLastTwoImagesSent )
+{
+    tools.Register( { "view_board", "View", json::object(), false, TOOL_DOMAIN::PCB,
+                      []( const json& ) { return json{ { "ok", true }, { "_image", { { "media_type", "image/png" }, { "data", "QUJD" } } } }; } } );
+
+    backend.script = { { toolUseMessage( "view_board", json::object() ) },
+                       { toolUseMessage( "view_board", json::object() ) },
+                       { toolUseMessage( "view_board", json::object() ) },
+                       { textMessage( "done" ) } };
+
+    agent.Run( "look three times", AGENT_MODE::PLAN );
+
+    auto count = []( const json& aMessages, const std::string& aType, const std::string& aText )
+    {
+        int n = 0;
+
+        for( const json& message : aMessages )
+        {
+            for( const json& block : message["content"] )
+            {
+                if( block["type"] != "tool_result" || !block["content"].is_array() )
+                    continue;
+
+                for( const json& inner : block["content"] )
+                    n += inner["type"] == aType && ( aText.empty() || inner.value( "text", "" ) == aText );
+            }
+        }
+
+        return n;
+    };
+
+    const json& sent = backend.requests[3]["messages"];
+    BOOST_CHECK_EQUAL( count( sent, "image", "" ), 2 );
+    BOOST_CHECK_EQUAL( count( sent, "text", "[image from earlier, omitted]" ), 1 );
+    checkPairing( sent );
+
+    // The history itself keeps every picture
+    BOOST_CHECK_EQUAL( count( agent.Messages(), "image", "" ), 3 );
+}
+
+
+BOOST_AUTO_TEST_CASE( LongHistoryIsSummarized )
+{
+    backend.window = 2000;
+    agent.SetMessages( longHistory( 6, 3000 ) );
+
+    backend.script = { { textMessage( "Board has 3 footprints; user wants 0.2 mm tracks." ) },
+                       { textMessage( "ok" ) } };
+
+    agent.Run( "next", AGENT_MODE::PLAN );
+
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 2u );
+
+    // The summary request ends with the instruction, after a user message
+    const json& asked = backend.requests[0]["messages"];
+    BOOST_CHECK( asked.back()["content"].back()["text"].get<std::string>().find( "summary" ) != std::string::npos );
+    checkPairing( asked );
+
+    // The real request opens with the summary and is shorter than the history
+    const json& sent = backend.requests[1]["messages"];
+    BOOST_CHECK( sent[0]["content"][0]["text"].get<std::string>().find( "0.2 mm tracks" ) != std::string::npos );
+    BOOST_CHECK_LT( sent.size(), agent.Messages().size() - 1 );
+    BOOST_CHECK_EQUAL( sent.back()["content"][0]["text"], "next" );
+    checkPairing( sent );
+
+    BOOST_CHECK( has( "notice" ) );
+    BOOST_CHECK_EQUAL( agent.Messages().size(), 6u * 4 + 2 );
+
+    // The next run reuses the summary instead of asking again while under the threshold
+    backend.window = 1000000;
+    backend.script = { { textMessage( "fine" ) } };
+    agent.Run( "again", AGENT_MODE::PLAN );
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 3u );
+    BOOST_CHECK_EQUAL( backend.requests[2]["messages"][0]["content"][0]["text"], sent[0]["content"][0]["text"] );
+}
+
+
+BOOST_AUTO_TEST_CASE( ShortHistoryNotSummarized )
+{
+    agent.SetMessages( longHistory( 6, 3000 ) );
+    backend.script = { { textMessage( "ok" ) } };
+
+    agent.Run( "next", AGENT_MODE::PLAN );
+
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 1u );
+    BOOST_CHECK_EQUAL( backend.requests[0]["messages"].size(), 6u * 4 + 1 );
+    BOOST_CHECK( !has( "notice" ) );
+
+    // Nothing was cut either: well under the window
+    BOOST_CHECK_EQUAL( backend.requests[0]["messages"][2]["content"][0]["content"].get<std::string>().size(), 3000u );
+}
+
+
+BOOST_AUTO_TEST_CASE( OldToolResultsCutNearTheWindow )
+{
+    // 6 results of 3000 chars is ~4700 tokens: over 60% of 7000 but, once cut, under 75%
+    backend.window = 7000;
+    agent.SetMessages( longHistory( 6, 3000 ) );
+    backend.script = { { textMessage( "ok" ) } };
+
+    agent.Run( "next", AGENT_MODE::PLAN );
+
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 1u );
+    const json& sent = backend.requests[0]["messages"];
+    BOOST_CHECK_LT( sent[2]["content"][0]["content"].get<std::string>().size(), 500u );
+    BOOST_CHECK_EQUAL( sent[sent.size() - 3]["content"][0]["content"].get<std::string>().size(), 3000u );
+    checkPairing( sent );
+}
+
+
+/// The indices of the messages carrying a cache breakpoint, and \a aMessages without them.
+std::vector<size_t> cacheBreakpoints( json& aMessages )
+{
+    std::vector<size_t> out;
+
+    for( size_t i = 0; i < aMessages.size(); i++ )
+    {
+        for( json& block : aMessages[i]["content"] )
+        {
+            if( block.contains( "cache_control" ) )
+            {
+                out.push_back( i );
+                block.erase( "cache_control" );
+            }
+        }
+    }
+
+    return out;
+}
+
+
+BOOST_AUTO_TEST_CASE( HistoryCarriesCacheBreakpoints )
+{
+    // Cut near the window, as in OldToolResultsCutNearTheWindow, so the cut moves on between the requests
+    backend.window = 7000;
+    agent.SetMessages( longHistory( 6, 3000 ) );
+    backend.script = { { toolUseMessage( "get_board_summary", json::object() ) }, { textMessage( "ok" ) } };
+
+    agent.Run( "next", AGENT_MODE::PLAN );
+
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 2u );
+    json first = backend.requests[0]["messages"];
+    json second = backend.requests[1]["messages"];
+
+    // The last message, and the newest user message old enough to be cut
+    std::vector<size_t> marks = cacheBreakpoints( first );
+    BOOST_REQUIRE_EQUAL( marks.size(), 2u );
+    BOOST_CHECK_EQUAL( marks[1], first.size() - 1 );
+    BOOST_CHECK_LT( marks[0] + 6, first.size() );
+    BOOST_CHECK_EQUAL( first[marks[0]]["role"], "user" );
+    BOOST_CHECK_EQUAL( cacheBreakpoints( second ).size(), 2u );
+
+    // With the system prompt and the tools that is at most four
+    BOOST_CHECK( backend.requests[0]["tools"].back().contains( "cache_control" ) );
+
+    // The next request repeats everything up to the earlier breakpoint, so its cache entry is read
+    BOOST_REQUIRE_GT( second.size(), marks[0] );
+
+    for( size_t i = 0; i <= marks[0]; i++ )
+        BOOST_CHECK_EQUAL( second[i], first[i] );
+
+    // The history itself has no breakpoints
+    json kept = agent.Messages();
+    BOOST_CHECK( cacheBreakpoints( kept ).empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( HistoryOverTheWindowIsNeverSent )
+{
+    // A reopened chat of ~1M tokens: the summary request fails, the request must still fit
+    backend.window = 1000000;
+    // Long questions, which cutting old tool results does not shorten
+    json history = longHistory( 60, 10 );
+
+    for( size_t i = 0; i < history.size(); i += 4 )
+        history[i]["content"][0]["text"] = std::string( 70000, 'q' );
+
+    agent.SetMessages( history );
+    backend.script = { { json(), "HTTP 400" }, { textMessage( "ok" ) } };
+
+    agent.Run( "next", AGENT_MODE::PLAN );
+
+    for( const json& request : backend.requests )
+    {
+        BOOST_CHECK_LT( request.dump().size() / 4, 150000u );
+        BOOST_CHECK( request["messages"][0]["role"] == "user" );
+        checkPairing( request["messages"] );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( SummaryRestoresAfterReload )
+{
+    backend.window = 2000;
+    agent.SetMessages( longHistory( 6, 3000 ) );
+    backend.script = { { textMessage( "Summary of the board." ) }, { textMessage( "ok" ) } };
+    agent.Run( "next", AGENT_MODE::PLAN );
+
+    json summary = agent.Summary();
+    BOOST_REQUIRE( summary.is_object() );
+
+    AGENT reopened( backend, tools, dispatcher, [&]( const json& ) {} );
+    reopened.SetMessages( agent.Messages() );
+    reopened.SetSummary( summary );
+    BOOST_CHECK_EQUAL( reopened.Summary(), summary );
+
+    // A summary that covers more than the chat holds is ignored
+    reopened.SetMessages( longHistory( 1, 10 ) );
+    reopened.SetSummary( summary );
+    BOOST_CHECK( reopened.Summary().is_null() );
+}
+
+
+BOOST_AUTO_TEST_CASE( UsageAfterEveryModelCall )
+{
+    backend.window = 1000000;
+    backend.script = { { toolUseMessage( "get_board_summary", json::object() ) }, { textMessage( "done" ) } };
+
+    agent.Run( "go", AGENT_MODE::PLAN );
+
+    int usage = 0;
+
+    for( const json& e : events )
+    {
+        if( e["type"] == "usage" )
+        {
+            usage++;
+            BOOST_CHECK_EQUAL( e["window"], 150000 );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( usage, 2 );
+}
+
+
+BOOST_AUTO_TEST_CASE( LargeWindowIsCapped )
+{
+    // ~120k tokens is far under 60% of a 1M window, but over 60% of the 150k working cap
+    backend.window = 1000000;
+    agent.SetMessages( longHistory( 6, 80000 ) );
+    backend.script = { { textMessage( "ok" ) } };
+
+    agent.Run( "next", AGENT_MODE::PLAN );
+
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 1u );
+    const json& sent = backend.requests[0]["messages"];
+    BOOST_CHECK_LT( sent[2]["content"][0]["content"].get<std::string>().size(), 500u );
+    checkPairing( sent );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
