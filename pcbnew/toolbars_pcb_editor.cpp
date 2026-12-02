@@ -867,6 +867,15 @@ void PCB_EDIT_FRAME::ToggleNetInspector()
 }
 
 
+void PCB_EDIT_FRAME::ToggleTrace()
+{
+    wxAuiPaneInfo& pane = m_auimgr.GetPane( wxS( "TracePanel" ) );
+
+    pane.Show( !pane.IsShown() );
+    m_auimgr.Update();
+}
+
+
 void PCB_EDIT_FRAME::ToggleSearch()
 {
     PCBNEW_SETTINGS* settings = GetPcbNewSettings();

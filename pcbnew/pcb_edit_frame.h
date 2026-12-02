@@ -134,6 +134,7 @@ public:
 
     /// The dockable geometric-constraint list pane (#2329), or nullptr.
     PANEL_CONSTRAINTS* GetConstraintsPanel() const { return m_constraintsPanel; }
+    class TRACE_PANEL* GetTracePanel() const { return m_tracePanel; }
 
     /**
      * Show the Find dialog.
@@ -365,6 +366,7 @@ public:
     void ToggleNetInspector();
 
     void ToggleSearch();
+    void ToggleTrace();
 
     bool IsSearchPaneShown() { return m_auimgr.GetPane( SearchPaneName() ).IsShown(); }
     void FocusSearch();
@@ -899,6 +901,7 @@ private:
     std::vector<LIB_ID>    m_designBlockHistoryList;
     PCB_DESIGN_BLOCK_PANE* m_designBlocksPane;
     // Tool Reset() reads this before the ctor creates the panel.
+    class TRACE_PANEL* m_tracePanel = nullptr;      ///< Trace agent chat.
     PANEL_CONSTRAINTS* m_constraintsPanel = nullptr; ///< Dockable geometric-constraint list (#2329).
     MDW_STATUS_PILL*       m_workspacePill = nullptr;
     MDW_SUBSCRIPTION       m_libraryUpdates;

@@ -111,6 +111,7 @@
 #include <tools/sch_selection_tool.h>
 #include <tools/sch_find_replace_tool.h>
 #include <trace_helpers.h>
+#include <trace/ui/sch_trace_panel.h>
 #include <unordered_set>
 #include <view/view_controls.h>
 #include <widgets/wx_infobar.h>
@@ -301,6 +302,20 @@ SCH_EDIT_FRAME::SCH_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                       .CloseButton( true )
                       .DestroyOnClose( false )
                       .Show( m_show_search ) );
+
+    m_tracePanel = new SCH_TRACE_PANEL( this );
+    m_auimgr.AddPane( m_tracePanel,
+                      EDA_PANE()
+                              .Name( wxS( "TracePanel" ) )
+                              .Right()
+                              .Layer( 3 )
+                              .Caption( _( "Trace" ) )
+                              .PaneBorder( false )
+                              .MinSize( FromDIP( wxSize( 260, 200 ) ) )
+                              .BestSize( FromDIP( wxSize( 420, 600 ) ) )
+                              .FloatingSize( FromDIP( wxSize( 420, 600 ) ) )
+                              .DestroyOnClose( false )
+                              .CloseButton( true ) );
 
     m_auimgr.AddPane( m_gitCommitPane,
                       EDA_PANE()
@@ -629,6 +644,9 @@ SCH_EDIT_FRAME::~SCH_EDIT_FRAME()
     // The loader hands this frame's schematic to callers, so it must not outlive the frame
     EESCHEMA_HELPERS::SetSchEditFrame( nullptr );
 
+    if( m_tracePanel )
+        m_tracePanel->Shutdown();
+
     m_crossProbeFlashing = false;
     m_crossProbeFlashTimer.Stop();
 
@@ -872,6 +890,8 @@ void SCH_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( ACTIONS::redo,                ENABLE( cond.RedoAvailable() ) );
 
     mgr->SetConditions( SCH_ACTIONS::showSearch,           CHECK( searchPaneCond ) );
+    mgr->SetConditions( ACTIONS::showTrace,
+                        CHECK( [this]( const SELECTION& ) { return m_auimgr.GetPane( wxS( "TracePanel" ) ).IsShown(); } ) );
     mgr->SetConditions( SCH_ACTIONS::showHierarchy,        CHECK( hierarchyNavigatorCond ) );
     mgr->SetConditions( SCH_ACTIONS::showNetNavigator,     CHECK( netNavigatorCond ) );
     mgr->SetConditions( ACTIONS::showProperties,           CHECK( propertiesCond ) );
@@ -1332,6 +1352,10 @@ bool SCH_EDIT_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 
 void SCH_EDIT_FRAME::doCloseWindow()
 {
+    // The agent holds the schematic and the tool manager: stop it while both are still alive
+    if( m_tracePanel )
+        m_tracePanel->Shutdown();
+
     m_crossProbeFlashing = false;
     m_crossProbeFlashTimer.Stop();
 
@@ -1477,7 +1501,7 @@ void SCH_EDIT_FRAME::SetContentModified( bool aModified )
 }
 
 
-void SCH_EDIT_FRAME::OnUpdatePCB()
+void SCH_EDIT_FRAME::OnUpdatePCB( std::string* aSilentReport )
 {
     if( Kiface().IsSingle() )
     {
@@ -1514,8 +1538,11 @@ void SCH_EDIT_FRAME::OnUpdatePCB()
 
     frame->Raise();
 
-    std::string payload;
+    std::string payload = aSilentReport ? "trace-silent" : "";
     Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_PCB_UPDATE, payload, this );
+
+    if( aSilentReport )
+        *aSilentReport = payload;
 }
 
 
@@ -3151,6 +3178,15 @@ void SCH_EDIT_FRAME::onPluginAvailabilityChanged( wxCommandEvent& aEvt )
 }
 
 
+void SCH_EDIT_FRAME::ToggleTrace()
+{
+    wxAuiPaneInfo& pane = m_auimgr.GetPane( wxS( "TracePanel" ) );
+
+    pane.Show( !pane.IsShown() );
+    m_auimgr.Update();
+}
+
+
 void SCH_EDIT_FRAME::ToggleSearch()
 {
     EESCHEMA_SETTINGS* cfg = eeconfig();
@@ -3358,6 +3394,10 @@ void SCH_EDIT_FRAME::SetSchematic( SCHEMATIC* aSchematic )
 
     if( m_schematic )
     {
+        // The agent holds the outgoing schematic: stop it and drop its proposal first
+        if( m_tracePanel && m_schematic != aSchematic )
+            m_tracePanel->Shutdown();
+
         ClearUndoRedoList();
         ClearRepeatItemsList();
         SetScreen( nullptr );
@@ -3388,6 +3428,9 @@ void SCH_EDIT_FRAME::SetSchematic( SCHEMATIC* aSchematic )
                                    this );
     subscribeConnectivity();
     registerHistorySaver();
+
+    if( m_tracePanel && !m_tracePanel->HasHost() )
+        m_tracePanel->Attach();
 }
 
 

@@ -122,6 +122,7 @@ public:
 
     // Find and Replace
     static TOOL_ACTION showSearch;
+    static TOOL_ACTION showTrace;
     static TOOL_ACTION find;
     static TOOL_ACTION findAndReplace;
     static TOOL_ACTION findNext;

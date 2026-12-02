@@ -41,6 +41,7 @@
 #include <settings/color_settings.h>
 #include <pgm_base.h>
 #include <pcb_edit_frame.h>
+#include <trace/ui/trace_panel.h>
 #include <3d_viewer/eda_3d_viewer_frame.h>
 #include <api/api_handler_common.h>
 #include <api/api_handler_libraries.h>
@@ -446,6 +447,20 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                               .CloseButton( true )
                               .Hide() );
 
+    m_tracePanel = new TRACE_PANEL( this );
+    m_auimgr.AddPane( m_tracePanel,
+                      EDA_PANE()
+                              .Name( wxS( "TracePanel" ) )
+                              .Right()
+                              .Layer( 6 )
+                              .Caption( _( "Trace" ) )
+                              .PaneBorder( false )
+                              .MinSize( FromDIP( wxSize( 260, 200 ) ) )
+                              .BestSize( FromDIP( wxSize( 420, 600 ) ) )
+                              .FloatingSize( FromDIP( wxSize( 420, 600 ) ) )
+                              .DestroyOnClose( false )
+                              .CloseButton( true ) );
+
     RestoreAuiLayout();
 
     // A saved layout brings its own minimum, so the one the panel needs is set again.
@@ -812,6 +827,9 @@ void PCB_EDIT_FRAME::OnCrossProbeFlashTimer( wxTimerEvent& aEvent )
 
 PCB_EDIT_FRAME::~PCB_EDIT_FRAME()
 {
+    if( m_tracePanel )
+        m_tracePanel->Shutdown();
+
     // Always ensure that we are unregistered even in a close without graceful doCloseWindow()
     if( GetBoard() )
         Kiway().LocalHistory().UnregisterSaver( GetBoard() );
@@ -896,12 +914,19 @@ void PCB_EDIT_FRAME::SetBoard( BOARD* aBoard, bool aBuildConnectivity, PROGRESS_
     // PCB_BASE_FRAME::SetBoard() deletes m_pcb; detach tracker consumers first.
     if( m_pcb )
     {
+        // The agent holds the old board: stop it and drop its proposal before the board goes
+        if( m_tracePanel && m_pcb != aBoard )
+            m_tracePanel->Shutdown();
+
         detachTextVarTracker();
         m_pcb->ClearProject();
         Kiway().LocalHistory().UnregisterSaver( m_pcb );
     }
 
     PCB_BASE_EDIT_FRAME::SetBoard( aBoard, aReporter );
+
+    if( m_tracePanel && !m_tracePanel->HasHost() )
+        m_tracePanel->Attach();
 
     aBoard->AddListener( this );
     aBoard->SetProject( &Prj() );
@@ -1409,6 +1434,8 @@ void PCB_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( ACTIONS::showProperties,           CHECK( propertiesCond ) );
     mgr->SetConditions( PCB_ACTIONS::showNetInspector,     CHECK( netInspectorCond ) );
     mgr->SetConditions( PCB_ACTIONS::showSearch,           CHECK( searchPaneCond ) );
+    mgr->SetConditions( ACTIONS::showTrace,
+                        CHECK( [this]( const SELECTION& ) { return m_auimgr.GetPane( wxS( "TracePanel" ) ).IsShown(); } ) );
     mgr->SetConditions( PCB_ACTIONS::showConstraintsPanel, CHECK( constraintsPaneCond ) );
     mgr->SetConditions( PCB_ACTIONS::showDesignBlockPanel, CHECK( designBlockCond ) );
     mgr->SetConditions( ACTIONS::showGitCommitPane,        CHECK( gitCommitPaneCond ) );

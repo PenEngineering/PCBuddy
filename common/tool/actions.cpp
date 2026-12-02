@@ -691,6 +691,12 @@ TOOL_ACTION ACTIONS::cycleArcEditMode( TOOL_ACTION_ARGS()
         .FriendlyName( _( "Cycle Arc Editing Mode" ) )
         .Tooltip( _( "Switch to a different method of editing arcs" ) ) );
 
+TOOL_ACTION ACTIONS::showTrace( TOOL_ACTION_ARGS()
+        .Name( "common.Interactive.trace" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Trace" ) )
+        .Tooltip( _( "Show/hide the Trace agent panel" ) ) );
+
 TOOL_ACTION ACTIONS::showSearch( TOOL_ACTION_ARGS()
         .Name( "common.Interactive.search" )
         .Scope( AS_GLOBAL )

@@ -589,7 +589,12 @@ public:
 
     void OnOpenPcbnew();
     void OnOpenCvpcb();
-    void OnUpdatePCB();
+    /**
+     * Bring the PCB in line with the schematic.  With no argument the user confirms in the Update PCB
+     * dialog; with \a aSilentReport the update runs with the dialog's default options and its report
+     * is written there.
+     */
+    void OnUpdatePCB( std::string* aSilentReport = nullptr );
     void OnAnnotate();
 
     /**
@@ -959,6 +964,7 @@ public:
      * Toggle the show/hide state of Search pane
      */
     void ToggleSearch();
+    void ToggleTrace();
 
     void ToggleProperties() override;
 
@@ -1222,6 +1228,8 @@ private:
     // The schematic editor control class should be able to access some internal
     // functions of the editor frame.
     friend class SCH_EDITOR_CONTROL;
+
+    class SCH_TRACE_PANEL* m_tracePanel = nullptr;  ///< Trace agent chat.
 
     enum
     {

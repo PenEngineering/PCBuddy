@@ -741,6 +741,9 @@ target_include_directories( eeschema_kiface_objects
 
 target_link_libraries( eeschema_kiface_objects
     PUBLIC
+        trace_sch
+        trace_model
+        kitrace
         common
         libwmf_orcad
         emf2svg

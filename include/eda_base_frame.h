@@ -659,6 +659,15 @@ public:
     virtual PICKED_ITEMS_LIST* PopCommandFromRedoList();
 
     virtual int GetUndoCommandCount() const { return m_undoList.m_CommandsList.size(); }
+
+    /// Description of the undo entry at \a aIndex (0 is the oldest), or empty when out of range.
+    wxString GetUndoCommandDescription( int aIndex ) const
+    {
+        if( aIndex < 0 || aIndex >= GetUndoCommandCount() )
+            return wxEmptyString;
+
+        return m_undoList.m_CommandsList[aIndex]->GetDescription();
+    }
     virtual int GetRedoCommandCount() const { return m_redoList.m_CommandsList.size(); }
 
     virtual wxString GetUndoActionDescription() const;
