@@ -1,0 +1,1020 @@
+/*
+ * This program source code file is part of Trace, a fork of KiCad.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <trace/pcb/net_router.h>
+
+#include <board.h>
+#include <board_design_settings.h>
+#include <drc/drc_engine.h>
+#include <footprint.h>
+#include <geometry/shape_compound.h>
+#include <geometry/shape_poly_set.h>
+#include <pad.h>
+#include <pcb_shape.h>
+#include <pcb_track.h>
+#include <zone.h>
+
+#include <trace/agent/tool_registry.h>
+#include <trace/pcb/clearance_check.h>
+#include <trace/pcb/net_roles.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <queue>
+
+
+namespace
+{
+
+constexpr int   CELL = 25000;          ///< grid pitch, 0.025 mm: fine enough for 0.4 mm pitch pads
+constexpr int   MARGIN = CELL;         ///< a segment between free cell centres, or landed on a pad, stays clear
+constexpr int   SNAP = 110000;         ///< BuildTrack moves an end this close to a pad or track end
+constexpr int   ROOM = 100000;         ///< tracks keep 0.1 mm more from other nets' pads where they can
+constexpr int   NECK_REACH = 1000000;  ///< a track narrows only within 1 mm of its end pads
+constexpr int   ZONE_REACH = 1000000;  ///< a zone is entered within 1 mm of its ratsnest anchor
+constexpr int   WINDOWS[] = { 1500000, 5000000, 12000000 }; ///< search reach round the ends, in turn
+constexpr float VIA_COST = 60;         ///< costs are in cells: a via costs 1.5 mm of track
+constexpr float BEND_COST[] = { 0, 4, 20, 60 }; ///< turning 0, 45, 90 or 135 degrees; never 180
+constexpr float RIP_COST = 30;         ///< per cell over rippable copper: crossing a track costs ~20 mm
+constexpr float HISTORY_STEP = 2;      ///< history cost added per conflict at a contested place
+constexpr int   CONGESTION_PITCH = 200000; ///< history is kept per 0.2 mm
+constexpr float GREED = 1.2f;          ///< heuristic weight: paths at most 20% dearer, found far faster
+constexpr float ROOM_COST = 1;         ///< per cell inside another pad's extra room
+constexpr float NECK_COST = 1;         ///< per cell where the track is narrowed
+constexpr float AXIS_COST = 0.15f;     ///< per cell against the layer's preferred direction
+constexpr float PAD_COST = 20;         ///< leaving or entering a pad off its long axis
+
+const int DX[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
+const int DY[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+
+/// What a track centred on a cell would do, worst last.
+enum : uint8_t { FREE, ROOM_CELL, NECK_CELL, BLOCKED };
+
+
+/// The search window: per copper layer a track state per cell, and one via map for all layers.
+struct ROUTE_GRID
+{
+    VECTOR2I                          origin; ///< centre of cell 0
+    int                               w = 0;
+    int                               h = 0;
+    std::vector<std::vector<uint8_t>> track;
+    std::vector<uint8_t>              via;    ///< 1 where a via does not fit
+    std::vector<std::vector<uint8_t>> soft;   ///< per layer: 1 where a track would hit rippable copper
+    std::vector<uint8_t>              viaSoft;
+
+    VECTOR2I At( int aCell ) const { return origin + VECTOR2I( aCell % w * CELL, aCell / w * CELL ); }
+
+    VECTOR2I Xy( int aCell ) const { return VECTOR2I( aCell % w, aCell / w ); }
+
+    /// The cell nearest aPos, or -1 outside the window.
+    int Nearest( const VECTOR2I& aPos ) const
+    {
+        int x = int( std::lround( double( aPos.x - origin.x ) / CELL ) );
+        int y = int( std::lround( double( aPos.y - origin.y ) / CELL ) );
+        return x < 0 || y < 0 || x >= w || y >= h ? -1 : y * w + x;
+    }
+
+    /// Call aFn( cell, distance ) for each cell whose centre is closer than aReach to aShape.
+    template <typename FN>
+    void ForCells( const SHAPE& aShape, int aReach, FN aFn ) const
+    {
+        if( aShape.Type() == SH_COMPOUND )
+        {
+            for( const SHAPE* s : static_cast<const SHAPE_COMPOUND&>( aShape ).Shapes() )
+                ForCells( *s, aReach, aFn );
+
+            return;
+        }
+
+        BOX2I box = aShape.BBox( aReach );
+        int   x0 = std::max( 0, int( ( box.GetLeft() - origin.x ) / CELL ) );
+        int   y0 = std::max( 0, int( ( box.GetTop() - origin.y ) / CELL ) );
+        int   x1 = std::min( w - 1, int( ( box.GetRight() - origin.x ) / CELL ) + 1 );
+        int   y1 = std::min( h - 1, int( ( box.GetBottom() - origin.y ) / CELL ) + 1 );
+
+        for( int y = y0; y <= y1; ++y )
+        {
+            for( int x = x0; x <= x1; ++x )
+            {
+                int actual = 0;
+
+                if( aShape.Collide( At( y * w + x ), aReach, &actual ) && actual < aReach )
+                    aFn( y * w + x, actual );
+            }
+        }
+    }
+};
+
+
+int sign( int aV )
+{
+    return ( aV > 0 ) - ( aV < 0 );
+}
+
+
+/// The DX/DY index of the octilinear direction from aA to aB.
+int dirOf( const VECTOR2I& aA, const VECTOR2I& aB )
+{
+    int d = 0;
+
+    while( DX[d] != sign( aB.x - aA.x ) || DY[d] != sign( aB.y - aA.y ) )
+        ++d;
+
+    return d;
+}
+
+
+int dirTurn( int aFrom, int aTo )
+{
+    int t = std::abs( aFrom - aTo ) % 8;
+    return std::min( t, 8 - t );
+}
+
+
+/// Directions (bit per DX/DY index) along a pad's long axis, or both axes for a square pad; all
+/// eight for anything else or a pad turned off the 45 degree grid.
+int padAxes( const BOARD_CONNECTED_ITEM& aItem )
+{
+    if( aItem.Type() != PCB_PAD_T )
+        return 0xFF;
+
+    const PAD& pad = static_cast<const PAD&>( aItem );
+    VECTOR2I   size = pad.GetSize( pad.GetPrincipalLayer() );
+    double     steps = pad.GetOrientation().AsDegrees() / 45;
+
+    if( std::abs( steps - std::round( steps ) ) > 1e-6 )
+        return 0xFF;
+
+    int mask = size.x > size.y * 6 / 5 ? 0x11 : size.y > size.x * 6 / 5 ? 0x44 : 0x55;
+    int k = ( ( -int( std::round( steps ) ) ) % 8 + 8 ) % 8; // counter-clockwise on screen is -y
+
+    return ( ( mask << k ) | ( mask >> ( 8 - k ) ) ) & 0xFF;
+}
+
+
+int64_t congestionKey( size_t aLayer, const VECTOR2I& aPos )
+{
+    int64_t x = aPos.x / CONGESTION_PITCH;
+    int64_t y = aPos.y / CONGESTION_PITCH;
+    return ( int64_t( aLayer ) << 56 ) ^ ( ( x & 0xFFFFFFF ) << 28 ) ^ ( y & 0xFFFFFFF );
+}
+
+
+/// Where a connection ends: a pad's or via's box, else (a track or a zone) only the anchor point.
+BOX2I endBox( const BOARD_CONNECTED_ITEM& aItem, const VECTOR2I& aAnchor )
+{
+    if( aItem.Type() == PCB_PAD_T || aItem.Type() == PCB_VIA_T )
+        return aItem.GetBoundingBox();
+
+    return BOX2I( aAnchor, VECTOR2I( 0, 0 ) );
+}
+
+
+/// aPoints without the middle of straight runs.
+std::vector<VECTOR2I> corners( const std::vector<VECTOR2I>& aPoints )
+{
+    std::vector<VECTOR2I> pts;
+
+    for( const VECTOR2I& p : aPoints )
+    {
+        if( pts.size() >= 2 )
+        {
+            VECTOR2I d1 = pts.back() - pts[pts.size() - 2];
+            VECTOR2I d2 = p - pts.back();
+
+            if( int64_t( d1.x ) * d2.y == int64_t( d1.y ) * d2.x && d1.Dot( d2 ) > 0 )
+                pts.pop_back();
+        }
+
+        pts.push_back( p );
+    }
+
+    return pts;
+}
+
+
+/**
+ * End an octilinear polyline exactly on aTarget, a fraction of a cell off its last point: the last
+ * corner slides along the segment before it, so every segment keeps its direction.
+ */
+void land( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget )
+{
+    size_t n = aPts.size() - 1;
+
+    if( n >= 2 && aPts[n] != aTarget )
+    {
+        VECTOR2I d1( sign( aPts[n - 1].x - aPts[n - 2].x ), sign( aPts[n - 1].y - aPts[n - 2].y ) );
+        VECTOR2I d2( sign( aPts[n].x - aPts[n - 1].x ), sign( aPts[n].y - aPts[n - 1].y ) );
+        VECTOR2I v = aTarget - aPts[n - 1];
+        int      det = d1.x * d2.y - d1.y * d2.x;
+
+        if( det != 0 )
+        {
+            int      s = ( v.x * d2.y - v.y * d2.x ) / det;
+            int      u = ( d1.x * v.y - d1.y * v.x ) / det;
+            VECTOR2I corner = aPts[n - 1] + d1 * s;
+
+            if( u > 0 && ( corner - aPts[n - 2] ).Dot( d1 ) > 0 )
+                aPts[n - 1] = corner;
+        }
+    }
+
+    aPts[n] = aTarget;
+}
+
+} // namespace
+
+
+void AddCongestion( CONGESTION& aCongestion, const std::vector<PCB_LAYER_ID>& aLayers, const BOARD_ITEM& aItem )
+{
+    const auto* track = dynamic_cast<const PCB_TRACK*>( &aItem );
+
+    if( !track )
+        return;
+
+    VECTOR2D span( track->GetEnd() - track->GetStart() );
+    int      steps = int( span.EuclideanNorm() / ( CONGESTION_PITCH / 2 ) ) + 1;
+
+    for( size_t l = 0; l < aLayers.size(); ++l )
+    {
+        if( !track->IsOnLayer( aLayers[l] ) )
+            continue;
+
+        for( int i = 0; i <= steps; ++i )
+            aCongestion[congestionKey( l, track->GetStart() + VECTOR2I( span * ( double( i ) / steps ) ) )] += HISTORY_STEP;
+    }
+}
+
+
+NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> aArcCorners,
+                        const std::set<KIID>& aRippable ) :
+        m_board( aBoard ),
+        m_net( aNet ),
+        m_arcCorners( aArcCorners ),
+        m_layers( aBoard.GetEnabledLayers().CuStack() ),
+        m_rippable( aRippable )
+{
+    BOARD_DESIGN_SETTINGS& bds = aBoard.GetDesignSettings();
+    DRC_ENGINE*            drc = bds.m_DRCEngine.get();
+    DEFAULTS               dflt = DefaultsFor( aBoard, aNet, F_Cu );
+    int                    code = aNet.GetNetCode();
+
+    m_width = dflt.widthIU;
+    m_via = dflt.viaSizeIU;
+
+    // A track of the net, only to ask the rules for its width and its clearance to each obstacle
+    PCB_TRACK probe( &aBoard );
+    probe.SetNet( &aNet );
+    probe.SetWidth( m_width );
+    probe.SetLayer( F_Cu );
+
+    m_minWidth = std::max( bds.m_TrackMinWidth,
+                           drc->EvalRules( TRACK_WIDTH_CONSTRAINT, &probe, nullptr, F_Cu ).GetValue().Min() );
+
+    auto rule = [&]( DRC_CONSTRAINT_T aType, const BOARD_ITEM* aOther, PCB_LAYER_ID aLayer )
+    {
+        probe.SetLayer( aLayer );
+        return std::max( 0, drc->EvalRules( aType, &probe, aOther, aLayer ).GetValue().Min() );
+    };
+
+    auto add = [&]( std::shared_ptr<SHAPE> aShape, int aLayer, int aTrack, int aVia, bool aPad, bool aSoft = false )
+    {
+        BOX2I box = aShape->BBox();
+        m_obstacles.push_back( { std::move( aShape ), box, aLayer, aTrack, aVia, aPad, aSoft } );
+    };
+
+    // Copper of other nets: its clearance on every layer it is on, and its hole on every layer
+    auto obstacle = [&]( BOARD_ITEM* aItem )
+    {
+        auto* connected = dynamic_cast<BOARD_CONNECTED_ITEM*>( aItem );
+        bool  sameNet = connected && connected->GetNetCode() == code;
+        bool  pad = aItem->Type() == PCB_PAD_T;
+        bool  soft = m_rippable.count( aItem->m_Uuid ) > 0;
+
+        for( size_t l = 0; l < m_layers.size(); ++l )
+        {
+            if( !aItem->IsOnLayer( m_layers[l] ) )
+                continue;
+
+            if( sameNet && pad ) // no via on the net's own pads
+                add( aItem->GetEffectiveShape( m_layers[l] ), -1, -1, 0, false );
+            else if( !sameNet )
+            {
+                int clr = rule( CLEARANCE_CONSTRAINT, aItem, m_layers[l] );
+                add( aItem->GetEffectiveShape( m_layers[l] ), int( l ), clr, clr, pad, soft );
+            }
+        }
+
+        if( !sameNet && aItem->HasHole() )
+        {
+            std::shared_ptr<SHAPE> hole = aItem->GetEffectiveHoleShape();
+
+            for( size_t l = 0; l < m_layers.size(); ++l )
+            {
+                int clr = rule( HOLE_CLEARANCE_CONSTRAINT, aItem, m_layers[l] );
+                add( hole, int( l ), clr, clr, false, soft );
+            }
+        }
+    };
+
+    auto drawing = [&]( BOARD_ITEM* aItem )
+    {
+        if( aItem->GetLayer() == Edge_Cuts )
+        {
+            int clr = std::max( 0, drc->EvalRules( EDGE_CLEARANCE_CONSTRAINT, aItem, &probe, UNDEFINED_LAYER )
+                                           .GetValue().Min() );
+            std::shared_ptr<SHAPE> shape = aItem->GetEffectiveShape( Edge_Cuts );
+
+            for( size_t l = 0; l < m_layers.size(); ++l )
+                add( shape, int( l ), clr, clr, false );
+        }
+        else if( aItem->Type() == PCB_SHAPE_T && aItem->IsOnCopperLayer() )
+        {
+            obstacle( aItem );
+        }
+    };
+
+    // Rule areas forbid tracks or vias inside their outline; copper zone fills are refilled, so ignored
+    auto keepout = [&]( ZONE* aZone )
+    {
+        if( !aZone->GetIsRuleArea() )
+            return;
+
+        auto outline = std::make_shared<SHAPE_POLY_SET>( *aZone->Outline() );
+
+        for( size_t l = 0; l < m_layers.size(); ++l )
+        {
+            if( aZone->IsOnLayer( m_layers[l] ) )
+            {
+                add( outline, int( l ), aZone->GetDoNotAllowTracks() ? 0 : -1,
+                     aZone->GetDoNotAllowVias() ? 0 : -1, false );
+            }
+        }
+    };
+
+    for( PCB_TRACK* t : aBoard.Tracks() )
+    {
+        obstacle( t );
+
+        if( t->GetNetCode() == code )
+            m_snaps.insert( m_snaps.end(), { t->GetStart(), t->GetEnd() } );
+    }
+
+    for( BOARD_ITEM* d : aBoard.Drawings() )
+        drawing( d );
+
+    for( ZONE* z : aBoard.Zones() )
+        keepout( z );
+
+    for( FOOTPRINT* fp : aBoard.Footprints() )
+    {
+        for( PAD* pad : fp->Pads() )
+        {
+            obstacle( pad );
+
+            if( pad->GetNetCode() == code )
+                m_snaps.push_back( pad->GetPosition() );
+        }
+
+        for( BOARD_ITEM* g : fp->GraphicalItems() )
+            drawing( g );
+
+        for( ZONE* z : fp->Zones() )
+            keepout( z );
+    }
+}
+
+
+NET_ROUTE NET_ROUTER::Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
+                              const VECTOR2I& aToPos, const CONGESTION* aCongestion )
+{
+    // Narrow at most to the smaller end pad, never below the rules' minimum
+    int neck = m_width;
+
+    for( BOARD_CONNECTED_ITEM* end : { &aFrom, &aTo } )
+    {
+        if( end->Type() == PCB_PAD_T )
+        {
+            PAD&     pad = *static_cast<PAD*>( end );
+            VECTOR2I size = pad.GetSize( pad.GetPrincipalLayer() );
+            neck = std::min( { neck, size.x, size.y } );
+        }
+    }
+
+    neck = std::max( neck, m_minWidth );
+
+    NET_ROUTE out;
+
+    for( int reach : WINDOWS )
+    {
+        BOX2I window = endBox( aFrom, aFromPos );
+        window.Merge( endBox( aTo, aToPos ) );
+        window.Inflate( reach );
+
+        bool retry = false;
+        out = routeIn( aFrom, aFromPos, aTo, aToPos, window, neck, aCongestion, retry );
+
+        if( !retry )
+            break;
+    }
+
+    return out;
+}
+
+
+NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
+                               const VECTOR2I& aToPos, const BOX2I& aWindow, int aNeck,
+                               const CONGESTION* aCongestion, bool& aRetry )
+{
+    size_t layers = m_layers.size();
+    int    halfW = m_width / 2;
+    int    halfN = aNeck / 2;
+    int    halfV = m_via / 2;
+
+    // The grid has a cell centre on aFromPos
+    ROUTE_GRID map;
+    map.origin = aFromPos - VECTOR2I( ( aFromPos.x - aWindow.GetLeft() ) / CELL * CELL,
+                                      ( aFromPos.y - aWindow.GetTop() ) / CELL * CELL );
+    map.w = ( aWindow.GetRight() - map.origin.x ) / CELL + 1;
+    map.h = ( aWindow.GetBottom() - map.origin.y ) / CELL + 1;
+
+    size_t plane = size_t( map.w ) * map.h;
+    map.track.assign( layers, std::vector<uint8_t>( plane, FREE ) );
+    map.via.assign( plane, 0 );
+    map.soft.assign( layers, std::vector<uint8_t>( aCongestion ? plane : 0, 0 ) );
+    map.viaSoft.assign( aCongestion ? plane : 0, 0 );
+
+    for( const OBSTACLE& o : m_obstacles )
+    {
+        int trackReach = o.track < 0 ? 0 : o.track + MARGIN + halfW + ( o.pad ? ROOM : 0 );
+        int viaReach = o.via < 0 ? 0 : o.via + MARGIN + halfV;
+        int reach = std::max( trackReach, viaReach );
+
+        if( !BOX2I( o.box ).Inflate( reach ).Intersects( aWindow ) )
+            continue;
+
+        // A rip-up search may cross rippable copper, at a cost
+        if( o.soft && aCongestion )
+        {
+            map.ForCells( *o.shape, reach,
+                          [&]( int aCell, int aDist )
+                          {
+                              if( aDist < o.track + MARGIN + halfW )
+                                  map.soft[o.layer][aCell] = 1;
+
+                              if( aDist < viaReach )
+                                  map.viaSoft[aCell] = 1;
+                          } );
+            continue;
+        }
+
+        map.ForCells( *o.shape, reach,
+                      [&]( int aCell, int aDist )
+                      {
+                          if( o.track >= 0 )
+                          {
+                              int     base = o.track + MARGIN;
+                              uint8_t state = aDist < base + halfN   ? BLOCKED
+                                              : aDist < base + halfW ? NECK_CELL
+                                              : aDist < trackReach   ? ROOM_CELL
+                                                                     : FREE;
+                              uint8_t& cell = map.track[o.layer][aCell];
+                              cell = std::max( cell, state );
+                          }
+
+                          if( o.via >= 0 && aDist < viaReach )
+                              map.via[aCell] = 1;
+                      } );
+    }
+
+    // Narrowed cells are usable only near the two ends
+    BOX2I   fromBox = endBox( aFrom, aFromPos );
+    BOX2I   toBox = endBox( aTo, aToPos );
+    int64_t neckReach2 = int64_t( NECK_REACH ) * NECK_REACH;
+
+    auto passable = [&]( size_t aLayer, int aCell )
+    {
+        uint8_t s = map.track[aLayer][aCell];
+
+        if( s != NECK_CELL )
+            return s < NECK_CELL;
+
+        VECTOR2I p = map.At( aCell );
+        return fromBox.SquaredDistance( p ) <= neckReach2 || toBox.SquaredDistance( p ) <= neckReach2;
+    };
+
+    // Ends: the anchor (a pad or via centre) when it is free; else any free cell of the item away
+    // from the points BuildTrack would snap an end to, for a zone only its fill near the anchor
+    auto ends = [&]( BOARD_CONNECTED_ITEM& aItem, const VECTOR2I& aAnchor, std::vector<int>& aOut )
+    {
+        int anchor = map.Nearest( aAnchor );
+
+        for( size_t l = 0; l < layers && anchor >= 0; ++l )
+        {
+            if( aItem.IsOnLayer( m_layers[l] ) && passable( l, anchor ) )
+                aOut.push_back( int( l * plane + anchor ) );
+        }
+
+        if( !aOut.empty() )
+            return true;
+
+        for( size_t l = 0; l < layers; ++l )
+        {
+            if( !aItem.IsOnLayer( m_layers[l] ) )
+                continue;
+
+            auto consider = [&]( int aCell, int )
+            {
+                VECTOR2I at = map.At( aCell );
+
+                for( const VECTOR2I& s : m_snaps )
+                {
+                    if( s != at && ( s - at ).EuclideanNorm() <= SNAP )
+                        return;
+                }
+
+                if( passable( l, aCell ) )
+                    aOut.push_back( int( l * plane + aCell ) );
+            };
+
+            if( aItem.Type() != PCB_ZONE_T )
+            {
+                map.ForCells( *aItem.GetEffectiveShape( m_layers[l] ), 1, consider );
+                continue;
+            }
+
+            const ZONE& zone = static_cast<const ZONE&>( aItem );
+            int         reach = ZONE_REACH / CELL;
+            VECTOR2I    c = map.Xy( std::max( anchor, 0 ) );
+
+            for( int y = std::max( 0, c.y - reach ); y <= std::min( map.h - 1, c.y + reach ) && anchor >= 0; ++y )
+            {
+                for( int x = std::max( 0, c.x - reach ); x <= std::min( map.w - 1, c.x + reach ); ++x )
+                {
+                    if( zone.HitTestFilledArea( m_layers[l], map.At( y * map.w + x ) ) )
+                        consider( y * map.w + x, 0 );
+                }
+            }
+        }
+
+        return false;
+    };
+
+    VECTOR2I toAnchor = aTo.Type() == PCB_PAD_T || aTo.Type() == PCB_VIA_T ? aTo.GetPosition() : aToPos;
+
+    std::vector<int> starts, goals;
+    ends( aFrom, aFromPos, starts );
+    bool             toExact = ends( aTo, toAnchor, goals );
+    NET_ROUTE        out;
+
+    if( starts.empty() || goals.empty() )
+    {
+        VECTOR2I at = starts.empty() ? aFromPos : toAnchor;
+        out.failure = "a pad has no clear exit, even narrowed to the minimum track width";
+
+        for( const OBSTACLE& o : m_obstacles )
+        {
+            if( o.track == 0 && o.shape->Type() == SH_POLY_SET && o.shape->Collide( at ) )
+            {
+                out.failure = "a pad lies inside a rule area that forbids tracks; move the part or the "
+                              "rule area";
+            }
+        }
+
+        return out;
+    }
+
+    std::vector<uint8_t> target( plane * layers, 0 );
+
+    for( int g : goals )
+        target[g] = 1;
+
+    // A plain flood fill first: it proves a window hopeless far faster than an exhaustive A*
+    std::vector<uint8_t> seen( target.size(), 0 );
+    std::vector<int>     queue( starts );
+    bool                 reachable = false;
+
+    for( int s : starts )
+        seen[s] = 1;
+
+    for( size_t q = 0; q < queue.size() && !reachable; ++q )
+    {
+        int    node = queue[q];
+        int    cell = int( node % plane );
+        size_t l = node / plane;
+        int    x = cell % map.w;
+        int    y = cell / map.w;
+
+        reachable = target[node];
+
+        auto visit = [&]( size_t aLayer, int aCell )
+        {
+            size_t next = aLayer * plane + aCell;
+
+            if( !seen[next] && passable( aLayer, aCell ) )
+            {
+                seen[next] = 1;
+                queue.push_back( int( next ) );
+            }
+        };
+
+        for( int d = 0; d < 8; ++d )
+        {
+            if( x + DX[d] >= 0 && y + DY[d] >= 0 && x + DX[d] < map.w && y + DY[d] < map.h )
+                visit( l, ( y + DY[d] ) * map.w + x + DX[d] );
+        }
+
+        for( size_t l2 = 0; l2 < layers && !map.via[cell]; ++l2 )
+            visit( l2, cell );
+    }
+
+    if( !reachable )
+    {
+        aRetry = true;
+        out.failure = "no path keeps the clearances on any copper layer; move parts apart, or free room "
+                      "near the pads";
+        return out;
+    }
+
+    // A*: costs in cells; the octile distance to the target box never overestimates them, and is
+    // weighted a little to search far fewer cells
+    BOX2I goal = toExact ? BOX2I( map.At( goals.front() % plane ), VECTOR2I( 0, 0 ) ) : toBox;
+    int   fromAxes = padAxes( aFrom );
+    int   toAxes = padAxes( aTo );
+
+    auto heuristic = [&]( int aCell )
+    {
+        VECTOR2I p = map.At( aCell );
+        double   dx = std::max( { 0, goal.GetLeft() - p.x, p.x - goal.GetRight() } ) / double( CELL );
+        double   dy = std::max( { 0, goal.GetTop() - p.y, p.y - goal.GetBottom() } ) / double( CELL );
+        return float( std::max( dx, dy ) + ( M_SQRT2 - 1 ) * std::min( dx, dy ) );
+    };
+
+    std::vector<float>  cost( target.size(), std::numeric_limits<float>::max() );
+    std::vector<int>    parent( target.size(), -1 );
+    std::vector<int8_t> dir( target.size(), -1 );
+
+    using ENTRY = std::pair<float, int>;
+    std::priority_queue<ENTRY, std::vector<ENTRY>, std::greater<ENTRY>> open;
+
+    // Weighted A* need not reopen a cell it has expanded; doing so only multiplies the work
+    std::vector<uint8_t>& closed = seen;
+    std::fill( closed.begin(), closed.end(), 0 );
+
+    auto relax = [&]( int aNode, int aFrom, float aCost, int aDir )
+    {
+        if( !closed[aNode] && aCost < cost[aNode] )
+        {
+            cost[aNode] = aCost;
+            parent[aNode] = aFrom;
+            dir[aNode] = int8_t( aDir );
+            open.push( { aCost + GREED * heuristic( int( aNode % plane ) ), aNode } );
+        }
+    };
+
+    for( int s : starts )
+        relax( s, -1, 0, -1 );
+
+    int found = -1;
+
+    while( !open.empty() )
+    {
+        auto [f, node] = open.top();
+        open.pop();
+
+        int    cell = int( node % plane );
+        size_t l = node / plane;
+
+        if( closed[node] || f > cost[node] + GREED * heuristic( cell ) + 1e-3f )
+            continue;
+
+        closed[node] = 1;
+
+        if( target[node] )
+        {
+            found = node;
+            break;
+        }
+
+        int  x = cell % map.w;
+        int  y = cell / map.w;
+        bool horizontal = l % 2 == 0; // preferred direction: alternate layers from the top
+
+        for( int d = 0; d < 8; ++d )
+        {
+            int nx = x + DX[d];
+            int ny = y + DY[d];
+            int turn = dir[node] < 0 ? 0 : dirTurn( dir[node], d );
+
+            if( nx < 0 || ny < 0 || nx >= map.w || ny >= map.h || turn > 3 || !passable( l, ny * map.w + nx ) )
+                continue;
+
+            int     next = int( l * plane + ny * map.w + nx );
+            uint8_t state = map.track[l][ny * map.w + nx];
+            float   len = d % 2 ? float( M_SQRT2 ) : 1.0f;
+            float   step = len + BEND_COST[turn];
+
+            step += len * ( state == ROOM_CELL ? ROOM_COST : state == NECK_CELL ? NECK_COST : 0 );
+
+            if( d % 2 == 0 && ( d % 4 == 0 ) != horizontal )
+                step += len * AXIS_COST;
+
+            if( ( parent[node] < 0 && !( fromAxes >> d & 1 ) ) || ( target[next] && !( toAxes >> d & 1 ) ) )
+                step += PAD_COST;
+
+            if( aCongestion && map.soft[l][ny * map.w + nx] )
+            {
+                auto it = aCongestion->find( congestionKey( l, map.At( ny * map.w + nx ) ) );
+                step += len * ( RIP_COST + ( it == aCongestion->end() ? 0 : it->second ) );
+            }
+
+            relax( next, node, cost[node] + step, d );
+        }
+
+        for( size_t l2 = 0; l2 < layers && !map.via[cell]; ++l2 )
+        {
+            if( l2 != l && passable( l2, cell ) )
+            {
+                float rip = aCongestion && map.viaSoft[cell] ? RIP_COST * 10 : 0;
+                relax( int( l2 * plane + cell ), node, cost[node] + VIA_COST + rip, -1 );
+            }
+        }
+    }
+
+    if( found < 0 )
+    {
+        aRetry = true;
+        out.failure = "no path keeps the clearances on any copper layer; move parts apart, or free room "
+                      "near the pads";
+        return out;
+    }
+
+    // Back to front, then cut into runs per layer, joined by vias
+    std::vector<int> path;
+
+    for( int n = found; n >= 0; n = parent[n] )
+        path.push_back( n );
+
+    std::reverse( path.begin(), path.end() );
+
+    struct RUN
+    {
+        size_t                layer;
+        std::vector<VECTOR2I> cells; ///< corner cells, as x, y
+    };
+
+    std::vector<RUN> runs;
+
+    for( int n : path )
+    {
+        size_t l = n / plane;
+
+        if( runs.empty() || runs.back().layer != l )
+            runs.push_back( { l, {} } );
+
+        runs.back().cells.push_back( map.Xy( int( n % plane ) ) );
+    }
+
+    // Walk the octilinear segment aA -> aB on aLayer: false if a cell is not passable; counts the
+    // cells that cost extra into aTight
+    auto walk = [&]( size_t aLayer, const VECTOR2I& aA, const VECTOR2I& aB, int& aTight )
+    {
+        VECTOR2I d( sign( aB.x - aA.x ), sign( aB.y - aA.y ) );
+
+        for( VECTOR2I p = aA; p != aB; )
+        {
+            p += d;
+            int c = p.y * map.w + p.x;
+
+            if( !passable( aLayer, c ) )
+                return false;
+
+            aTight += map.track[aLayer][c] != FREE;
+        }
+
+        return true;
+    };
+
+    // Whether the segment aA -> aB leaves or enters a pad along its axis, when it is the path's
+    // first or last
+    auto axial = [&]( const RUN& aRun, const VECTOR2I& aA, const VECTOR2I& aB, bool aFirst, bool aLast )
+    {
+        int d = dirOf( aA, aB );
+
+        return !( aFirst && &aRun == &runs.front() && !( fromAxes >> d & 1 ) )
+               && !( aLast && &aRun == &runs.back() && !( toAxes >> d & 1 ) );
+    };
+
+    // String pulling: from each corner, jump to the farthest later corner that one straight or one
+    // 45 degree bend reaches through cells as free as the path it replaces, keeping pad exits axial
+    for( RUN& run : runs )
+    {
+        std::vector<VECTOR2I> pts = corners( run.cells );
+        std::vector<VECTOR2I> pulled{ pts.front() };
+
+        for( size_t i = 0; i + 1 < pts.size(); )
+        {
+            size_t j = pts.size() - 1;
+
+            for( ; j > i + 1; --j )
+            {
+                int was = 0;
+
+                for( size_t k = i; k < j; ++k )
+                    walk( run.layer, pts[k], pts[k + 1], was );
+
+                VECTOR2I d = pts[j] - pts[i];
+                int      m = std::min( std::abs( d.x ), std::abs( d.y ) );
+                VECTOR2I diag( sign( d.x ) * m, sign( d.y ) * m );
+                bool     done = false;
+
+                for( const VECTOR2I& joint : { pts[i] + diag, pts[j] - diag } )
+                {
+                    int      now = 0;
+                    VECTOR2I first = joint == pts[i] ? pts[j] : joint;
+                    VECTOR2I last = joint == pts[j] ? pts[i] : joint;
+
+                    // No new turn sharper than 45 degrees, before, inside or after the shortcut
+                    int  enter = dirOf( pts[i], first );
+                    int  leave = dirOf( last, pts[j] );
+                    bool gentle = dirTurn( enter, leave ) <= 1
+                                  && ( pulled.size() < 2 || dirTurn( dirOf( pulled[pulled.size() - 2], pts[i] ), enter ) <= 1 )
+                                  && ( j + 1 == pts.size() || dirTurn( leave, dirOf( pts[j], pts[j + 1] ) ) <= 1 );
+
+                    if( gentle && walk( run.layer, pts[i], joint, now ) && walk( run.layer, joint, pts[j], now )
+                        && now <= was && axial( run, pts[i], first, i == 0, false )
+                        && axial( run, last, pts[j], false, j + 1 == pts.size() ) )
+                    {
+                        if( joint != pts[i] && joint != pts[j] )
+                            pulled.push_back( joint );
+
+                        done = true;
+                        break;
+                    }
+                }
+
+                if( done )
+                    break;
+            }
+
+            pulled.push_back( pts[j] );
+            i = j;
+        }
+
+        run.cells = corners( pulled );
+    }
+
+    wxString netName = m_net.GetNetname();
+
+    auto build = [&]( bool aSmooth )
+    {
+        BUILT built;
+
+        for( size_t r = 0; r < runs.size(); ++r )
+        {
+            const RUN&            run = runs[r];
+            std::vector<VECTOR2I> pts;
+
+            for( const VECTOR2I& c : run.cells )
+                pts.push_back( map.At( c.y * map.w + c.x ) );
+
+            if( r + 1 == runs.size() && toExact && pts.size() >= 2 )
+                land( pts, toAnchor );
+
+            if( r > 0 )
+            {
+                BUILT via = BuildVia( m_board, netName, pts.front(), m_layers.front(), m_layers.back(),
+                                      std::nullopt, std::nullopt );
+                built.items.push_back( std::move( via.items.front() ) );
+            }
+
+            // Split where the track must narrow: a narrow piece runs from the last wide cell to
+            // the first wide cell again, so no full width end sits on a narrowed cell
+            auto narrowAt = [&]( const VECTOR2I& aPos )
+            {
+                int cell = map.Nearest( aPos );
+                return cell >= 0 && map.track[run.layer][cell] == NECK_CELL;
+            };
+
+            std::vector<VECTOR2I> split{ pts.front() };
+            bool                  narrow = narrowAt( pts.front() );
+
+            for( size_t k = 0; k + 1 < pts.size(); ++k )
+            {
+                VECTOR2I d( sign( pts[k + 1].x - pts[k].x ) * CELL, sign( pts[k + 1].y - pts[k].y ) * CELL );
+                VECTOR2I prev = pts[k];
+
+                for( VECTOR2I p = pts[k] + d; ( pts[k + 1] - p ).Dot( d ) > 0; prev = p, p += d )
+                {
+                    if( narrowAt( p ) == narrow )
+                        continue;
+
+                    VECTOR2I at = narrow ? p : prev;
+
+                    if( at != split.back() )
+                        split.push_back( at );
+
+                    narrow = !narrow;
+                }
+
+                split.push_back( pts[k + 1] );
+            }
+
+            if( split.size() < 2 )
+                continue;
+
+            TRACK_REQUEST req;
+            req.net = netName;
+            req.layer = m_layers[run.layer];
+            req.points = split;
+            req.snap45 = aSmooth;
+            req.arcCorners = aSmooth ? m_arcCorners : std::optional<bool>( false );
+
+            for( auto& item : BuildTrack( m_board, req ).items )
+            {
+                auto*    track = static_cast<PCB_TRACK*>( item.get() );
+                VECTOR2D span( track->GetEnd() - track->GetStart() );
+                int      steps = int( span.EuclideanNorm() / ( CELL / 2 ) ) + 1;
+
+                for( int i = 0; i <= steps; ++i )
+                {
+                    if( narrowAt( track->GetStart() + VECTOR2I( span * ( double( i ) / steps ) ) ) )
+                    {
+                        track->SetWidth( aNeck );
+                        break;
+                    }
+                }
+
+                built.items.push_back( std::move( item ) );
+            }
+        }
+
+        return built;
+    };
+
+    // Chamfered or rounded corners first; if they cost a clearance, plain corners
+    for( bool smooth : { true, false } )
+    {
+        BUILT built;
+
+        try
+        {
+            built = build( smooth );
+        }
+        catch( const TOOL_ERROR& )
+        {
+            continue; // an end snapped onto the net's own copper, leaving a zero length segment
+        }
+
+        std::vector<BOARD_ITEM*> items;
+        std::vector<UNCHECKED>   unchecked;
+        bool                     tight = false;
+
+        for( auto& item : built.items )
+            items.push_back( item.get() );
+
+        std::vector<KIID> victims;
+
+        // A hit on rippable copper names a victim in a rip-up search; any other hit is a failure
+        for( const DRC_HIT& hit : CheckItems( m_board, items, unchecked ) )
+        {
+            if( hit.kind.EndsWith( wxS( "_margin" ) ) )
+                continue;
+
+            auto rippable = std::find_if( hit.items.begin(), hit.items.end(),
+                                          [&]( const KIID& id ) { return m_rippable.count( id ) > 0; } );
+
+            if( aCongestion && rippable != hit.items.end() )
+                victims.push_back( *rippable );
+            else
+                tight = true;
+        }
+
+        if( !tight )
+        {
+            out.built = std::move( built );
+            out.victims = std::move( victims );
+            return out;
+        }
+    }
+
+    out.failure = "the path found would break another net's clearance; nothing was drawn";
+    return out;
+}

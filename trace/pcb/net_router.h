@@ -1,0 +1,112 @@
+/*
+ * This program source code file is part of Trace, a fork of KiCad.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef TRACE_NET_ROUTER_H
+#define TRACE_NET_ROUTER_H
+
+#include <trace/pcb/track_builder.h>
+
+#include <kiid.h>
+#include <math/box2.h>
+
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_map>
+
+class BOARD_ITEM;
+class NETINFO_ITEM;
+class SHAPE;
+
+
+/// A routed connection, or the reason there is none (then built is empty).
+struct NET_ROUTE
+{
+    BUILT             built;
+    std::string       failure;
+    std::vector<KIID> victims; ///< rippable items of other nets the path runs over (rip-up only)
+};
+
+
+/// History cost of contested places, PathFinder style: per copper layer index and 0.2 mm cell.
+using CONGESTION = std::unordered_map<int64_t, float>;
+
+/// Raise the history cost along aItem (a track or via), on the copper layers of aLayers it is on.
+void AddCongestion( CONGESTION& aCongestion, const std::vector<PCB_LAYER_ID>& aLayers, const BOARD_ITEM& aItem );
+
+
+/**
+ * Routes connections of one net.  The other nets' copper, holes, the board edge and rule-area
+ * keepouts are collected once with their clearances to the net, then rasterized for each
+ * connection into a 0.025 mm grid over a window round its two ends, which grows when no path is
+ * found.  An A* search over the enabled copper layers, with through vias to change layer, prefers
+ * few bends, short paths, the layer's preferred direction and room left near other nets' pads.
+ * The path is cut into the fewest 45 degree segments, built with BuildTrack and BuildVia at the
+ * net's widths (narrowed near the end pads only where the full width has no way out), then checked
+ * with CheckItems; a path that would short or cross another net is never returned.  Nothing is
+ * added to the board.
+ */
+class NET_ROUTER
+{
+public:
+    /// aRippable: other nets' tracks and vias a rip-up search may run over.
+    NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> aArcCorners,
+                const std::set<KIID>& aRippable = {} );
+
+    /**
+     * Connect the copper of aFrom, starting at aFromPos, to the copper of aTo near aToPos (the
+     * ratsnest anchors; a pad or via is entered at its centre).  With aCongestion the search may
+     * cross rippable copper at a cost (plus the history cost there); the items it would then
+     * conflict with are returned as victims, for the caller to rip up before adding the path.
+     */
+    NET_ROUTE Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
+                     const VECTOR2I& aToPos, const CONGESTION* aCongestion = nullptr );
+
+    /// One item's copper, hole or keepout on one layer, with the clearance the net keeps to it.
+    struct OBSTACLE
+    {
+        std::shared_ptr<SHAPE> shape;
+        BOX2I                  box;
+        int                    layer; ///< index into the copper stack; -1 blocks vias only
+        int                    track; ///< clearance for tracks, -1: tracks may cross
+        int                    via;   ///< clearance for vias, -1: vias may sit on it
+        bool                   pad;   ///< another net's pad: tracks keep some extra room
+        bool                   soft;  ///< rippable copper
+    };
+
+private:
+    /// One search in aWindow; aRetry is set when a larger window might find a path.
+    NET_ROUTE routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
+                       const VECTOR2I& aToPos, const BOX2I& aWindow, int aNeck, const CONGESTION* aCongestion,
+                       bool& aRetry );
+
+    BOARD&                    m_board;
+    NETINFO_ITEM&             m_net;
+    std::optional<bool>       m_arcCorners;
+    std::vector<PCB_LAYER_ID> m_layers;
+    int                       m_width;
+    int                       m_minWidth; ///< the rules' minimum track width
+    int                       m_via;
+    std::vector<OBSTACLE>     m_obstacles;
+    std::vector<VECTOR2I>     m_snaps;    ///< the net's pad centres and track ends
+    std::set<KIID>            m_rippable;
+};
+
+#endif
