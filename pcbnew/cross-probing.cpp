@@ -733,8 +733,56 @@ void PCB_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
         break;
 
     case MAIL_PCB_UPDATE:
-        m_toolManager->RunAction( ACTIONS::updatePcbFromSchematic );
+    {
+        if( payload != "trace-silent" )
+        {
+            m_toolManager->RunAction( ACTIONS::updatePcbFromSchematic );
+            break;
+        }
+
+        // Trace's Auto mode: the dialog's default options, no dialog and no drag; the report goes back
+        // in the payload
+        std::string netlistText;
+        Kiway().ExpressMail( FRAME_SCH, MAIL_SCH_GET_NETLIST, netlistText, this );
+
+        NETLIST netlist;
+
+        try
+        {
+            KICAD_NETLIST_READER reader( new STRING_LINE_READER( netlistText, _( "Eeschema netlist" ) ), &netlist );
+            reader.LoadNetlist();
+        }
+        catch( const IO_ERROR& ioe )
+        {
+            payload = "error: the schematic netlist could not be read: " + ioe.What().ToStdString();
+            break;
+        }
+
+        netlist.SortByReference();
+        netlist.SetFindByTimeStamp( true );
+        netlist.SetReplaceFootprints( true );
+
+        m_toolManager->DeactivateTool();
+        m_toolManager->RunAction( ACTIONS::selectionClear );
+
+        WX_STRING_REPORTER    reporter;
+        BOARD_NETLIST_UPDATER updater( this, GetBoard() );
+        updater.SetReporter( &reporter );
+        updater.SetIsDryRun( false );
+        updater.SetWillDrag( false );
+        updater.SetLookupByTimestamp( true );
+        updater.SetDeleteUnusedFootprints( false );
+        updater.SetReplaceFootprints( true );
+        updater.SetTransferGroups( false );
+        updater.SetOverrideLocks( false );
+        updater.SetUpdateFields( true );
+        updater.SetRemoveExtraFields( false );
+        updater.UpdateNetlist( netlist );
+
+        OnNetlistChanged( updater, nullptr, false );
+        payload = reporter.GetMessages().ToStdString();
         break;
+    }
 
     case MAIL_PCB_RECONCILE_NETS:
     {

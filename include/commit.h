@@ -163,6 +163,18 @@ public:
         return items;
     };
 
+    /// The copy of \a aItem staged before it was modified, or nullptr if there is none.
+    const EDA_ITEM* StagedCopy( const EDA_ITEM* aItem ) const
+    {
+        for( const COMMIT_LINE& entry : m_entries )
+        {
+            if( entry.m_item == aItem )
+                return entry.m_copy;
+        }
+
+        return nullptr;
+    }
+
 protected:
     struct COMMIT_LINE
     {
