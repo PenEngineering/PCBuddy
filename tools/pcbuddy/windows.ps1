@@ -18,7 +18,7 @@ cmake -S $src -B $build -G Ninja -Wno-dev -DCMAKE_BUILD_TYPE=Release `
     -DKICAD_USE_PCH=OFF -DKICAD_BUILD_I18N=OFF -DKICAD_BUILD_QA_TESTS=OFF `
     -DKICAD_WIN32_DPI_AWARE=ON -DKICAD_CONFIG_DIR=pcbuddy
 Check
-cmake --build $build; Check
+cmake --build $build -- -k 0; Check   # report every compile error, not just the first
 cmake --install $build; Check
 
 # Runtime files from vcpkg

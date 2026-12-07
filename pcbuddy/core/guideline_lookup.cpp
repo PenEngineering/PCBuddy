@@ -105,7 +105,7 @@ fs::path knowledgeDir( const std::string& aDir )
         return env;
 
     wxString stock = PATHS::GetStockDataPath() + wxS( "/pcbuddy/knowledge" );
-    fs::path installed( stock.fn_str().data() );
+    fs::path installed( stock.ToStdWstring() );
 
     if( fs::is_directory( installed ) )
         return installed;

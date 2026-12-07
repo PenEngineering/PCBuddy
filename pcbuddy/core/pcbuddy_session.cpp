@@ -139,8 +139,10 @@ std::time_t modified( const std::filesystem::path& aFile )
         return 0;
 
     // file_clock to system_clock without C++20's clock_cast
-    return std::chrono::system_clock::to_time_t( std::chrono::system_clock::now()
-                                                 + ( then - decltype( then )::clock::now() ) );
+    // The cast is for libc++, whose file_clock is finer than its system_clock
+    auto age = std::chrono::duration_cast<std::chrono::system_clock::duration>( then - decltype( then )::clock::now() );
+
+    return std::chrono::system_clock::to_time_t( std::chrono::system_clock::now() + age );
 }
 
 

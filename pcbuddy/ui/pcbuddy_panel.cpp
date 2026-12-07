@@ -425,7 +425,7 @@ private:
 
         for( const wxString& dir : dirs )
         {
-            std::ifstream in( std::filesystem::path( ( dir + wxS( "/system.md" ) ).fn_str().data() ) );
+            std::ifstream in( std::filesystem::path( ( dir + wxS( "/system.md" ) ).ToStdWstring() ) );
 
             if( in )
             {

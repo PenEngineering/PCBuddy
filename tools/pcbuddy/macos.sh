@@ -18,6 +18,14 @@ cd "$kmb"
 
 source ci/src/brew_deps.sh
 brew install "${BREW_DEPS[@]}" ccache
+
+# Homebrew's nng is 2.x, which dropped the API libs/kinng uses: build 1.x (static) in its place
+brew uninstall --ignore-dependencies nng
+git clone -q --depth 1 --branch v1.12.4 https://github.com/nanomsg/nng.git "$work/nng"
+cmake -S "$work/nng" -B "$work/nng/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$(brew --prefix)" \
+    -DNNG_TESTS=OFF -DNNG_TOOLS=OFF
+cmake --build "$work/nng/build" --parallel
+cmake --install "$work/nng/build"
 ci/src/get-wrangle-bundle.sh
 export PATH=$kmb/virtualenv/bin:$PATH
 
