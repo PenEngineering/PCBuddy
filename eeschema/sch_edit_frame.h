@@ -1229,7 +1229,7 @@ private:
     // functions of the editor frame.
     friend class SCH_EDITOR_CONTROL;
 
-    class SCH_TRACE_PANEL* m_tracePanel = nullptr;  ///< Trace agent chat.
+    class SCH_PCBUDDY_PANEL* m_pcbuddyPanel = nullptr;  ///< Trace agent chat.
 
     enum
     {

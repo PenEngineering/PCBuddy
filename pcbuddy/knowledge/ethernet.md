@@ -1,0 +1,39 @@
+# Ethernet 10/100
+
+- **id** eth-mdi-pairs: Route TD and RD pairs at 100 ohm differential, short, matched within the pair, no stubs, preferably on one layer without vias, never across a plane split.
+  - why: IEEE 802.3 cable impedance.
+  - source: TI SNLA079 (AN-1469)
+  - check: pair width, gap, skew and via count.
+- **id** eth-phy-termination: Place the PHY's line termination resistors and capacitor close to its pins; values depend on the PHY (DP838xx PHYTER uses 49.9 ohm 1 percent and 0.1 uF), so take them from its datasheet.
+  - why: some PHYs integrate them.
+  - source: TI SNLA079
+  - check: schematic against the PHY reference.
+- **id** eth-bob-smith: Terminate the cable-side center taps through 75 ohm to a common node and 1000 pF rated 2 kV or more to chassis ground.
+  - why: damps common-mode noise on the cable.
+  - exception: Power over Ethernet uses the center taps.
+  - source: TI SNLA079
+  - check: schematic.
+- **id** eth-chassis-ground: Connect the shielded RJ-45 shell to a chassis ground area that does not overlap system ground; bridge the two with footprints that can take 0 ohm, capacitors or beads.
+  - why: keeps cable noise and surges off logic ground, and leaves EMC options.
+  - source: TI SNLA079
+  - check: no plane overlap between chassis and system ground.
+- **id** eth-under-magnetics: Use magnetics with a common-mode choke; route nothing under them and void the planes under discrete magnetics.
+  - why: preserves isolation and avoids coupling.
+  - source: TI SNLA079
+  - check: no tracks or pours under the transformer.
+- **id** eth-phy-power: Give each PHY supply pin its own 0.1 uF between pin and plane via, plus 10 uF nearby; prefer 4 layers with solid ground.
+  - why: PHY transmit current.
+  - source: TI SNLA079
+  - check: one capacitor per supply pin.
+- **id** eth-mii-rmii: Keep MII/RMII traces under 6 inches and matched within 2 inches, with series resistors (about 50 ohm) at the driver if the PHY does not integrate them.
+  - why: setup and hold timing, edge reflections.
+  - source: TI SNLA079
+  - check: track lengths.
+- **id** eth-clock: Clock the PHY with a 25 MHz source within 50 ppm; an RMII PHY in slave mode needs 50 MHz.
+  - why: IEEE clock tolerance.
+  - source: TI SNLA079
+  - check: crystal or oscillator spec.
+- **id** eth-straps: Check every strap pin (often shared with LEDs) against the PHY datasheet; override internal pulls with a resistor strong enough (2.2 k on PHYTER).
+  - why: wrong strap sets address or mode at reset.
+  - source: TI SNLA079
+  - check: strap table against schematic.

@@ -111,7 +111,7 @@
 #include <tools/sch_selection_tool.h>
 #include <tools/sch_find_replace_tool.h>
 #include <trace_helpers.h>
-#include <trace/ui/sch_trace_panel.h>
+#include <pcbuddy/ui/sch_pcbuddy_panel.h>
 #include <unordered_set>
 #include <view/view_controls.h>
 #include <widgets/wx_infobar.h>
@@ -303,10 +303,10 @@ SCH_EDIT_FRAME::SCH_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                       .DestroyOnClose( false )
                       .Show( m_show_search ) );
 
-    m_tracePanel = new SCH_TRACE_PANEL( this );
-    m_auimgr.AddPane( m_tracePanel,
+    m_pcbuddyPanel = new SCH_PCBUDDY_PANEL( this );
+    m_auimgr.AddPane( m_pcbuddyPanel,
                       EDA_PANE()
-                              .Name( wxS( "TracePanel" ) )
+                              .Name( wxS( "PCBuddyPanel" ) )
                               .Right()
                               .Layer( 3 )
                               .Caption( _( "PCBuddy" ) )
@@ -644,8 +644,8 @@ SCH_EDIT_FRAME::~SCH_EDIT_FRAME()
     // The loader hands this frame's schematic to callers, so it must not outlive the frame
     EESCHEMA_HELPERS::SetSchEditFrame( nullptr );
 
-    if( m_tracePanel )
-        m_tracePanel->Shutdown();
+    if( m_pcbuddyPanel )
+        m_pcbuddyPanel->Shutdown();
 
     m_crossProbeFlashing = false;
     m_crossProbeFlashTimer.Stop();
@@ -891,7 +891,7 @@ void SCH_EDIT_FRAME::setupUIConditions()
 
     mgr->SetConditions( SCH_ACTIONS::showSearch,           CHECK( searchPaneCond ) );
     mgr->SetConditions( ACTIONS::showTrace,
-                        CHECK( [this]( const SELECTION& ) { return m_auimgr.GetPane( wxS( "TracePanel" ) ).IsShown(); } ) );
+                        CHECK( [this]( const SELECTION& ) { return m_auimgr.GetPane( wxS( "PCBuddyPanel" ) ).IsShown(); } ) );
     mgr->SetConditions( SCH_ACTIONS::showHierarchy,        CHECK( hierarchyNavigatorCond ) );
     mgr->SetConditions( SCH_ACTIONS::showNetNavigator,     CHECK( netNavigatorCond ) );
     mgr->SetConditions( ACTIONS::showProperties,           CHECK( propertiesCond ) );
@@ -1353,8 +1353,8 @@ bool SCH_EDIT_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 void SCH_EDIT_FRAME::doCloseWindow()
 {
     // The agent holds the schematic and the tool manager: stop it while both are still alive
-    if( m_tracePanel )
-        m_tracePanel->Shutdown();
+    if( m_pcbuddyPanel )
+        m_pcbuddyPanel->Shutdown();
 
     m_crossProbeFlashing = false;
     m_crossProbeFlashTimer.Stop();
@@ -3180,7 +3180,7 @@ void SCH_EDIT_FRAME::onPluginAvailabilityChanged( wxCommandEvent& aEvt )
 
 void SCH_EDIT_FRAME::ToggleTrace()
 {
-    wxAuiPaneInfo& pane = m_auimgr.GetPane( wxS( "TracePanel" ) );
+    wxAuiPaneInfo& pane = m_auimgr.GetPane( wxS( "PCBuddyPanel" ) );
 
     pane.Show( !pane.IsShown() );
     m_auimgr.Update();
@@ -3395,8 +3395,8 @@ void SCH_EDIT_FRAME::SetSchematic( SCHEMATIC* aSchematic )
     if( m_schematic )
     {
         // The agent holds the outgoing schematic: stop it and drop its proposal first
-        if( m_tracePanel && m_schematic != aSchematic )
-            m_tracePanel->Shutdown();
+        if( m_pcbuddyPanel && m_schematic != aSchematic )
+            m_pcbuddyPanel->Shutdown();
 
         ClearUndoRedoList();
         ClearRepeatItemsList();
@@ -3429,8 +3429,8 @@ void SCH_EDIT_FRAME::SetSchematic( SCHEMATIC* aSchematic )
     subscribeConnectivity();
     registerHistorySaver();
 
-    if( m_tracePanel && !m_tracePanel->HasHost() )
-        m_tracePanel->Attach();
+    if( m_pcbuddyPanel && !m_pcbuddyPanel->HasHost() )
+        m_pcbuddyPanel->Attach();
 }
 
 

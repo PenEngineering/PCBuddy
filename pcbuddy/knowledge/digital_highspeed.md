@@ -1,0 +1,66 @@
+# Digital and high-speed layout
+
+- **id** dig-transmission-line: Treat traces as transmission lines when edge times are about 1 ns or shorter, or when a few inches long with very fast logic; use microstrip or stripline with controlled impedance.
+  - why: reflections and ringing.
+  - source: AoE 3e ch.12 sect 12.9.2; App H
+  - check: trace length vs edge rate flagged; controlled impedance 50 ohm single-ended
+- **id** dig-impedance-values: Aim for 50-100 ohm trace impedance (set by width and height over plane); 50 ohm single-ended, 100 ohm differential.
+  - why: matches typical drivers and cable.
+  - source: AoE 3e App H; ch.12
+  - check: net class impedance defined
+- **id** dig-series-termination: Use a series resistor at the driver about equal to Z0 minus driver impedance (back termination) for point-to-point nets.
+  - why: a low-impedance driver doubles the far-end step and rings; a Z0/2 source gives about 33% overshoot.
+  - source: AoE 3e App H
+  - check: advice
+- **id** dig-far-termination: Terminate in Z0 at the far end, or both ends; double termination halves swing.
+  - why: absorbs reflections.
+  - source: AoE 3e ch.12 sect 12.10.2
+  - check: advice
+- **id** dig-differential: Use differential pairs for noisy or long runs (common-mode rejection, small swing, less ground-current noise); LVDS swing about 0.35 V.
+  - why: noise appears as common mode.
+  - source: AoE 3e ch.12 sect 12.10
+  - check: pair coupled, length-matched
+- **id** dig-package-inductance: Prefer small-lead-inductance packages for fast drivers (SOT-23 over DIP).
+  - why: lead inductance limits edge fidelity and adds ground bounce.
+  - source: AoE 3e ch.12 sect 12.10.2
+  - check: advice
+- **id** dig-fast-logic-layout: For fast CMOS (74AC), use a ground plane, short ground leads, and bypass close to the chip.
+  - why: corner-pin power DIPs are fussy.
+  - source: AoE 3e ch.10 fn 8
+  - check: advice
+- **id** dig-clock-skew: Avoid slow clock edges on shared clock nets.
+  - why: slow edges cause skew and multiple clocking.
+  - source: AoE 3e ch.10
+  - check: advice
+- **id** dig-series-protect: Keep a series resistor to protect receivers on long off-board inputs.
+  - why: limits reflections and fault current.
+  - source: AoE 3e App H
+  - check: advice
+- **id** hs-route-first-ground-ref: Route high-speed signals first, over an uncut ground plane rather than a power plane; if a split is unavoidable, put a stitching capacitor (1 uF or less) right at the crossing.
+  - why: the return current needs a continuous path.
+  - source: TI SPRAAR7
+  - check: no high-speed net crosses a plane gap.
+- **id** hs-pair-spacing: Keep other signals at least 5 trace widths from a high-speed pair: at least 30 mil from other signals and 50 mil from clocks.
+  - why: crosstalk.
+  - source: TI SPRAAR7
+  - check: clearance around pair nets.
+- **id** hs-plane-edge: Keep high-speed traces at least 90 mil inside the reference plane edge and 1.5 trace widths from plane voids.
+  - why: impedance changes and radiation near the edge.
+  - source: TI SPRAAR7
+  - check: distance from pair to plane edge.
+- **id** hs-avoid-areas: No test points or stubs on pairs, and do not run them under or near crystals, switchers, magnetics or mounting holes.
+  - why: reflections and coupled noise.
+  - source: TI SPRAAR7
+  - check: advice.
+- **id** hs-series-parts: Use 0402 or smaller (0603 at most) for AC coupling and other in-line parts, placed symmetrically; for very fast links void the plane under their pads.
+  - why: big pads add capacitance.
+  - source: TI SPRAAR7
+  - check: footprint size on pair nets.
+- **id** hs-esd-flow-through: Put ESD parts and common-mode chokes at the connector with traces flowing straight through them, and keep unprotected traces away from protected ones.
+  - why: stubs add inductance and a strike couples across.
+  - source: TI SPRAAR7
+  - check: advice.
+- **id** hs-interface-limits: Check skew and via limits per interface: USB 2.0 90 ohm, 50 mil skew, 4 vias; USB 3 5 mil, 2 vias; PCIe 100 ohm, 5 mil; HDMI 100 ohm, 5 mil, no vias.
+  - why: timing and loss budgets.
+  - source: TI SPRAAR7 (TI device limits; check the processor's own table)
+  - check: diff_pair_skew and via count.

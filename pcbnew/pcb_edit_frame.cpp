@@ -41,7 +41,7 @@
 #include <settings/color_settings.h>
 #include <pgm_base.h>
 #include <pcb_edit_frame.h>
-#include <trace/ui/trace_panel.h>
+#include <pcbuddy/ui/pcbuddy_panel.h>
 #include <3d_viewer/eda_3d_viewer_frame.h>
 #include <api/api_handler_common.h>
 #include <api/api_handler_libraries.h>
@@ -447,10 +447,10 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                               .CloseButton( true )
                               .Hide() );
 
-    m_tracePanel = new TRACE_PANEL( this );
-    m_auimgr.AddPane( m_tracePanel,
+    m_pcbuddyPanel = new PCBUDDY_PANEL( this );
+    m_auimgr.AddPane( m_pcbuddyPanel,
                       EDA_PANE()
-                              .Name( wxS( "TracePanel" ) )
+                              .Name( wxS( "PCBuddyPanel" ) )
                               .Right()
                               .Layer( 6 )
                               .Caption( _( "PCBuddy" ) )
@@ -827,8 +827,8 @@ void PCB_EDIT_FRAME::OnCrossProbeFlashTimer( wxTimerEvent& aEvent )
 
 PCB_EDIT_FRAME::~PCB_EDIT_FRAME()
 {
-    if( m_tracePanel )
-        m_tracePanel->Shutdown();
+    if( m_pcbuddyPanel )
+        m_pcbuddyPanel->Shutdown();
 
     // Always ensure that we are unregistered even in a close without graceful doCloseWindow()
     if( GetBoard() )
@@ -915,8 +915,8 @@ void PCB_EDIT_FRAME::SetBoard( BOARD* aBoard, bool aBuildConnectivity, PROGRESS_
     if( m_pcb )
     {
         // The agent holds the old board: stop it and drop its proposal before the board goes
-        if( m_tracePanel && m_pcb != aBoard )
-            m_tracePanel->Shutdown();
+        if( m_pcbuddyPanel && m_pcb != aBoard )
+            m_pcbuddyPanel->Shutdown();
 
         detachTextVarTracker();
         m_pcb->ClearProject();
@@ -925,8 +925,8 @@ void PCB_EDIT_FRAME::SetBoard( BOARD* aBoard, bool aBuildConnectivity, PROGRESS_
 
     PCB_BASE_EDIT_FRAME::SetBoard( aBoard, aReporter );
 
-    if( m_tracePanel && !m_tracePanel->HasHost() )
-        m_tracePanel->Attach();
+    if( m_pcbuddyPanel && !m_pcbuddyPanel->HasHost() )
+        m_pcbuddyPanel->Attach();
 
     aBoard->AddListener( this );
     aBoard->SetProject( &Prj() );
@@ -1435,7 +1435,7 @@ void PCB_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( PCB_ACTIONS::showNetInspector,     CHECK( netInspectorCond ) );
     mgr->SetConditions( PCB_ACTIONS::showSearch,           CHECK( searchPaneCond ) );
     mgr->SetConditions( ACTIONS::showTrace,
-                        CHECK( [this]( const SELECTION& ) { return m_auimgr.GetPane( wxS( "TracePanel" ) ).IsShown(); } ) );
+                        CHECK( [this]( const SELECTION& ) { return m_auimgr.GetPane( wxS( "PCBuddyPanel" ) ).IsShown(); } ) );
     mgr->SetConditions( PCB_ACTIONS::showConstraintsPanel, CHECK( constraintsPaneCond ) );
     mgr->SetConditions( PCB_ACTIONS::showDesignBlockPanel, CHECK( designBlockCond ) );
     mgr->SetConditions( ACTIONS::showGitCommitPane,        CHECK( gitCommitPaneCond ) );

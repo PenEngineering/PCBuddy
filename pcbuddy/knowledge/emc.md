@@ -1,0 +1,47 @@
+# EMC: emissions and immunity
+
+- **id** emc-loop-area: Treat every signal and supply as a loop with its return and make it small, oscillator, supply and I/O loops first.
+  - why: radiation and pickup grow with loop area.
+  - source: TI SZZA009; ST AN1709 sec 5.1.1; Semtech AN1200.66 sec 3.1
+  - check: advice.
+- **id** emc-floorplan: Put power entry, regulator and MCU adjacent; fast logic near the supply, slow parts farther, analog farthest, oscillator away from analog and connectors.
+  - why: keeps noisy currents out of sensitive areas.
+  - source: TI SZZA009
+  - check: advice.
+- **id** emc-solid-ground: Use one solid ground plane without slots; do not split analog and digital ground.
+  - why: slots raise ground impedance and radiate; ST reports splits always perform worse for EMC.
+  - exception: an isolation barrier or chassis ground area.
+  - source: ST AN1709 sec 5.1.3, 5.1.7; TI SZZA009
+  - check: look for long slots from rows of through holes or traces in the plane.
+- **id** emc-two-layer-ground: On 2 layers, grid the ground, tie every fill at both ends with vias, run power over ground, and put a ground area under the MCU.
+  - why: approximates a plane.
+  - source: TI SZZA009
+  - check: no ground copper connected at one end only.
+- **id** emc-board-edge: Do not run clocks or other noisy traces along the board edge.
+  - why: the edge field is unconfined.
+  - source: TI SZZA009; ST AN1709 sec 5.1.7
+  - check: distance of fast nets to the edge.
+- **id** emc-io-series-resistor: Where signals leave the board, add a series resistor near the MCU (about 50-100 ohm on outputs, 35-50 ohm on inputs); add 1000 pF to ground only if 100 ns edges are acceptable.
+  - why: slows edges and limits injected current.
+  - source: TI SZZA009
+  - check: resistor on connector nets.
+- **id** emc-io-chassis-filter: With a metal enclosure, take off-board I/O filter capacitors (about 470 pF) to a chassis ground area joined to the shield by a short wide path.
+  - why: dumps cable noise before it crosses the board.
+  - source: TI SZZA009
+  - check: advice.
+- **id** emc-ferrite-supply: Filter a noisy or sensitive supply with a bead in the positive lead only, never in ground, with capacitors on both sides.
+  - why: a bead in ground lifts the reference.
+  - source: TI SZZA009
+  - check: no bead in a ground net.
+- **id** emc-unused-pins: Set unused MCU pins to push-pull low in firmware or analog tied to ground; never leave digital inputs floating.
+  - why: floating inputs pick up noise.
+  - source: ST AN1709 sec 5.1.4
+  - check: advice.
+- **id** emc-immunity-pins: Protect oscillator, reset and interrupt nets with short routes away from connectors and noisy traces; test ESD on exposed pins and their neighbours.
+  - why: a strike couples into adjacent package pins.
+  - source: TI SZZA009; ST AN1709 sec 5.1.6
+  - check: advice.
+- **id** emc-cables: Give ribbon cables at least one ground per 9 signals (better one per signal), keep cables off the MCU and crystal, and keep connectors grouped with only protection parts beside them.
+  - why: cables are the largest antennas.
+  - source: TI SZZA009; Semtech AN1200.66 sec 3.2
+  - check: ground pin ratio on connectors.

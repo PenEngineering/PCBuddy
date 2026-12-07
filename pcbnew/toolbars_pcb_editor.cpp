@@ -869,7 +869,7 @@ void PCB_EDIT_FRAME::ToggleNetInspector()
 
 void PCB_EDIT_FRAME::ToggleTrace()
 {
-    wxAuiPaneInfo& pane = m_auimgr.GetPane( wxS( "TracePanel" ) );
+    wxAuiPaneInfo& pane = m_auimgr.GetPane( wxS( "PCBuddyPanel" ) );
 
     pane.Show( !pane.IsShown() );
     m_auimgr.Update();

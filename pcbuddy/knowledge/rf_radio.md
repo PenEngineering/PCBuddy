@@ -1,0 +1,59 @@
+# RF and LoRa radio layout
+
+- **id** rf-placement-order: Place the antenna and its matching network first, then the radio, then its decoupling; route RF next, then clocks and fast lines away from it, then everything else.
+  - why: antenna position and ground size set range and cannot be fixed after routing.
+  - source: Semtech AN1200.66 sec 2
+  - check: advice.
+- **id** rf-line-gcpw: Route the antenna line as a 50 ohm grounded coplanar waveguide with constant width and gap, ground on each side wider than width plus gap. Calculate it for the real stackup. Traces inside a PA match or filter need not be 50 ohm.
+  - why: every change in width or gap is a mismatch.
+  - source: Semtech AN1200.66 sec 2.4.1, 4.2
+  - check: compare width and gap with an impedance calculation.
+- **id** rf-line-short-one-layer: Keep RF traces short, on one layer, with no vias, stubs, branches or test points, and use rounded bends where a corner is needed.
+  - why: losses and mismatch grow with length and discontinuities.
+  - source: Semtech AN1200.66 sec 1.3, 2.4.4, 4.2
+  - check: via count on RF nets = 0; no branch off the RF path.
+- **id** rf-ground-under: The layer under the whole RF section is uncut ground with no traces or vias crossing below the RF path, also on 2 layers. Prefer 4 layers with RF on top and ground on layer 2.
+  - why: the return current runs directly under the line.
+  - exception: a crystal thermal cut the radio vendor specifies.
+  - source: Semtech AN1200.66 sec 1.4, 2.4.5, 4.3
+  - check: look for slots or tracks on the layer below the RF nets.
+- **id** rf-via-stitching: Stitch ground vias along both sides of the RF line, around RF blocks and along board edges, no farther apart than lambda/20 (about 9 mm at 915 MHz in FR4).
+  - why: keeps top ground at plane potential and stops it radiating.
+  - source: Semtech AN1200.66 sec 2.4.2
+  - check: largest gap between ground vias beside the RF line.
+- **id** rf-shunt-parts: Put shunt matching parts with one pad on the RF line itself, not on a side trace, and give the ground pad its own vias right beside it (ideally 3), not in the pad.
+  - why: a side trace is a stub and via inductance changes the part value.
+  - source: Semtech AN1200.66 sec 2.4.3
+  - check: advice.
+- **id** rf-path-isolation: Separate parallel RF paths (especially TX and RX) with ground and vias.
+  - why: coupling between paths.
+  - source: Semtech AN1200.66 sec 2.4.2
+  - check: advice.
+- **id** rf-inductors-orthogonal: Place neighbouring RF inductors at 90 degrees and apart; place the PA supply choke perpendicular to the PA trace.
+  - why: mutual inductance couples stages.
+  - source: Semtech AN1200.66 sec 2.3.1, 3.1, 4.5
+  - check: advice.
+- **id** rf-parts-quality: Use C0G/NP0 high-Q capacitors and high-Q inductors in small packages (0402 or 0201), working well below self-resonance (a DC block is the case where resonance near the carrier is wanted).
+  - why: parasitics change the effective value at RF.
+  - source: Semtech AN1200.66 sec 4.7-4.8
+  - check: BOM dielectric and part series.
+- **id** rf-follow-reference: Copy the radio vendor's reference BOM and keep the PA match, balun and filters laid out like the reference design, TX match close to the chip, differential RX symmetric.
+  - why: the match includes the parasitics of that layout.
+  - source: Semtech AN1200.66 sec 2.3, 4.8
+  - check: compare values with the reference schematic.
+- **id** rf-antenna-match-footprint: Always reserve a pi or T matching network at the antenna feed, even for a nominally 50 ohm antenna; fit a 0 ohm or DC block if no matching is needed.
+  - why: ground plane, case and nearby parts detune the antenna.
+  - source: Semtech AN1200.66 sec 2.1; TI AN058 sec 3.4
+  - check: three footprints between radio and antenna.
+- **id** rf-shield-footprint: Add a shield can footprint over the radio and RF traces; it may stay unpopulated. Keep RF traces and matching away from the shield walls.
+  - why: cheap fallback if emissions testing fails.
+  - source: Semtech AN1200.66 sec 1.4, 2, 4.10.1
+  - check: advice. Certification may require the shield; confirm with the test lab.
+- **id** rf-lora-pa-supply: SX126x VR_PA needs its choke (over 130 mA for +22 dBm, over 30 mA for +14 dBm, drop under 100 mV) and 47 pF plus 47 nF decoupling; other Semtech radios use different values, so take them from the reference design.
+  - why: the PA supply carries RF and sets output power.
+  - source: Semtech AN1200.66 sec 2.3.1.1, 4.10
+  - check: schematic values against the datasheet.
+- **id** rf-lora-reference-clock: Keep the radio crystal or TCXO away from the RF path with ground and vias around it; for a crystal, add the thermal cut from the reference design so PA heat does not drift it.
+  - why: heating shifts the carrier during long LoRa packets.
+  - source: Semtech AN1200.66 sec 2.6
+  - check: advice.

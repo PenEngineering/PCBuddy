@@ -1,0 +1,30 @@
+# Antennas
+
+- **id** ant-copy-reference: Copy a vendor PCB antenna reference design exactly (shape, layers, ground edge) instead of drawing your own.
+  - why: an untested shape needs simulation and measurement.
+  - source: TI AN058 sec 4.1; TI DN024
+  - check: dimensions against the reference gerbers.
+- **id** ant-type-choice: PCB antennas are cheapest and work well from 868 MHz up; chip antennas save space but are narrower and less efficient; at 433 MHz and below a PCB antenna gets large, so consider a wire or external antenna.
+  - why: antenna size scales with wavelength.
+  - source: TI AN058 sec 4, 5.3
+  - check: advice.
+- **id** ant-quarter-wave-length: Free-space quarter wave is about 3.1 cm at 2.4 GHz, 8.2 cm at 915 MHz, 8.6 cm at 868 MHz and 17.3 cm at 433 MHz; use it to judge board space, then tune.
+  - why: ground, substrate and case change the resonant length.
+  - source: TI AN058 Table 1
+  - check: advice.
+- **id** ant-ground-plane: A quarter-wave monopole uses the board ground as its other half, so ground size and shape change match and pattern; no ground or parts under or beside the radiator.
+  - why: the ground plane is part of the antenna.
+  - source: TI AN058 sec 3.2, 5.1.2; TI DN024
+  - check: no copper in the antenna area on any layer.
+- **id** ant-chip-test-board: A chip antenna's datasheet match and efficiency apply to its test board; expect to retune on yours.
+  - why: different ground size and shape.
+  - source: TI AN058 sec 4.2
+  - check: advice.
+- **id** ant-tune-in-case: Tune with a network analyzer with the board in its final case (and hand, for handhelds). Resonance too low means shorten the antenna, too high means lengthen it. Aim for VSWR 1.5, review above 2 (return loss under 9.5 dB).
+  - why: plastic and the body lower the resonant frequency.
+  - source: TI AN058 sec 3.4, 6.2
+  - check: S11 measurement.
+- **id** ant-meander-868-915: TI DN024 meander monopole for 868/915 MHz needs 38 x 25 mm on 1.6 mm FR4 with no ground beneath; its 868 MHz example match was 1.8 nH series and 2.7 pF shunt on a 43 x 63 mm ground.
+  - why: a proven design with over 90 percent measured efficiency.
+  - source: TI DN024 (SWRA227)
+  - check: advice; retune on your board.

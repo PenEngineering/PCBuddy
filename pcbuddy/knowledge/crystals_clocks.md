@@ -1,0 +1,67 @@
+# Crystals and clocks
+
+- **id** xtal-close-short: Mount the crystal as close as possible to the MCU oscillator pins and keep the pin-crystal-cap traces short; long traces act as antennas and add stray capacitance.
+  - why: oscillator is a small-signal analog loop sensitive to noise and parasitics.
+  - source: ST AN2867 Rev 25 sec 7.1; TI SLAA322C
+  - check: advice
+- **id** xtal-load-cap-formula: Choose load caps from CL = (C1*C2)/(C1+C2) + Cstray, where Cstray covers pin and trace capacitance; equal caps with a symmetric layout give CL = C/2 + Cstray. Keep the external capacitance stable, since the crystal is pulled by it.
+  - why: wrong load pulls frequency off.
+  - source: ST AN2867 sec 3; TI SLAA322C eq. 2-3; Espressif Schematic Checklist (tune to within +/-10 ppm)
+  - check: advice.
+- **id** xtal-loop-symmetric: Keep the loop crystal -> CL1 -> CL2 -> crystal short and symmetric, with both cap ground pads close together; do not run the ground return around the crystal.
+  - why: loop current flows here; long ground traces pick up noise.
+  - source: TI SLAA322C layout section
+  - check: advice
+- **id** xtal-guard-ring: Surround the crystal traces with a clean ground guard connected to the MCU ground pin with a short trace, with no other current flowing in it; or use ground shield plus stitched vias.
+  - why: shields against crosstalk.
+  - source: TI SLAA322C; ST AN2867 Fig. 13-14; Espressif HDG Crystal (dense stitching vias)
+  - check: advice
+- **id** xtal-no-signals-below: Route no signals under or beside the crystal; fill the opposite layer with clean ground; keep other clocks and fast digital lines away.
+  - why: coupling into the oscillator.
+  - source: TI SLAA322C; Espressif HDG Crystal; ST AN2867 7.1
+  - check: advice
+- **id** xtal-xin-xout-apart: Route XIN and XOUT apart to reduce mutual capacitance, and keep them away from other digital signals.
+  - why: parasitic C between pins lowers gain margin.
+  - source: TI SLAA322C
+  - check: advice.
+- **id** xtal-no-vias-clock: No vias on the oscillator input/output traces; put series parts on the chip side.
+  - why: via inductance and discontinuity.
+  - source: Espressif HDG Crystal
+  - check: via count on XTAL nets = 0.
+- **id** xtal-metal-can: Ground the crystal housing for TI (MSP430) designs; ST says do not connect a metal can to the oscillator ground.
+  - why: guidance differs by vendor.
+  - exception: follow the MCU vendor note.
+  - source: TI SLAA322C; ST AN2867 7.1
+  - check: advice.
+- **id** xtal-safety-factor: For STM32, negative resistance divided by crystal ESR should be at least 5 for the HSE and at least 3 for the LSE; measure it by adding series resistance until startup fails.
+  - why: ESR rises with age, temperature and moisture.
+  - source: ST AN2867 sec 3.8
+  - check: bench measurement.
+- **id** xtal-assembly: Follow the crystal's reflow profile, and clean flux from around low-speed crystals in ultra-low-power designs.
+  - why: heat raises ESR and residue leaks.
+  - source: ST AN2867 sec 7.3
+  - check: advice.
+- **id** xtal-esp-spec: ESP32-S3 main clock is a 40 MHz crystal within +/-10 ppm, start with 24 nH series inductor on XTAL_P, crystal amplitude over 500 mV; optional 32.768 kHz RTC crystal ESR up to 70 kohm.
+  - why: firmware only supports 40 MHz.
+  - source: Espressif Schematic Checklist
+  - check: schematic value.
+- **id** xtal-gain-drive: Check gain margin (gm/gm_crit) of at least 5 and crystal drive level below datasheet limit; add series Rext only if drive level is exceeded.
+  - why: ensures startup across tolerance and temperature.
+  - source: ST AN2867 sec 3.4-3.5
+  - check: advice (schematic stage).
+- **id** xtal-coat-moisture: In humid environments coat the oscillator area, especially a 32 kHz crystal; leakage can stop oscillation.
+  - why: high-impedance node.
+  - source: ST AN2867 7.1
+  - check: advice.
+- **id** xtal-magnetics-away: Keep large inductors and other magnetic parts away from crystal and its clock traces.
+  - why: magnetic coupling.
+  - source: Espressif HDG Crystal; TI SPRABT8A 2.1
+  - check: advice
+- **id** xt-load-cap: Provide the crystal's specified load capacitance CL including stray board and chip capacitance.
+  - why: a 30 pF CL shifts frequency about 2000 ppm.
+  - source: AoE 3e ch.7 sect 7.1.6
+  - check: load caps sized for CL minus strays
+- **id** xt-series-resistance: Check crystal ESR against the oscillator's drive capability.
+  - why: high R1 (50 versus 4.7 ohm) degrades stability and may stop oscillation or run at an unrelated frequency.
+  - source: AoE 3e ch.7 sect 7.1.6
+  - check: advice

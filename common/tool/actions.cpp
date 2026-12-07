@@ -692,7 +692,7 @@ TOOL_ACTION ACTIONS::cycleArcEditMode( TOOL_ACTION_ARGS()
         .Tooltip( _( "Switch to a different method of editing arcs" ) ) );
 
 TOOL_ACTION ACTIONS::showTrace( TOOL_ACTION_ARGS()
-        .Name( "common.Interactive.trace" )
+        .Name( "common.Interactive.pcbuddy" )
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "PCBuddy" ) )
         .Tooltip( _( "Show/hide the PCBuddy agent panel" ) ) );

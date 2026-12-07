@@ -790,9 +790,9 @@ make_lexer(
 
 target_link_libraries( pcbnew_kiface_objects
     PRIVATE
-        trace_pcb
-        trace_model
-        kitrace
+        pcbuddy_pcb
+        pcbuddy_model
+        kipcbuddy
         common
         core
         nlohmann_json
