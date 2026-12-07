@@ -153,8 +153,15 @@ jobs:
       - name: Tests
         run: |
           ninja -C build qa_pcbuddy qa_pcbuddy_sch
-          xvfb-run -a build/qa/tests/pcbuddy/qa_pcbuddy
-          xvfb-run -a build/qa/tests/pcbuddy/qa_pcbuddy_sch
+          # Suites that load the team's private boards, which are not in the repo
+          skip() { printf -- '--run_test=!%s ' "$@"; }
+          xvfb-run -a build/qa/tests/pcbuddy/qa_pcbuddy $(skip ClearanceCheck DiffPairRouter \
+              FeatureTools FindingsSummary FindingStore FootprintGen FootprintMover LibraryTools \
+              NetRouter PcbReview PcbTools PCBuddyOutputTools PlacementTools Proposal Report \
+              RoutingAcceptance RoutingTools RulesEditTools RulesFootprint RulesGeometry \
+              RulesPlane RulesTable TrackBuilder ViewTools ZoneTools)
+          xvfb-run -a build/qa/tests/pcbuddy/qa_pcbuddy_sch $(skip SchPartTools SchReview \
+              SchTools SchEditTools SchStructureTools)
 
       # The rest of KiCad's tests would otherwise be part of "all"
       - name: Build

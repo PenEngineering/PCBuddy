@@ -35,6 +35,9 @@
 #include <cmath>
 #include <set>
 
+// Windows headers define these as empty macros
+#undef near
+#undef far
 
 namespace
 {

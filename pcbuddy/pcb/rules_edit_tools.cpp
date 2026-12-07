@@ -233,7 +233,7 @@ wxString classLabel( const NETCLASS& aClass )
             values += ( values.empty() ? wxS( " " ) : wxS( ", " ) ) + wxString::Format( wxS( "%s %g mm" ), keyLabel( f.key ), mmOf( *v ) );
     }
 
-    return wxS( "Net class " ) + aClass.GetName() + wxS( ":" ) + ( values.empty() ? wxS( " inherits Default" ) : values );
+    return wxS( "Net class " ) + aClass.GetName() + wxS( ":" ) + ( values.empty() ? wxString( wxS( " inherits Default" ) ) : values );
 }
 
 

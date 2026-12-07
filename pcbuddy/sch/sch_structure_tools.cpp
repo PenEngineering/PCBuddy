@@ -226,7 +226,7 @@ json addSheet( SCH_EDIT_SESSION& aS, const json& aArgs )
 {
     wxString name = wx( aArgs, "name" );
     wxString file = wx( aArgs, "file_name" );
-    wxString ext = wxS( "." ) + FILEEXT::KiCadSchematicFileExtension;
+    wxString ext = wxS( "." ) + wxString( FILEEXT::KiCadSchematicFileExtension );
 
     if( name.IsEmpty() || file.IsEmpty() )
         throw TOOL_ERROR( "add_sheet: name and file_name must not be empty" );
