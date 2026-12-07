@@ -30,7 +30,7 @@ class TOOL_REGISTRY;
  * returning at most a handful of rules with id, topic, rule, why, exception and check.
  *
  * The files are read on first use from aDir, or when it is empty from TRACE_KNOWLEDGE_DIR, then
- * <resources dir>/trace/knowledge, then the source tree copy.
+ * <stock data>/trace/knowledge, then the source tree copy.
  */
 void RegisterGuidelineTool( TOOL_REGISTRY& aTools, const std::string& aDir = std::string() );
 

@@ -21,5 +21,5 @@ words; sources are named, never quoted.
 
 ## Where the files are found at runtime
 
-`TRACE_KNOWLEDGE_DIR`, if set; otherwise `<resources dir>/trace/knowledge`
+`TRACE_KNOWLEDGE_DIR`, if set; otherwise `<stock data>/trace/knowledge`
 (where `install` puts them); otherwise the source tree copy beside this file.

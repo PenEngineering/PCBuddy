@@ -35,6 +35,8 @@ endif()
 target_compile_definitions( trace_model PRIVATE
     TRACE_KNOWLEDGE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/knowledge" )
 
+install( FILES prompts/system.md DESTINATION ${KICAD_DATA}/trace COMPONENT resources )
+
 install( DIRECTORY knowledge DESTINATION ${KICAD_DATA}/trace
     COMPONENT resources FILES_MATCHING PATTERN "*.md" )
 

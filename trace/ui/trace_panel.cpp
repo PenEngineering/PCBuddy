@@ -68,7 +68,7 @@
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
-#include <wx/stdpaths.h>
+#include <paths.h>
 #include <wx/textctrl.h>
 
 #include <atomic>
@@ -413,7 +413,7 @@ private:
         return true;
     }
 
-    /// system.md beside the binary (share/trace/), or where TRACE_PROMPTS_DIR points.
+    /// system.md from the stock data folder (trace/), or where TRACE_PROMPTS_DIR points.
     static std::string loadPrompt()
     {
         std::vector<wxString> dirs;
@@ -421,11 +421,11 @@ private:
         if( const char* env = std::getenv( "TRACE_PROMPTS_DIR" ) )
             dirs.push_back( wxString::FromUTF8( env ) );
 
-        dirs.push_back( wxStandardPaths::Get().GetResourcesDir() + wxS( "/trace" ) );
+        dirs.push_back( PATHS::GetStockDataPath() + wxS( "/trace" ) );
 
         for( const wxString& dir : dirs )
         {
-            std::ifstream in( ( dir + wxS( "/system.md" ) ).ToStdString() );
+            std::ifstream in( std::filesystem::path( ( dir + wxS( "/system.md" ) ).fn_str().data() ) );
 
             if( in )
             {

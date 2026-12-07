@@ -22,6 +22,11 @@
 #include <trace/agent/tool_registry.h>
 #include <trace/core/guideline_lookup.h>
 
+#include <paths.h>
+
+#include <filesystem>
+#include <fstream>
+
 
 BOOST_AUTO_TEST_SUITE( GuidelineLookup )
 
@@ -52,6 +57,24 @@ BOOST_AUTO_TEST_CASE( GibberishReturnsNothing )
     nlohmann::json result = tools.Find( "lookup_guideline" )->run( { { "query", "qzxjv wplk" } } );
 
     BOOST_CHECK( result["matches"].empty() );
+}
+
+
+// An installed app reads its knowledge from the stock data folder (the build root here)
+BOOST_AUTO_TEST_CASE( ReadsFromStockDataFolder )
+{
+    std::filesystem::path root( PATHS::GetStockDataPath().fn_str().data() );
+    std::filesystem::create_directories( root / "trace" / "knowledge" );
+    std::ofstream( root / "trace" / "knowledge" / "zz.md" ) << "# Installed\n- **id** zz-installed: qzxinstalled rule.\n";
+
+    TOOL_REGISTRY tools;
+    RegisterGuidelineTool( tools );
+    nlohmann::json result = tools.Find( "lookup_guideline" )->run( { { "query", "qzxinstalled" } } );
+
+    std::filesystem::remove_all( root / "trace" / "knowledge" );
+
+    BOOST_REQUIRE_EQUAL( result["matches"].size(), 1u );
+    BOOST_CHECK_EQUAL( result["matches"][0]["id"], "zz-installed" );
 }
 
 

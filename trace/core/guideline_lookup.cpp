@@ -21,7 +21,7 @@
 
 #include <trace/agent/tool_registry.h>
 
-#include <wx/stdpaths.h>
+#include <paths.h>
 
 #include <algorithm>
 #include <cctype>
@@ -96,7 +96,7 @@ void parseFile( const fs::path& aPath, std::vector<RULE>& aRules )
 }
 
 
-std::string knowledgeDir( const std::string& aDir )
+fs::path knowledgeDir( const std::string& aDir )
 {
     if( !aDir.empty() )
         return aDir;
@@ -104,7 +104,8 @@ std::string knowledgeDir( const std::string& aDir )
     if( const char* env = std::getenv( "TRACE_KNOWLEDGE_DIR" ); env && *env )
         return env;
 
-    std::string installed = ( wxStandardPaths::Get().GetResourcesDir() + wxS( "/trace/knowledge" ) ).ToStdString();
+    wxString stock = PATHS::GetStockDataPath() + wxS( "/trace/knowledge" );
+    fs::path installed( stock.fn_str().data() );
 
     if( fs::is_directory( installed ) )
         return installed;
