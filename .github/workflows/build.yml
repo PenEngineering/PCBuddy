@@ -1,0 +1,178 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['pcbuddy-v*']
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/pcbuddy-v* ]]; then
+              echo "version=${GITHUB_REF_NAME#pcbuddy-v}" >> "$GITHUB_OUTPUT"
+          else
+              echo "version=0.0.0-${GITHUB_SHA::10}" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    timeout-minutes: 355
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}\.vcpkg-cache,readwrite
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-windows-${{ hashFiles('vcpkg*.json') }}-${{ github.sha }}
+          restore-keys: vcpkg-windows-${{ hashFiles('vcpkg*.json') }}-
+
+      - name: vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .vcpkg-cache | Out-Null
+          git clone -q https://github.com/microsoft/vcpkg.git C:\v
+          C:\v\bootstrap-vcpkg.bat -disableMetrics
+          # With only 6 h per job, don't build the debug half of every dependency
+          Add-Content tools/custom_vcpkg_triplets/x64-windows.cmake "`nset(VCPKG_BUILD_TYPE release)"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and package
+        shell: pwsh
+        # Leaves time to save the cache when the dependencies take too long
+        timeout-minutes: 330
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $env:VCPKG_ROOT = 'C:\v'
+          $env:PATH = "${env:ProgramFiles(x86)}\NSIS;$env:PATH"
+          tools/pcbuddy/windows.ps1 -Version $env:VERSION
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-windows-${{ hashFiles('vcpkg*.json') }}-${{ github.sha }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: PCBuddy-*.exe
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, runner: macos-15}
+          - {arch: x86_64, runner: macos-15-intel}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 355
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: ccache-macos-${{ matrix.arch }}-
+
+      - name: Build and package
+        timeout-minutes: 330
+        run: tools/pcbuddy/macos.sh ${{ matrix.arch }} "${{ needs.version.outputs.version }}"
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .ccache
+          key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: PCBuddy-*.dmg
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              build-essential cmake ninja-build ccache gettext pkg-config git file patchelf xvfb \
+              libwxgtk3.2-dev libwxgtk-webview3.2-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+              libglew-dev libglm-dev libgl-dev libglu1-mesa-dev libcairo2-dev libpixman-1-dev \
+              libboost-all-dev libcurl4-openssl-dev libssl-dev libgit2-dev libsqlite3-dev libsecret-1-dev \
+              libfreetype-dev libharfbuzz-dev libfontconfig-dev libzstd-dev zlib1g-dev libjpeg-dev libpng-dev \
+              libngspice0-dev libnng-dev protobuf-compiler libprotobuf-dev libabsl-dev \
+              libspnav-dev unixodbc-dev libpoppler-glib-dev librsvg2-dev python3-dev \
+              libocct-data-exchange-dev libocct-draw-dev libocct-foundation-dev libocct-modeling-algorithms-dev \
+              libocct-modeling-data-dev libocct-ocaf-dev libocct-visualization-dev
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-linux-${{ github.sha }}
+          restore-keys: ccache-linux-
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DKICAD_CONFIG_DIR=pcbuddy -DKICAD_BUILD_QA_TESTS=ON
+
+      - name: Tests
+        run: |
+          ninja -C build qa_pcbuddy qa_pcbuddy_sch
+          xvfb-run -a build/qa/tests/pcbuddy/qa_pcbuddy
+          xvfb-run -a build/qa/tests/pcbuddy/qa_pcbuddy_sch
+
+      # The rest of KiCad's tests would otherwise be part of "all"
+      - name: Build
+        run: |
+          cmake -B build -DKICAD_BUILD_QA_TESTS=OFF
+          ninja -C build
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .ccache
+          key: ccache-linux-${{ github.sha }}
+
+      - name: AppImage
+        run: tools/pcbuddy/appimage.sh build "${{ needs.version.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: PCBuddy-*.AppImage
+          if-no-files-found: error
