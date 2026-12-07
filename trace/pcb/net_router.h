@@ -27,6 +27,7 @@
 
 #include <memory>
 #include <optional>
+#include <geometry/shape_rect.h>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -42,6 +43,7 @@ struct NET_ROUTE
     BUILT             built;
     std::string       failure;
     std::vector<KIID> victims; ///< rippable items of other nets the path runs over (rip-up only)
+    bool              strip = false; ///< the path runs over a cap-to-IC return strip
 };
 
 
@@ -87,15 +89,18 @@ public:
         int                    layer; ///< index into the copper stack; -1 blocks vias only
         int                    track; ///< clearance for tracks, -1: tracks may cross
         int                    via;   ///< clearance for vias, -1: vias may sit on it
-        bool                   pad;   ///< another net's pad: tracks keep some extra room
+        bool                   pad;   ///< another net's pad: vias keep some extra room
         bool                   soft;  ///< rippable copper
+        bool                   copper; ///< another net's copper: tracks keep some extra room
+        bool                   under;  ///< another net's non-ground copper: tracks on other layers keep from under it
     };
 
 private:
-    /// One search in aWindow; aRetry is set when a larger window might find a path.
+    /// One search in aWindow; aRetry is set when a larger window might find a path.  A path found
+    /// sets aCost to its search cost and aStrip when it runs over a cap-to-IC return strip.
     NET_ROUTE routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
                        const VECTOR2I& aToPos, const BOX2I& aWindow, int aNeck, const CONGESTION* aCongestion,
-                       bool& aRetry );
+                       bool& aRetry, float& aCost, bool& aStrip );
 
     BOARD&                    m_board;
     NETINFO_ITEM&             m_net;
@@ -104,7 +109,20 @@ private:
     int                       m_width;
     int                       m_minWidth; ///< the rules' minimum track width
     int                       m_via;
+    float                     m_returnCost; ///< per cell over a cap-to-IC return strip
     std::vector<OBSTACLE>     m_obstacles;
+
+    /// Area of another net's plane, on a layer that is not the parts' side: level 1 over the plane,
+    /// 2 under a multi-pin part as well, 3 between a decoupling cap's plane pad and its IC's
+    struct PLANE_AREA
+    {
+        size_t                 layer;
+        std::shared_ptr<SHAPE> area;
+        uint8_t    level;
+    };
+
+    std::vector<PLANE_AREA>   m_planeAreas;
+
     std::vector<VECTOR2I>     m_snaps;    ///< the net's pad centres and track ends
     std::set<KIID>            m_rippable;
 };

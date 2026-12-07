@@ -25,6 +25,8 @@
 #include <trace/core/proposal.h>
 #include <trace/pcb/pcb_tools.h>
 #include <trace/pcb/zone_tools.h>
+#include <trace/pcb/track_builder.h>
+#include <pcb_track.h>
 
 using json = nlohmann::json;
 
@@ -52,7 +54,7 @@ struct ZONE_TOOLS_FIXTURE : AKIRA_BOARD
         m_session.push = [this]()
         {
             if( m_commit )
-                m_commit->Push( wxS( "Trace test" ), SKIP_UNDO );
+                m_commit->Push( wxS( "PCBuddy test" ), SKIP_UNDO );
 
             m_commit.reset();
         };
@@ -170,6 +172,62 @@ BOOST_AUTO_TEST_CASE( RefillByIdFillsAndReports )
 
     // DRC runs on the refilled board
     BOOST_CHECK( call( "run_drc" ).contains( "total" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( ViaOnAStaleFillKeepsItsNet )
+{
+    call( "refill_zones", { { "net", "GND" } } );
+
+    // A spot deep inside a GND fill on both outer layers: free of all other copper
+    std::optional<VECTOR2I> spot;
+
+    for( ZONE* z : m_board->Zones() )
+    {
+        if( spot || z->GetIsRuleArea() || z->GetNetname() != wxS( "GND" ) || !z->IsOnLayer( F_Cu )
+            || !z->IsOnLayer( B_Cu ) )
+            continue;
+
+        BOX2I box = z->GetBoundingBox();
+        int   r = pcbIUScale.mmToIU( 1 );
+
+        for( int x = box.GetLeft() + r; x < box.GetRight() - r && !spot; x += r )
+        {
+            for( int y = box.GetTop() + r; y < box.GetBottom() - r && !spot; y += r )
+            {
+                bool deep = true;
+
+                for( PCB_LAYER_ID l : { F_Cu, B_Cu } )
+                {
+                    for( VECTOR2I d : { VECTOR2I( 0, 0 ), VECTOR2I( r, 0 ), VECTOR2I( -r, 0 ), VECTOR2I( 0, r ),
+                                        VECTOR2I( 0, -r ) } )
+                        deep &= z->HitTestFilledArea( l, VECTOR2I( x, y ) + d );
+                }
+
+                if( deep )
+                    spot = VECTOR2I( x, y );
+            }
+        }
+    }
+
+    BOOST_REQUIRE( spot );
+
+    wxString signal;
+
+    for( NETINFO_ITEM* net : m_board->GetNetInfo() )
+    {
+        if( net->GetNetCode() > 0 && net->GetNetname() != wxS( "GND" ) )
+            signal = net->GetNetname();
+    }
+
+    // A lone signal via dropped on the GND fill must not be taken onto GND
+    BUILT    built = BuildVia( *m_board, signal, *spot, F_Cu, B_Cu, std::nullopt, std::nullopt );
+    PCB_VIA* via = static_cast<PCB_VIA*>( built.items.front().get() );
+
+    m_session.commit().Add( built.items.front().release() );
+    m_session.push();
+
+    BOOST_CHECK_EQUAL( via->GetNetname(), signal );
 }
 
 

@@ -251,7 +251,7 @@ json saveLesson( const fs::path& aProject, const fs::path& aGlobal, const json& 
 
     fs::create_directories( file.parent_path() );
     std::ofstream out( file, std::ios::trunc );
-    out << "# Trace lessons\n\nWritten by the agent after its mistakes; edit or delete freely.\n\n";
+    out << "# PCBuddy lessons\n\nWritten by the agent after its mistakes; edit or delete freely.\n\n";
 
     for( const std::string& l : lessons )
         out << l << "\n";
@@ -409,7 +409,7 @@ std::string WebHttpGet( const std::string& aUrl )
     KICAD_CURL_EASY easy;
 
     easy.SetURL( aUrl );
-    easy.SetUserAgent( "Trace" );
+    easy.SetUserAgent( "PCBuddy" );
     easy.SetFollowRedirects( true );
     easy.SetTimeout( 20 );
 

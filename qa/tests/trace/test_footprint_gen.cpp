@@ -101,7 +101,7 @@ struct FOOTPRINT_GEN_FIXTURE : AKIRA_BOARD
         m_session.push = [this]()
         {
             if( m_commit )
-                m_commit->Push( wxS( "Trace test" ), SKIP_UNDO );
+                m_commit->Push( wxS( "PCBuddy test" ), SKIP_UNDO );
 
             m_commit.reset();
         };
@@ -151,7 +151,7 @@ BOOST_AUTO_TEST_CASE( DualPatternIsNumberedDownLeftThenUpRight )
     BOOST_CHECK_EQUAL( p1->GetSize( F_Cu ), at( 1.5, 0.6 ) );
     BOOST_CHECK( p1->GetAttribute() == PAD_ATTRIB::SMD );
     BOOST_CHECK( fp->GetAttributes() & FP_SMD );
-    BOOST_CHECK_EQUAL( fp->GetFPIDAsString(), "Trace:TT_SOIC8" );
+    BOOST_CHECK_EQUAL( fp->GetFPIDAsString(), "PCBuddy:TT_SOIC8" );
 
     BOOST_CHECK_EQUAL( shapesOn( *fp, F_CrtYd ), 1 );
     BOOST_CHECK_EQUAL( shapesOn( *fp, F_Fab ), 1 );
@@ -241,16 +241,16 @@ BOOST_AUTO_TEST_CASE( CreateSavesToProjectLibraryAndPlaces )
 {
     json r = call( "create_footprint", soic8() );
 
-    BOOST_CHECK_EQUAL( r["footprint"], "Trace:TT_SOIC8" );
+    BOOST_CHECK_EQUAL( r["footprint"], "PCBuddy:TT_SOIC8" );
     BOOST_CHECK_EQUAL( r["pads"], 9 );
     BOOST_CHECK( r["library_added"].get<bool>() );
-    BOOST_CHECK( std::filesystem::exists( m_dir / "Trace.pretty" / "TT_SOIC8.kicad_mod" ) );
+    BOOST_CHECK( std::filesystem::exists( m_dir / "PCBuddy.pretty" / "TT_SOIC8.kicad_mod" ) );
 
     std::stringstream table;
     table << std::ifstream( m_dir / "fp-lib-table" ).rdbuf();
-    BOOST_CHECK_MESSAGE( table.str().find( "${KIPRJMOD}/Trace.pretty" ) != std::string::npos, table.str() );
+    BOOST_CHECK_MESSAGE( table.str().find( "${KIPRJMOD}/PCBuddy.pretty" ) != std::string::npos, table.str() );
 
-    call( "add_footprint", { { "footprint", "Trace:TT_SOIC8" }, { "ref", "TT9" }, { "x_mm", 10.0 }, { "y_mm", 10.0 } } );
+    call( "add_footprint", { { "footprint", "PCBuddy:TT_SOIC8" }, { "ref", "TT9" }, { "x_mm", 10.0 }, { "y_mm", 10.0 } } );
     m_session.push();
 
     FOOTPRINT* placed = m_board->FindFootprintByReference( wxS( "TT9" ) );

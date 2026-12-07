@@ -380,38 +380,66 @@ void RegisterPcbTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
          } );
 
     add( aTools, "move_footprint",
-         "Move a footprint, optionally rotating it. The router first tries to drag the attached tracks along; "
+         "Move a footprint, optionally rotating it, or several at once with moves: [{ref,x_mm,y_mm,rotation_deg}]. "
+         "Moves in one call are checked together, each part at its new spot, so a group can swap or shift into "
+         "room the others are leaving; rearranging many parts, send them in one call rather than one by one. "
+         "The router first tries to drag the attached tracks along; "
          "outcome is \"dragged\", or \"fallback_unrouted\" when the footprint moved and the tracks that no longer "
-         "reach it were removed (removed_tracks), leaving those connections unrouted. Refuses a spot where the "
-         "courtyard overlaps another footprint's on the same side or the pads leave the board outline; the error "
-         "names the refs and the nearest free position. allow_overlap: true moves anyway.",
+         "reach it were removed (removed_tracks), leaving those connections unrouted. Refuses (moving nothing) when "
+         "a courtyard would overlap another footprint's on the same side or pads would leave the board outline; "
+         "the error names the refs and the nearest free position. allow_overlap: true moves anyway.",
          R"({"type":"object","properties":{"ref":{"type":"string"},"x_mm":{"type":"number"},"y_mm":{"type":"number"},
-            "rotation_deg":{"type":"number"},"allow_overlap":{"type":"boolean"}},"required":["ref","x_mm","y_mm"]})",
+            "rotation_deg":{"type":"number"},"allow_overlap":{"type":"boolean"},
+            "moves":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string"},
+            "x_mm":{"type":"number"},"y_mm":{"type":"number"},"rotation_deg":{"type":"number"}},
+            "required":["ref","x_mm","y_mm"]}}}})",
          true,
          [&aS]( const json& a )
          {
-             BOARD&     b = *aS.board;
-             FOOTPRINT& fp = findFootprint( b, a );
-             VECTOR2I   to( pcbIUScale.mmToIU( a.at( "x_mm" ).get<double>() ),
-                            pcbIUScale.mmToIU( a.at( "y_mm" ).get<double>() ) );
-             EDA_ANGLE  angle = a.contains( "rotation_deg" ) ? EDA_ANGLE( a["rotation_deg"].get<double>(), DEGREES_T )
-                                                             : fp.GetOrientation();
+             BOARD&                 b = *aS.board;
+             std::vector<PLACEMENT> plan;
+
+             for( const json& m : a.contains( "moves" ) ? a["moves"] : json::array( { a } ) )
+             {
+                 FOOTPRINT& fp = findFootprint( b, m );
+                 VECTOR2I   to( pcbIUScale.mmToIU( m.at( "x_mm" ).get<double>() ),
+                                pcbIUScale.mmToIU( m.at( "y_mm" ).get<double>() ) );
+                 EDA_ANGLE  angle = m.contains( "rotation_deg" )
+                                            ? EDA_ANGLE( m["rotation_deg"].get<double>(), DEGREES_T )
+                                            : fp.GetOrientation();
+                 plan.push_back( { &fp, to, angle } );
+             }
 
              if( !a.value( "allow_overlap", false ) )
              {
-                 wxString blocked = CheckPlacement( b, { { &fp, to, angle } } );
+                 wxString blocked = CheckPlacement( b, plan );
 
                  if( !blocked.empty() )
                      throw TOOL_ERROR( "refused, " + utf8( blocked ) + " Pass allow_overlap: true to move anyway." );
              }
 
-             MOVE_RESULT result = MoveFootprintRecorded( aS, fp, to, angle );
+             json results = json::array();
 
-             if( result.outcome == MOVE_OUTCOME::FAILED )
-                 throw TOOL_ERROR( "move failed: " + utf8( result.message ) );
+             for( const PLACEMENT& p : plan )
+             {
+                 MOVE_RESULT result = MoveFootprintRecorded( aS, *p.fp, p.pos, p.angle );
 
-             const char* outcome = result.outcome == MOVE_OUTCOME::DRAGGED ? "dragged" : "fallback_unrouted";
-             return json{ { "outcome", outcome }, { "removed_tracks", result.removedTracks } };
+                 if( result.outcome == MOVE_OUTCOME::FAILED )
+                     throw TOOL_ERROR( "move of " + utf8( p.fp->GetReference() ) + " failed: " + utf8( result.message ) );
+
+                 const char* outcome = result.outcome == MOVE_OUTCOME::DRAGGED ? "dragged" : "fallback_unrouted";
+                 results.push_back( { { "ref", utf8( p.fp->GetReference() ) },
+                                      { "outcome", outcome },
+                                      { "removed_tracks", result.removedTracks } } );
+             }
+
+             if( !a.contains( "moves" ) )
+             {
+                 results[0].erase( "ref" );
+                 return results[0];
+             }
+
+             return json{ { "moved", results } };
          } );
 
     add( aTools, "delete_tracks",

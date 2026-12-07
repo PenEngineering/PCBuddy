@@ -62,6 +62,30 @@ BOOST_AUTO_TEST_CASE( PowerTrackTooNarrow )
 }
 
 
+BOOST_AUTO_TEST_CASE( PowerStubIntoSmallPadMayBeNarrow )
+{
+    // 0.3 mm pad: a stub down to half its side (0.15 mm) is fine, a 0.1 mm one too narrow; far from
+    // the pad the power floor holds
+    wxString net = netWith( NET_ROLE::POWER );
+    addPart( wxS( "C99" ), wxS( "100nF" ), ORIGIN, { { "1", m_board->FindNet( net ), "passive", { 0, 0 } } } );
+
+    for( PAD* p : m_board->GetPads() )
+    {
+        if( p->GetNetname() == net )
+            p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 0.3 ), mm( 0.3 ) ) );
+    }
+
+    auto stub = draw( net, { ORIGIN, ORIGIN + VECTOR2I( mm( 0.5 ), 0 ) }, 0.24 );
+    BOOST_CHECK( findings( "PWR-014", stub ).empty() );
+
+    auto thin = draw( net, { ORIGIN, ORIGIN + VECTOR2I( 0, mm( 0.5 ) ) }, 0.1 );
+    BOOST_CHECK_EQUAL( findings( "PWR-014", thin ).size(), 1u );
+
+    auto far = draw( net, { ORIGIN + VECTOR2I( 0, mm( 20 ) ), ORIGIN + VECTOR2I( mm( 5 ), mm( 20 ) ) }, 0.24 );
+    BOOST_CHECK_EQUAL( findings( "PWR-014", far ).size(), 1u );
+}
+
+
 BOOST_AUTO_TEST_CASE( TrackBelowFabMargin )
 {
     wxString net = netWith( NET_ROLE::GENERAL );

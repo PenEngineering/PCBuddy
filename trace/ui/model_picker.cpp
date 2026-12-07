@@ -31,6 +31,7 @@
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
+#include <wx/spinctrl.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
 #include <wx/translation.h>
@@ -171,6 +172,16 @@ public:
                                          "An environment variable <ID>_API_KEY overrides it." ) ),
                     0, wxTOP, 8 );
 
+        // For every provider: when the chat is summarized to free context, in thousands of tokens
+        m_compact = new wxSpinCtrl( this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0,
+                                    10000, static_cast<int>( m_settings.autoCompact / 1000 ) );
+        auto* compact = new wxBoxSizer( wxHORIZONTAL );
+        compact->Add( new wxStaticText( this, wxID_ANY, _( "Auto-compress chat at" ) ), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4 );
+        compact->Add( m_compact, 0, wxRIGHT, 4 );
+        compact->Add( new wxStaticText( this, wxID_ANY, _( "k tokens (0 = off; /compact any time)" ) ), 0,
+                      wxALIGN_CENTER_VERTICAL );
+        right->Add( compact, 0, wxTOP, 12 );
+
         auto* body = new wxBoxSizer( wxHORIZONTAL );
         body->Add( left, 0, wxEXPAND | wxALL, 8 );
         body->Add( right, 1, wxEXPAND | wxALL, 8 );
@@ -274,6 +285,7 @@ private:
     void onOk( wxCommandEvent& aEvent )
     {
         flush();
+        m_settings.autoCompact = 1000L * m_compact->GetValue();
 
         for( const PROVIDER& p : m_settings.providers )
         {
@@ -304,7 +316,7 @@ private:
         if( fileUsed )
         {
             wxMessageBox( _( "No system keyring is running, so the key was saved in a file only your user can "
-                             "read, under the Trace settings folder." ),
+                             "read, under the PCBuddy settings folder." ),
                           _( "Manage Models" ), wxOK | wxICON_INFORMATION, this );
         }
 
@@ -320,6 +332,7 @@ private:
     wxTextCtrl*                        m_models;
     wxTextCtrl*                        m_key;
     wxStaticText*                      m_keyState;
+    wxSpinCtrl*                        m_compact;
 };
 
 } // namespace
@@ -415,6 +428,20 @@ void MODEL_PICKER::onChoice( wxCommandEvent& )
     s.selectedModel = data.AfterFirst( '\n' ).ToStdString();
     SaveProviderSettings( TraceProvidersFile(), s );
     m_selection = index;
+}
+
+
+long TraceAutoCompact()
+{
+    return LoadProviderSettings( TraceProvidersFile() ).autoCompact;
+}
+
+
+void TraceSetAutoCompact( long aTokens )
+{
+    PROVIDER_SETTINGS s = LoadProviderSettings( TraceProvidersFile() );
+    s.autoCompact = std::max( 0L, aTokens );
+    SaveProviderSettings( TraceProvidersFile(), s );
 }
 
 

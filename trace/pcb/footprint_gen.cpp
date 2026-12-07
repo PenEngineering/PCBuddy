@@ -349,7 +349,7 @@ void RegisterFootprintGenTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS, con
             "pads counter-clockwise from the top of the left row. pads [{number, x_mm, y_mm, w_mm, h_mm, shape "
             "rect|roundrect|circle|oval, type smd|tht|npth, drill_mm, rotation_deg}] adds any others (y grows "
             "down, origin at the part centre). body_w_mm/body_h_mm draw the body on the fab layer. A courtyard "
-            "and pin 1 mark are added. Saved as Trace:name in <project>/Trace.pretty, which is added to the "
+            "and pin 1 mark are added. Saved as PCBuddy:name in <project>/PCBuddy.pretty, which is added to the "
             "project's footprint libraries; place it with add_footprint or set it as a symbol's footprint. "
             "overwrite replaces an earlier one.";
     tool.inputSchema = json::parse( R"({"type":"object","properties":{"name":{"type":"string"},)"
@@ -380,7 +380,7 @@ void RegisterFootprintGenTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS, con
         fs::path    file = lib / ( name + ".kicad_mod" );
 
         if( fs::exists( file ) && !aArgs.value( "overwrite", false ) )
-            throw TOOL_ERROR( "create_footprint: Trace:" + name + " exists; pass overwrite or pick another name" );
+            throw TOOL_ERROR( "create_footprint: PCBuddy:" + name + " exists; pass overwrite or pick another name" );
 
         try
         {
@@ -408,14 +408,14 @@ void RegisterFootprintGenTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS, con
             row.SetNickname( TRACE_FP_LIB );
             row.SetURI( wxString( "${KIPRJMOD}/" ) + TRACE_FP_LIB + ".pretty" );
             row.SetType( PCB_IO_MGR::ShowType( PCB_IO_MGR::KICAD_SEXP ) );
-            row.SetDescription( wxS( "Footprints made by Trace" ) );
+            row.SetDescription( wxS( "Footprints made by PCBuddy" ) );
 
             bool saved = true;
             ( *table )->Save().map_error( [&]( const LIBRARY_ERROR& ) { saved = false; } );
 
             if( !saved )
                 throw TOOL_ERROR( "create_footprint: saved " + file.string()
-                                  + " but could not add Trace.pretty to the project library table" );
+                                  + " but could not add PCBuddy.pretty to the project library table" );
 
             manager.LoadProjectTables( wxString( aProjectDir.string() ), { LIBRARY_TABLE_TYPE::FOOTPRINT } );
             registered = true;

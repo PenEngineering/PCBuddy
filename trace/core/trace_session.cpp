@@ -364,6 +364,7 @@ void TRACE_SESSION::makeAgent()
                                            publish( aEvent );
                                        } );
     m_agent->SetSystemPrompt( m_systemPrompt );
+    m_agent->SetFeedbackSource( [this]() { return TakeFeedback(); } );
     m_agent->SetApprover(
             [this]( const std::string& aName, const nlohmann::json& aInput )
             {

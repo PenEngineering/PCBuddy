@@ -99,18 +99,36 @@ public:
 
     /// The user turned down some of the agent's work (rejected, undid, reverted).  The note rides along
     /// with the next message so the agent can find its mistake and save a lesson.
-    void NoteFeedback( const std::string& aText ) { m_feedback += "- " + aText + "\n"; }
+    void NoteFeedback( const std::string& aText )
+    {
+        std::lock_guard<std::mutex> lock( m_feedbackMutex );
+        m_feedback += "- " + aText + "\n";
+    }
 
     /// The notes since the last run started, as a block for the next message; "" when none.
     std::string Feedback() const
     {
+        std::lock_guard<std::mutex> lock( m_feedbackMutex );
         return m_feedback.empty() ? std::string()
                                   : "\n\n[Feedback on your earlier work]\n" + m_feedback
                                             + "Work out what you got wrong; if it is a general mistake, save_lesson "
                                               "(and web_search when the right way is unclear).";
     }
 
-    void ClearFeedback() { m_feedback.clear(); }
+    void ClearFeedback()
+    {
+        std::lock_guard<std::mutex> lock( m_feedbackMutex );
+        m_feedback.clear();
+    }
+
+    /// Feedback() and ClearFeedback() in one step; the agent takes it during a run, with its next tool results.
+    std::string TakeFeedback()
+    {
+        std::lock_guard<std::mutex> lock( m_feedbackMutex );
+        std::string notes;
+        notes.swap( m_feedback );
+        return notes.empty() ? std::string() : "[Feedback on your work so far]\n" + notes;
+    }
 
     /// "/name rest" becomes the text of <project>/.trace/prompts/name.md followed by "rest"; any other
     /// text, and a name with no file, comes back unchanged.
@@ -171,6 +189,7 @@ private:
     std::unique_ptr<AGENT>         m_agent;
     std::filesystem::path          m_chatFile;
     std::string                    m_feedback; ///< NoteFeedback() lines since the last run started
+    mutable std::mutex             m_feedbackMutex;
     std::filesystem::path          m_chatDir; ///< empty: one unnamed chat, not kept in a history
     std::string                    m_systemPrompt;
     std::mutex                     m_mutex;

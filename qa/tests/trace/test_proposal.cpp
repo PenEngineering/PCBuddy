@@ -60,7 +60,7 @@ struct PROPOSAL_FIXTURE : AKIRA_BOARD
         BOARD_COMMIT commit( &m_toolMgr, true, false );
         commit.Modify( &aFp );
         aFp.Move( aBy );
-        commit.Push( wxS( "Trace test move" ), SKIP_UNDO );
+        commit.Push( wxS( "PCBuddy test move" ), SKIP_UNDO );
     }
 
     PROPOSAL m_proposal;
@@ -106,7 +106,7 @@ BOOST_AUTO_TEST_CASE( RecordAfterChangeUsesStagedCopy )
     u1.Move( BY );
     BOOST_REQUIRE( commit.StagedCopy( &u1 ) );
     m_proposal.Record( &u1, CHT_MODIFY, wxS( "shoved" ), commit.StagedCopy( &u1 ) );
-    commit.Push( wxS( "Trace test shove" ), SKIP_UNDO );
+    commit.Push( wxS( "PCBuddy test shove" ), SKIP_UNDO );
 
     BOARD_COMMIT reject( &m_toolMgr, true, false );
     m_proposal.RejectAll( reject );

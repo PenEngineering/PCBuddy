@@ -197,7 +197,7 @@ BOOST_AUTO_TEST_CASE( MissingCommandIsSkipped )
     auto clients = RegisterMcpTools( registry, { { "gone", { "/nonexistent/mcp-server" }, {} } } );
 
     BOOST_CHECK( clients.empty() );
-    BOOST_CHECK( registry.Specs( AGENT_MODE::AUTO ).empty() );
+    BOOST_CHECK( registry.Specs().empty() );
 }
 
 

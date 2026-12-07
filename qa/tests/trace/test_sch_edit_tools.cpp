@@ -88,6 +88,7 @@ struct SCH_EDIT_FIXTURE : public KI_TEST::SCHEMATIC_TEST_FIXTURE
         m_session.schematic = m_schematic.get();
         RegisterSchTools( m_tools, m_session );
         RegisterSchEditTools( m_tools, m_session );
+        RegisterSchStructureTools( m_tools, m_session );
     }
 
     json call( const std::string& aName, const json& aArgs = json::object() )
@@ -203,11 +204,11 @@ BOOST_AUTO_TEST_CASE( MoveSymbolChangesPositionAndOrientation )
 {
     std::string ref = newCap( 100, 100 );
 
-    call( "move_symbol", { { "ref", ref }, { "x_mm", 50.8 }, { "y_mm", 76.2 }, { "rotation_deg", 90 }, { "mirror", "x" } } );
+    call( "move_symbol", { { "ref", ref }, { "x_mm", 304.8 }, { "y_mm", 279.4 }, { "rotation_deg", 90 }, { "mirror", "x" } } );
 
     SCH_SYMBOL* s = live( wxString::FromUTF8( ref ) );
 
-    BOOST_CHECK_EQUAL( s->GetPosition(), VECTOR2I( schIUScale.mmToIU( 50.8 ), schIUScale.mmToIU( 76.2 ) ) );
+    BOOST_CHECK_EQUAL( s->GetPosition(), VECTOR2I( schIUScale.mmToIU( 304.8 ), schIUScale.mmToIU( 279.4 ) ) );
     BOOST_CHECK_EQUAL( s->GetOrientation(), SYM_ORIENT_90 | SYM_MIRROR_X );
 
     // Rotation alone keeps the mirror
@@ -363,9 +364,9 @@ BOOST_AUTO_TEST_CASE( SetFlagsBadArgumentsError )
 
 BOOST_AUTO_TEST_CASE( AnnotateNumbersUnannotatedInReadingOrder )
 {
-    std::string a = newCap( 100, 120 );
-    std::string b = newCap( 100, 100 );
-    std::string c = newCap( 150, 100 );
+    std::string a = newCap( 300, 320 );
+    std::string b = newCap( 300, 300 );
+    std::string c = newCap( 350, 300 );
     SCH_SHEET_PATH sheet = m_schematic->Hierarchy().at( 0 );
 
     for( const std::string& ref : { a, b, c } )
@@ -388,7 +389,7 @@ BOOST_AUTO_TEST_CASE( AnnotateNumbersUnannotatedInReadingOrder )
 
     BOOST_REQUIRE_EQUAL( r["annotated"].size(), 3u );
 
-    // Top to bottom, then left to right: (100,100), (150,100), (100,120)
+    // Top to bottom, then left to right: (300,300), (350,300), (300,320)
     std::vector<std::string> order;
 
     for( const auto& e : r["annotated"] )
@@ -787,20 +788,36 @@ BOOST_AUTO_TEST_CASE( CheckLayoutReportsOverlapsCollisionsAndDangling )
     };
 
     // Off the page, clear of the design's own parts
+    // The tools keep parts apart, so stack two by hand
     std::string a = newCap( 400, 400 );
-    std::string b = newCap( 400, 400 );
+    std::string b = newCap( 420, 400 );
     std::string lone = newCap( 450, 400 );
 
+    live( wxString::FromUTF8( b ) )->SetPosition( live( wxString::FromUTF8( a ) )->GetPosition() );
+
     json clean = call( "check_layout" );
+    BOOST_CHECK( !clean["clean"].get<bool>() );
     BOOST_CHECK( mentions( clean["overlapping_symbols"], a ) && mentions( clean["overlapping_symbols"], b ) );
     BOOST_CHECK( !mentions( clean["overlapping_symbols"], lone ) );
 
-    // Two labels on one pin write over each other
+    // Two labels moved onto one spot write over each other
     call( "add_label", { { "name", "LAYOUTNET" }, { "ref", lone }, { "pin", "1" } } );
-    call( "add_label", { { "name", "LAYOUTNET2" }, { "ref", lone }, { "pin", "1" } } );
+    call( "add_label", { { "name", "LAYOUTNET2" }, { "ref", lone }, { "pin", "2" } } );
     call( "add_label", { { "name", "LAYOUTLOOSE" }, { "ref", lone }, { "pin", "2" } } );
 
     std::string loose = call( "list_labels", { { "filter", "LAYOUTLOOSE" } } )["labels"][0]["id"];
+    std::string second = call( "list_labels", { { "filter", "LAYOUTNET2" } } )["labels"][0]["id"];
+    SCH_ITEM*   net1 = nullptr;
+
+    for( SCH_ITEM* item : rootScreen()->Items().OfType( SCH_LABEL_T ) )
+    {
+        if( static_cast<SCH_LABEL*>( item )->GetText() == wxS( "LAYOUTNET" ) )
+            net1 = item;
+    }
+
+    BOOST_REQUIRE( net1 );
+    call( "edit_label", { { "id", second }, { "x_mm", schIUScale.IUTomm( net1->GetPosition().x ) },
+                          { "y_mm", schIUScale.IUTomm( net1->GetPosition().y ) } } );
     call( "edit_label", { { "id", loose }, { "x_mm", 500 }, { "y_mm", 500 } } );
 
     json r = call( "check_layout" );
@@ -821,6 +838,122 @@ BOOST_AUTO_TEST_CASE( CheckLayoutReportsOverlapsCollisionsAndDangling )
 
     BOOST_CHECK( found );
     BOOST_CHECK( !m_tools.Find( "check_layout" )->edits );
+    BOOST_CHECK( m_tools.Find( "check_layout" )->finishCheck );
+}
+
+
+BOOST_AUTO_TEST_CASE( PlacementKeepsPartsAndLabelsApart )
+{
+    // A second part on a taken spot goes to the nearest free one
+    std::string a = newCap( 400, 400 );
+    json        r = call( "add_symbol", { { "lib_id", "Device:C" }, { "x_mm", 400 }, { "y_mm", 400 } } );
+    std::string b = r["ref"];
+
+    BOOST_REQUIRE( r.contains( "moved_to" ) );
+    BOOST_CHECK( !live( wxString::FromUTF8( a ) )->GetBodyAndPinsBoundingBox().Intersects(
+            live( wxString::FromUTF8( b ) )->GetBodyAndPinsBoundingBox() ) );
+
+    // So does a move onto another part
+    json m = call( "move_symbol", { { "ref", b }, { "x_mm", 400 }, { "y_mm", 400 } } );
+    BOOST_CHECK( m.contains( "note" ) );
+    BOOST_CHECK( !live( wxString::FromUTF8( a ) )->GetBodyAndPinsBoundingBox().Intersects(
+            live( wxString::FromUTF8( b ) )->GetBodyAndPinsBoundingBox() ) );
+
+    // A second label on a pin goes out on a stub instead of over the first
+    size_t wires = wireCount();
+
+    call( "add_label", { { "name", "CROWD1" }, { "ref", a }, { "pin", "1" } } );
+    call( "add_label", { { "name", "CROWD2" }, { "ref", a }, { "pin", "1" } } );
+
+    std::vector<SCH_LABEL*> labels;
+
+    for( SCH_ITEM* item : rootScreen()->Items().OfType( SCH_LABEL_T ) )
+    {
+        if( static_cast<SCH_LABEL*>( item )->GetText().StartsWith( wxS( "CROWD" ) ) )
+            labels.push_back( static_cast<SCH_LABEL*>( item ) );
+    }
+
+    BOOST_REQUIRE_EQUAL( labels.size(), 2u );
+    BOOST_CHECK( !labels[0]->GetBoundingBox().Intersects( labels[1]->GetBoundingBox() ) );
+    BOOST_CHECK_EQUAL( wireCount(), wires + 1 );
+    BOOST_CHECK( symbol( a )["pins"][0]["net"].get<std::string>().find( "CROWD" ) != std::string::npos );
+    BOOST_CHECK( layoutClean( call( "check_layout" ), { a, b, "CROWD1", "CROWD2" } ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( PowerSymbolsOnFacingPinsStayApart )
+{
+    // Two caps stacked close: ground under the top one, supply over the bottom one
+    std::string a = newCap( 400, 400 );
+    std::string b = newCap( 450, 400 );
+
+    live( wxString::FromUTF8( b ) )->SetPosition( VECTOR2I( schIUScale.mmToIU( 400 ), schIUScale.mmToIU( 411.43 ) ) );
+
+    std::string gnd = call( "add_power_symbol", { { "name", "GND" }, { "ref", a }, { "pin", "2" } } )["ref"];
+    std::string vcc = call( "add_power_symbol", { { "name", "+3.3V" }, { "ref", b }, { "pin", "1" } } )["ref"];
+
+    BOOST_CHECK( !live( wxString::FromUTF8( gnd ) )->GetBoundingBox().Intersects(
+            live( wxString::FromUTF8( vcc ) )->GetBoundingBox() ) );
+    BOOST_CHECK_EQUAL( symbol( b )["pins"][0]["net"], "+3.3V" );
+
+    // Without a pin it says what is missing
+    BOOST_CHECK_THROW( call( "list_wires", { { "ref", a } } ), TOOL_ERROR );
+}
+
+
+BOOST_AUTO_TEST_CASE( CheckLayoutFlagsTextOnAWire )
+{
+    std::string a = newCap( 400, 400 );
+
+    call( "add_label", { { "name", "WIRENET" }, { "ref", a }, { "pin", "1" } } );
+    call( "add_wire", { { "points", { { { "x_mm", 380 }, { "y_mm", 450 } }, { { "x_mm", 420 }, { "y_mm", 450 } } } } } );
+
+    std::string id = call( "list_labels", { { "filter", "WIRENET" } } )["labels"][0]["id"];
+    call( "edit_label", { { "id", id }, { "x_mm", 390 }, { "y_mm", 450 } } );
+
+    bool found = false;
+
+    for( const json& f : json( call( "check_layout" )["text_collisions"] ) )
+    {
+        if( f["a"].is_object() && f["a"].value( "label", "" ) == "WIRENET" && f["b"].contains( "wire" ) )
+            found = true;
+    }
+
+    // The label sits on the wire's run, so that one counts as touching, not hiding
+    BOOST_CHECK( !found );
+
+    // Off the wire, with the text running up across it
+    call( "edit_label", { { "id", id }, { "x_mm", 390 }, { "y_mm", 455 } } );
+
+    for( const json& f : json( call( "check_layout" )["text_collisions"] ) )
+    {
+        if( f["a"].is_object() && f["a"].value( "label", "" ) == "WIRENET" && f["b"].contains( "wire" ) )
+            found = true;
+    }
+
+    BOOST_CHECK( found );
+}
+
+
+BOOST_AUTO_TEST_CASE( ErcNamesItemsAndPowerSymbolsResolve )
+{
+    // A lone power symbol: ERC flags its pin, and the finding names it so get_symbol can find it
+    std::string pwr = call( "add_power_symbol", { { "name", "GND" }, { "x_mm", 400 }, { "y_mm", 400 } } )["ref"];
+
+    BOOST_CHECK_EQUAL( call( "get_symbol", { { "ref", pwr } } )["pins"].size(), 1u );
+
+    bool named = false;
+    json erc = call( "run_erc" ); // held: a range-for over a temporary's member would dangle
+
+    for( const json& m : erc["messages"] )
+    {
+        BOOST_CHECK( m["at"].is_array() && m["message"].is_string() );
+
+        for( const json& item : m["items"] )
+            named |= item.is_string() && item.get<std::string>().rfind( pwr + ".", 0 ) == 0;
+    }
+
+    BOOST_CHECK_MESSAGE( named, "no ERC finding names " << pwr );
 }
 
 

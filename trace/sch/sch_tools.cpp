@@ -23,7 +23,9 @@
 
 #include <connection_graph.h>
 #include <erc/erc.h>
+#include <geometry/seg.h>
 #include <sch_label.h>
+#include <sch_line.h>
 #include <sch_marker.h>
 #include <lib_symbol.h>
 #include <sch_screen.h>
@@ -129,6 +131,7 @@ SCH_PIN* findPin( SCH_EDIT_SESSION& aS, const json& aEnd, SCH_SCREEN*& aScreen )
     wxString           want = wxString::FromUTF8( aEnd.at( "ref" ).get<std::string>() );
     wxString           number = wxString::FromUTF8( aEnd.at( "pin" ).get<std::string>() );
     SCH_REFERENCE_LIST refs = symbols( *aS.schematic );
+    bool               found = false;
 
     for( size_t i = 0; i < refs.GetCount(); ++i )
     {
@@ -144,8 +147,11 @@ SCH_PIN* findPin( SCH_EDIT_SESSION& aS, const json& aEnd, SCH_SCREEN*& aScreen )
             }
         }
 
-        throw TOOL_ERROR( "no pin " + utf8( number ) + " on " + utf8( want ) );
+        found = true; // another unit of the same part may carry the pin
     }
+
+    if( found )
+        throw TOOL_ERROR( "no pin " + utf8( number ) + " on " + utf8( want ) );
 
     throw TOOL_ERROR( "no symbol " + utf8( want ) );
 }
@@ -160,6 +166,10 @@ void addLabel( SCH_EDIT_SESSION& aS, const wxString& aName, const SCH_PIN& aPin,
                                     : new SCH_LABEL( aPin.GetPosition(), aName );
 
     TraceOrientLabel( *label, aPin );
+
+    if( std::vector<VECTOR2I> stub = TraceLabelStub( *label, aPin, aScreen ); !stub.empty() )
+        TraceAddWires( aS, aScreen, stub );
+
     place( aS, label, aScreen );
 }
 
@@ -218,12 +228,50 @@ json mmPoint( const VECTOR2I& aAt )
 }
 
 
+/// An item an ERC marker points at, named so the other tools can find it: "R1" for a symbol, "R1.2" for a
+/// pin, {wire: id} for a wire, {type, id} for anything else.  Null when the id resolves to nothing.
+json ercItem( SCHEMATIC& aSchematic, const KIID& aId )
+{
+    SCH_SHEET_PATH path;
+    SCH_ITEM*      item = aId == niluuid ? nullptr : aSchematic.ResolveItem( aId, &path, true );
+
+    if( !item )
+        return nullptr;
+
+    if( item->Type() == SCH_PIN_T )
+    {
+        SCH_PIN*    pin = static_cast<SCH_PIN*>( item );
+        SCH_SYMBOL* symbol = dynamic_cast<SCH_SYMBOL*>( pin->GetParentSymbol() );
+
+        if( symbol )
+            return utf8( symbol->GetRef( &path, false ) + wxS( "." ) + pin->GetNumber() );
+    }
+
+    if( item->Type() == SCH_SYMBOL_T )
+        return utf8( static_cast<SCH_SYMBOL*>( item )->GetRef( &path, false ) );
+
+    if( item->Type() == SCH_LINE_T && static_cast<SCH_LINE*>( item )->IsWire() )
+        return { { "wire", item->m_Uuid.AsStdString() } };
+
+    return { { "type", utf8( item->GetFriendlyName() ) }, { "id", item->m_Uuid.AsStdString() } };
+}
+
+
 /// A symbol body or a piece of drawn text, for check_layout.
 struct LAYOUT_ITEM
 {
     BOX2I           box;
     json            name;  ///< "R1" for a body, "R1 Value" for a field, {label,id} for a label
     const SCH_ITEM* owner; ///< the symbol a body or field belongs to, or the label itself
+};
+
+
+/// A wire or a pin, which text must not sit on, for check_layout.
+struct LAYOUT_LINE
+{
+    SEG             seg;
+    json            name;  ///< "R1.2" for a pin, {wire: id} for a wire
+    const SCH_ITEM* owner; ///< the pin's symbol, or the wire
 };
 
 
@@ -266,6 +314,16 @@ json checkLayout( SCH_EDIT_SESSION& aS )
             continue;
 
         std::vector<LAYOUT_ITEM> body, text;
+        std::vector<LAYOUT_LINE> lines;
+
+        for( SCH_ITEM* item : screen->Items().OfType( SCH_LINE_T ) )
+        {
+            SCH_LINE* wire = static_cast<SCH_LINE*>( item );
+
+            if( wire->IsWire() )
+                lines.push_back( { SEG( wire->GetStartPoint(), wire->GetEndPoint() ),
+                                   { { "wire", item->m_Uuid.AsStdString() } }, item } );
+        }
 
         for( SCH_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
         {
@@ -273,6 +331,13 @@ json checkLayout( SCH_EDIT_SESSION& aS )
             wxString    ref = symbol->GetRef( &path, false );
 
             body.push_back( { symbol->GetBodyBoundingBox(), utf8( ref ), symbol } );
+
+            for( SCH_PIN* pin : symbol->GetPins( &path ) )
+            {
+                if( pin->GetLength() > 0 )
+                    lines.push_back( { SEG( pin->GetPinRoot(), pin->GetPosition() ),
+                                       utf8( ref + wxS( "." ) + pin->GetNumber() ), symbol } );
+            }
 
             for( const SCH_FIELD& field : symbol->GetFields() )
             {
@@ -335,10 +400,26 @@ json checkLayout( SCH_EDIT_SESSION& aS )
                 if( b.owner != text[i].owner && text[i].box.Intersects( b.box ) )
                     finding( texts, text[i], b, path );
             }
+
+            // A label sits on the end of its own wire or pin; anything else under text hides it
+            const SCH_ITEM* label = text[i].owner->Type() == SCH_SYMBOL_T ? nullptr : text[i].owner;
+
+            for( const LAYOUT_LINE& l : lines )
+            {
+                if( l.owner == text[i].owner || ( label && l.seg.Distance( label->GetPosition() ) == 0 ) )
+                    continue;
+
+                if( text[i].box.Intersects( l.seg.A, l.seg.B ) )
+                {
+                    BOX2I box( l.seg.A, l.seg.B - l.seg.A );
+                    finding( texts, text[i], { box.Normalize().Inflate( 1 ), l.name, l.owner }, path );
+                }
+            }
         }
     }
 
-    return json{ { "overlapping_symbols", bodies },
+    return json{ { "clean", bodies.empty() && texts.empty() && dangling.empty() },
+                 { "overlapping_symbols", bodies },
                  { "text_collisions", texts },
                  { "dangling_labels", dangling },
                  { "truncated", truncated } };
@@ -402,7 +483,10 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              refresh( aS );
 
              wxString           want = wxString::FromUTF8( a.at( "ref" ).get<std::string>() );
-             SCH_REFERENCE_LIST refs = symbols( *aS.schematic );
+             SCH_REFERENCE_LIST refs;
+
+             // Power symbols too, so a #PWR named by run_erc can be looked at
+             aS.schematic->Hierarchy().GetSymbols( refs, SYMBOL_FILTER_ALL );
 
              for( size_t i = 0; i < refs.GetCount(); ++i )
              {
@@ -434,10 +518,13 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
 
     add( aTools, "add_symbol",
          "Place a library symbol on sheet (a path or name from list_sheets; default the root) at a position in mm "
-         "(snapped to the 50 mil grid) and give it the next free reference. Returns the reference. Fails if lib_id "
-         "is not in the schematic or the libraries.",
+         "(snapped to the 50 mil grid) and give it the next free reference. Returns the reference. A spot that runs "
+         "into other symbols, fields or labels is moved to the nearest free one (\"moved_to\" says where); fields "
+         "are placed clear of the wiring. A multi-unit part (a dual op amp) places unit 1; place each further "
+         "unit with unit and the part's ref. Fails if lib_id is not in the schematic or the libraries.",
          R"({"type":"object","properties":{"lib_id":{"type":"string"},"value":{"type":"string"},)"
          R"("footprint":{"type":"string"},"x_mm":{"type":"number"},"y_mm":{"type":"number"},)"
+         R"("unit":{"type":"integer"},"ref":{"type":"string"},)"
          R"("sheet":{"type":"string"}},"required":["lib_id","x_mm","y_mm"]})",
          true,
          [&aS]( const json& a )
@@ -450,19 +537,30 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              const LIB_SYMBOL* lib = findLibSymbol( aS, id );
 
              if( !lib )
-                 throw TOOL_ERROR( "add_symbol: unknown symbol " + a.at( "lib_id" ).get<std::string>() );
+                 throw TOOL_ERROR( "add_symbol: unknown symbol " + a.at( "lib_id" ).get<std::string>()
+                                   + "; search_symbols gives the exact lib_id" );
 
              SCH_SHEET_PATH sheet = TraceFindSheet( *aS.schematic, wxString::FromUTF8( a.value( "sheet", "" ) ) );
              VECTOR2I       at( gridIU( a.at( "x_mm" ).get<double>() ), gridIU( a.at( "y_mm" ).get<double>() ) );
 
-             auto symbol = std::make_unique<SCH_SYMBOL>( *lib, id, &sheet, 1, 0, at );
+             int unit = a.value( "unit", 1 );
+
+             if( unit < 1 || unit > lib->GetUnitCount() )
+                 throw TOOL_ERROR( "add_symbol: unit must be 1 to " + std::to_string( lib->GetUnitCount() ) );
+
+             if( unit > 1 && !a.contains( "ref" ) )
+                 throw TOOL_ERROR( "add_symbol: a further unit needs the ref of the part it belongs to" );
+
+             auto symbol = std::make_unique<SCH_SYMBOL>( *lib, id, &sheet, unit, 0, at );
 
              wxString prefix = lib->GetReferenceField().GetText();
 
              while( prefix.EndsWith( wxS( "?" ) ) )
                  prefix.RemoveLast();
 
-             wxString ref = prefix + wxString::Format( wxS( "%d" ), nextNumber( *aS.schematic, prefix ) );
+             wxString ref = a.contains( "ref" )
+                                    ? wxString::FromUTF8( a["ref"].get<std::string>() )
+                                    : prefix + wxString::Format( wxS( "%d" ), nextNumber( *aS.schematic, prefix ) );
 
              symbol->SetRef( &sheet, ref );
 
@@ -472,6 +570,7 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              if( a.contains( "footprint" ) )
                  symbol->SetFootprintFieldText( wxString::FromUTF8( a["footprint"].get<std::string>() ) );
 
+             bool        moved = TraceSettleSymbol( *symbol, sheet.LastScreen(), true );
              SCH_SYMBOL* placed = symbol.release();
 
              if( aS.addItem )
@@ -479,7 +578,12 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              else
                  sheet.LastScreen()->Append( placed );
 
-             return json{ { "ref", utf8( ref ) } };
+             json out = { { "ref", utf8( ref ) } };
+
+             if( moved )
+                 out["moved_to"] = mmPoint( placed->GetPosition() );
+
+             return out;
          } );
 
     add( aTools, "add_label",
@@ -549,7 +653,8 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
 
     add( aTools, "run_erc",
          "Run the electrical rules check on the whole schematic. Replaces earlier ERC markers. Returns error "
-         "and warning counts and the first 50 messages.",
+         "and warning counts and the first 50 messages, errors first, each with where it is as [x_mm, y_mm] and the items it "
+         "names (\"R1\", \"R1.2\", {wire: id} or {type, id}).",
          R"({"type":"object","properties":{}})", false,
          [&aS]( const json& )
          {
@@ -565,22 +670,42 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              int  warnings = 0;
              json messages = json::array();
 
+             std::vector<SCH_MARKER*> markers;
+
              for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
              {
                  for( SCH_ITEM* item : screen->Items().OfType( SCH_MARKER_T ) )
                  {
-                     SCH_MARKER* marker = static_cast<SCH_MARKER*>( item );
+                     if( !static_cast<SCH_MARKER*>( item )->IsExcluded() )
+                         markers.push_back( static_cast<SCH_MARKER*>( item ) );
+                 }
+             }
 
-                     if( marker->IsExcluded() )
-                         continue;
+             // Errors first, so a sheet full of warnings cannot push them out of the 50 listed
+             std::stable_partition( markers.begin(), markers.end(),
+                                    []( SCH_MARKER* m ) { return m->GetSeverity() == RPT_SEVERITY_ERROR; } );
 
-                     if( marker->GetSeverity() == RPT_SEVERITY_ERROR )
-                         ++errors;
-                     else
-                         ++warnings;
+             for( SCH_MARKER* marker : markers )
+             {
+                 if( marker->GetSeverity() == RPT_SEVERITY_ERROR )
+                     ++errors;
+                 else
+                     ++warnings;
 
-                     if( messages.size() < 50 )
-                         messages.push_back( utf8( marker->GetRCItem()->GetErrorMessage( false ) ) );
+                 if( messages.size() < 50 )
+                 {
+                     std::shared_ptr<RC_ITEM> rc = marker->GetRCItem();
+                     json                     items = json::array();
+
+                     for( const KIID& id : { rc->GetMainItemID(), rc->GetAuxItemID() } )
+                     {
+                         if( json found = ercItem( *aS.schematic, id ); !found.is_null() )
+                             items.push_back( found );
+                     }
+
+                     messages.push_back( { { "message", utf8( rc->GetErrorMessage( false ) ) },
+                                           { "at", mmPoint( marker->GetPosition() ) },
+                                           { "items", items } } );
                  }
              }
 
@@ -589,12 +714,17 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
 
     add( aTools, "check_layout",
          "Check how the schematic reads: overlapping symbol bodies, colliding text (visible reference, value "
-         "and other fields, and labels, with each other or running into another symbol's body) and dangling "
-         "labels (anchor touching no pin or wire). Each finding names both items (ref, \"ref Field\" or "
-         "{label,id}) and where they meet as [x_mm, y_mm]. Run it after placing and connecting, and fix "
-         "everything it reports with move_symbol, edit_label or delete_label.",
+         "and other fields, and labels, with each other, or lying on another symbol's body, a pin or a wire) and "
+         "dangling labels (anchor touching no pin or wire). Each finding names both items (ref, \"ref Field\", "
+         "\"ref.pin\", {wire} or {label,id}) and where they meet as [x_mm, y_mm]; \"clean\" is true when there are "
+         "none. Run it after placing and connecting, and fix everything it reports with move_symbol, edit_label "
+         "or delete_label. A power symbol sits on its pin, so to clear its text delete it and call "
+         "add_power_symbol again: it then goes out on a stub to a free spot. It also runs by itself when you "
+         "finish a turn that edited the schematic.",
          R"({"type":"object","properties":{}})", false,
          [&aS]( const json& ) { return checkLayout( aS ); } );
+
+    aTools.SetFinishCheck( "check_layout" );
 
     aTools.RequireConfirm( "update_pcb_from_schematic" );
     RegisterGuidelineTool( aTools );

@@ -54,7 +54,7 @@ namespace
 
 constexpr int    SEARCH_CAP = 100;
 constexpr double GRID_MM = 2.54;
-const wxString   TRACE_LIB = wxS( "trace" );
+const wxString   TRACE_LIB = wxS( "PCBuddy" );
 
 
 std::string utf8( const wxString& aText )
@@ -241,7 +241,7 @@ std::unique_ptr<LIB_SYMBOL> buildSymbol( const json& aArgs )
 }
 
 
-/// Make sure the project symbol library table in aDir has the "trace" row.  Returns true if it was added.
+/// Make sure the project symbol library table in aDir has the "PCBuddy" row.  Returns true if it was added.
 bool ensureTableRow( SYMBOL_LIBRARY_ADAPTER& aAdapter, const wxString& aDir )
 {
     LIBRARY_MANAGER& manager = Pgm().GetLibraryManager();
@@ -275,7 +275,7 @@ bool ensureTableRow( SYMBOL_LIBRARY_ADAPTER& aAdapter, const wxString& aDir )
     row.SetURI( wxS( "${KIPRJMOD}/" ) + TRACE_LIB + wxS( "." )
                 + wxString( FILEEXT::KiCadSymbolLibFileExtension ) );
     row.SetType( wxS( "KiCad" ) );
-    row.SetDescription( wxS( "Symbols made by Trace" ) );
+    row.SetDescription( wxS( "Symbols made by PCBuddy" ) );
     row.SetScope( LIBRARY_TABLE_SCOPE::PROJECT );
 
     if( !table->Save() )
@@ -286,7 +286,7 @@ bool ensureTableRow( SYMBOL_LIBRARY_ADAPTER& aAdapter, const wxString& aDir )
 }
 
 
-/// Write the symbol described by aArgs into <project>/trace.kicad_sym and register the library.
+/// Write the symbol described by aArgs into <project>/PCBuddy.kicad_sym and register the library.
 json saveSymbol( SCH_EDIT_SESSION& aS, const json& aArgs, bool aOverwrite )
 {
     std::unique_ptr<LIB_SYMBOL> symbol = buildSymbol( aArgs );
@@ -424,15 +424,15 @@ void RegisterSchLibraryTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
 
     add( aTools, "create_symbol",
          "Make a rectangular schematic symbol, pins on the 2.54 mm grid grouped by side in the order given, and "
-         "save it to the project library \"trace\" (<project>/trace.kicad_sym, added to the project symbol "
+         "save it to the project library \"PCBuddy\" (<project>/PCBuddy.kicad_sym, added to the project symbol "
          "library table if missing). Use only for an IC when search_symbols finds nothing fitting, never for "
          "resistors, capacitors, LEDs, diodes or power symbols (use Device: and power:); take the pins from the "
-         "datasheet pin table. Fails if trace:name already exists. " + pinHelp,
+         "datasheet pin table. Fails if PCBuddy:name already exists. " + pinHelp,
          CREATE_SCHEMA, true,
          [&aS]( const json& a ) { return saveSymbol( aS, a, false ); } );
 
     add( aTools, "replace_symbol",
-         "Like create_symbol, but overwrites an existing symbol of the same name in the \"trace\" library. "
+         "Like create_symbol, but overwrites an existing symbol of the same name in the \"PCBuddy\" library. "
          "The user confirms. " + pinHelp,
          CREATE_SCHEMA, true,
          [&aS]( const json& a ) { return saveSymbol( aS, a, true ); } );

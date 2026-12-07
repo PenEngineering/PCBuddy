@@ -343,6 +343,10 @@ BUILT BuildVia( BOARD& aBoard, const wxString& aNet, const VECTOR2I& aAt, PCB_LA
     via->SetDrill( drill );
     via->SetNet( &net );
 
+    // A free via keeps its net: otherwise a via placed on a not-yet-refilled pour of another net,
+    // before its tracks exist, is taken onto that pour's net
+    via->SetIsFree( true );
+
     BUILT built;
     built.items.push_back( std::move( via ) );
     return built;

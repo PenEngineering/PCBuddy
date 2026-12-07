@@ -123,7 +123,7 @@ struct AKIRA_FIXTURE
     {
         BOARD_COMMIT commit( &m_toolMgr, true, false );
         MOVE_RESULT  result = MoveFootprint( *m_board, aFp, aPos, aAngle, commit );
-        commit.Push( wxS( "Trace test move" ), SKIP_UNDO );
+        commit.Push( wxS( "PCBuddy test move" ), SKIP_UNDO );
         BOOST_TEST_MESSAGE( aFp.GetReference() << ": " << result.message );
         return result;
     }

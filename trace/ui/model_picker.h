@@ -37,6 +37,12 @@ std::filesystem::path TraceProvidersFile();
 std::unique_ptr<LLM_BACKEND> TraceMakeBackend( wxString& aWhy );
 
 
+/// The tokens a request may carry before the chat is summarized, from the settings; 0: never on its own.
+long TraceAutoCompact();
+
+/// Saves \a aTokens as the point the chat is summarized at; 0: never on its own.
+void TraceSetAutoCompact( long aTokens );
+
 /// The picked model as "Provider: model", for the chat's model button.
 wxString TraceModelLabel();
 

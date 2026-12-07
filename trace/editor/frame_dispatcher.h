@@ -35,6 +35,13 @@ class FRAME_DISPATCHER : public GATED_DISPATCHER
 {
 public:
     explicit FRAME_DISPATCHER( EDA_DRAW_FRAME* aFrame );
+
+    /// Runs \a aFn with TOOL_PROGRESS set to a progress dialog over the frame, so a long tool keeps
+    /// the editor painting (and locked) and can be cancelled.
+    nlohmann::json Run( std::function<nlohmann::json()> aFn, std::chrono::seconds aTimeout ) override;
+
+private:
+    EDA_DRAW_FRAME* m_frame;
 };
 
 #endif

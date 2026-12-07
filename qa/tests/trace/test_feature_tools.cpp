@@ -23,6 +23,7 @@
 #include <pad.h>
 #include <pcb_shape.h>
 #include <pcb_track.h>
+#include <zone.h>
 #include <connectivity/connectivity_data.h>
 #include <ratsnest/ratsnest_data.h>
 
@@ -61,7 +62,7 @@ struct FEATURE_FIXTURE : AKIRA_BOARD
         m_session.push = [this]()
         {
             if( m_commit )
-                m_commit->Push( wxS( "Trace test" ), SKIP_UNDO );
+                m_commit->Push( wxS( "PCBuddy test" ), SKIP_UNDO );
 
             m_commit.reset();
         };
@@ -323,6 +324,122 @@ BOOST_AUTO_TEST_CASE( ViaStitchPlacesAndSkips )
 
     std::vector<UNCHECKED> unchecked;
     BOOST_CHECK_EQUAL( CheckItems( *m_board, placed, unchecked ).size(), 0u );
+}
+
+
+BOOST_AUTO_TEST_CASE( ViaFenceLinesTracks )
+{
+    std::string net, a, b;
+    BOOST_REQUIRE( routedTwoPadNet( net, a, b ) );
+
+    size_t before = tracks();
+    json   r = call( "via_fence", { { "net", net }, { "pitch_mm", 1.0 }, { "size_mm", 0.6 }, { "drill_mm", 0.3 } } );
+
+    BOOST_CHECK_GT( r["placed"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( tracks(), before + r["placed"].get<size_t>() );
+
+    std::vector<BOARD_ITEM*> placed;
+
+    for( const json& id : r["ids"] )
+    {
+        auto* via = static_cast<PCB_VIA*>( m_board->ResolveItem( KIID( id.get<std::string>() ), true ) );
+        BOOST_REQUIRE( via );
+        BOOST_CHECK_EQUAL( via->GetNetname(), wxS( "GND" ) );
+        placed.push_back( via );
+    }
+
+    std::vector<UNCHECKED> unchecked;
+    BOOST_CHECK_EQUAL( CheckItems( *m_board, placed, unchecked ).size(), 0u );
+
+    // lambda/20 in FR4 at 868 MHz
+    rejectAll();
+    json f = call( "via_fence", { { "net", net }, { "frequency_mhz", 868 } } );
+    BOOST_CHECK_CLOSE( f["pitch_mm"].get<double>(), 299792.458 / 868 / std::sqrt( 2.65 ) / 20, 0.1 );
+
+    expectError( "via_fence", { { "net", net } } );
+    expectError( "via_fence", { { "net", net }, { "pitch_mm", 1 }, { "frequency_mhz", 868 } } );
+    expectError( "via_fence", { { "net", "NOPE" }, { "pitch_mm", 1 } } );
+    expectError( "via_fence", { { "net", net }, { "pitch_mm", 0.1 } } );
+}
+
+
+BOOST_AUTO_TEST_CASE( PrintedAntennaTypes )
+{
+    m_session.proposal = &m_proposal;
+
+    auto antenna = [&]( const json& aArgs ) -> FOOTPRINT*
+    {
+        json r = call( "add_printed_antenna", aArgs );
+        return m_board->FindFootprintByReference( wxString::FromUTF8( r["ref"].get<std::string>() ) );
+    };
+
+    // 868 MHz meandered inverted-F: 20 % more than a 0.8 velocity-factor quarter wave of wire
+    json mifa = call( "add_printed_antenna", { { "type", "meander_ifa" }, { "frequency_mhz", 868 }, { "x_mm", 0 },
+                                               { "y_mm", 0 }, { "feed_net", "GND" } } );
+    BOOST_CHECK_CLOSE( mifa["wire_length_mm"].get<double>(), 299792.458 / 868 / 4 * 0.8 * 1.2, 1.0 );
+    BOOST_CHECK_EQUAL( mifa["pads"].size(), 2u );
+    BOOST_CHECK_EQUAL( mifa["pads"][1]["net"], "GND" );
+
+    wxString   mifaRef = wxString::FromUTF8( mifa["ref"].get<std::string>() );
+    FOOTPRINT* fp = m_board->FindFootprintByReference( mifaRef );
+    BOOST_REQUIRE( fp );
+    BOOST_CHECK( fp->IsBoardOnly() );
+    BOOST_CHECK_EQUAL( fp->GetNetTiePadGroups().size(), 1u );
+    BOOST_CHECK( fp->Zones().front()->GetIsRuleArea() );
+
+    // Tracks also stay off the ground side of the radiator (vias and the pour may go there), except at the feed
+    PAD*     feedPad = fp->FindPadByNumber( wxS( "1" ) );
+    BOOST_REQUIRE( feedPad );
+    VECTOR2I feed = feedPad->GetPosition();
+    bool     strip = false, feedBlocked = false;
+
+    for( ZONE* z : fp->Zones() )
+    {
+        BOOST_CHECK( z->GetIsRuleArea() );
+
+        if( !z->GetDoNotAllowTracks() )
+            continue;
+
+        strip |= !z->GetDoNotAllowVias() && z->Outline()->Contains( feed + VECTOR2I( pcbIUScale.mmToIU( 5 ), pcbIUScale.mmToIU( 1 ) ) );
+        feedBlocked |= z->Outline()->Contains( feed + VECTOR2I( 0, pcbIUScale.mmToIU( 1 ) ) );
+    }
+
+    BOOST_CHECK_MESSAGE( strip, "no track keep-out on the ground side of the radiator" );
+    BOOST_CHECK_MESSAGE( !feedBlocked, "the feed cannot be reached" );
+    BOOST_CHECK_LT( mifa["extent_mm"]["from_ground"].get<double>(), 10.01 );
+
+    // 2.4 GHz inverted-F, straight: a quarter wave
+    json ifa = call( "add_printed_antenna", { { "type", "ifa" }, { "frequency_mhz", 2450 }, { "x_mm", 20 }, { "y_mm", 0 } } );
+    BOOST_CHECK_CLOSE( ifa["wire_length_mm"].get<double>(), 299792.458 / 2450 / 4 * 0.8, 1.0 );
+    BOOST_CHECK_NE( ifa["ref"], mifa["ref"] );
+
+    // Rotation turns the footprint, mirror flips the run
+    FOOTPRINT* rot = antenna( { { "type", "monopole" }, { "frequency_mhz", 2450 }, { "x_mm", 40 }, { "y_mm", 0 },
+                                { "rotation_deg", 90 }, { "mirror", true } } );
+    BOOST_REQUIRE( rot );
+    BOOST_CHECK_CLOSE( rot->GetOrientation().AsDegrees(), 90.0, 0.01 );
+
+    FOOTPRINT* dip = antenna( { { "type", "dipole" }, { "frequency_mhz", 2450 }, { "x_mm", 60 }, { "y_mm", 0 } } );
+    BOOST_REQUIRE( dip );
+    BOOST_CHECK_EQUAL( dip->Pads().size(), 2u );
+    BOOST_CHECK( dip->GetNetTiePadGroups().empty() );
+
+    // Patch at 2.45 GHz on 1.6 mm FR4: W = c / 2f * sqrt(2 / (er + 1))
+    json patch = call( "add_printed_antenna", { { "type", "patch" }, { "frequency_mhz", 2450 }, { "x_mm", 80 }, { "y_mm", 0 } } );
+    BOOST_CHECK_CLOSE( patch["patch_mm"]["width"].get<double>(), 37.58, 0.5 );
+    BOOST_CHECK_GT( patch["patch_mm"]["inset"].get<double>(), 0 );
+    BOOST_CHECK_LT( patch["patch_mm"]["length"].get<double>(), 30.6 );
+
+    expectError( "add_printed_antenna", { { "type", "yagi" }, { "frequency_mhz", 868 }, { "x_mm", 0 }, { "y_mm", 0 } } );
+    expectError( "add_printed_antenna", { { "type", "ifa" }, { "frequency_mhz", 0 }, { "x_mm", 0 }, { "y_mm", 0 } } );
+    expectError( "add_printed_antenna", { { "type", "meander_ifa" }, { "frequency_mhz", 868 }, { "x_mm", 0 }, { "y_mm", 0 },
+                                          { "max_length_mm", 5 } } );
+    expectError( "add_printed_antenna", { { "type", "ifa" }, { "frequency_mhz", 868 }, { "x_mm", 0 }, { "y_mm", 0 },
+                                          { "feed_net", "NOPE" } } );
+
+    // Manual reject removes them all
+    rejectAll();
+    BOOST_CHECK( !m_board->FindFootprintByReference( mifaRef ) );
 }
 
 

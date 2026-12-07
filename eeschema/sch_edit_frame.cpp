@@ -309,7 +309,7 @@ SCH_EDIT_FRAME::SCH_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                               .Name( wxS( "TracePanel" ) )
                               .Right()
                               .Layer( 3 )
-                              .Caption( _( "Trace" ) )
+                              .Caption( _( "PCBuddy" ) )
                               .PaneBorder( false )
                               .MinSize( FromDIP( wxSize( 260, 200 ) ) )
                               .BestSize( FromDIP( wxSize( 420, 600 ) ) )

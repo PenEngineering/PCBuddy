@@ -42,7 +42,7 @@ struct UNDO_ACCESS
 
 
 /// The label prefix of every undo entry the agent makes in Auto mode.
-inline const std::string TRACE_RUN_PREFIX = "Trace run ";
+inline const std::string TRACE_RUN_PREFIX = "PCBuddy run ";
 
 
 /**

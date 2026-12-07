@@ -23,6 +23,7 @@
 
 #include <wx/string.h>
 
+#include <math/box2.h>
 #include <math/vector2d.h>
 #include <nlohmann/json.hpp>
 
@@ -30,8 +31,11 @@
 
 #include <vector>
 
+class SCH_ITEM;
 class SCH_LABEL_BASE;
 class SCH_PIN;
+class SCH_SCREEN;
+class SCH_SYMBOL;
 class SCH_SHEET_PATH;
 class TOOL_REGISTRY;
 
@@ -52,6 +56,29 @@ void TraceOrientLabel( SCH_LABEL_BASE& aLabel, const SCH_PIN& aPin );
  * item goes through aSession (recorded in Manual mode).  Returns the wire ids.
  */
 nlohmann::json TraceAddWires( SCH_EDIT_SESSION& aSession, SCH_SCREEN* aScreen, const std::vector<VECTOR2I>& aPoints );
+
+
+/**
+ * True when aBox (less 0.1 mm, so touching is fine) clears every symbol body and pin, visible symbol
+ * field and label on aScreen, other than aSkip and its own fields.
+ */
+bool TraceAreaFree( SCH_SCREEN* aScreen, const BOX2I& aBox, const SCH_ITEM* aSkip );
+
+
+/**
+ * Settle a placed or moved symbol so it reads: when aMayMove and its body and pins, with 100 mil to
+ * spare, run into anything on aScreen, move it to the nearest free spot on a 100 mil grid (up to 3 inch
+ * away); then autoplace its fields clear of the wiring around it.  Returns true when it moved.
+ */
+bool TraceSettleSymbol( SCH_SYMBOL& aSymbol, SCH_SCREEN* aScreen, bool aMayMove );
+
+
+/**
+ * Position aLabel for aPin where it reads clear of the symbols, fields and labels on aScreen: on the pin,
+ * or failing that at the end of a 100 to 1200 mil stub straight out from it.  Returns the stub's points
+ * (empty when the label sits on the pin); the caller adds the wire.
+ */
+std::vector<VECTOR2I> TraceLabelStub( SCH_LABEL_BASE& aLabel, const SCH_PIN& aPin, SCH_SCREEN* aScreen );
 
 
 /**

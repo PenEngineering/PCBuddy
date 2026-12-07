@@ -188,8 +188,8 @@ BOOST_AUTO_TEST_CASE( RevertRunStopsAtMarker )
 {
     m_stack = { "user edit" };
     m_review.BeginRun( 1 );
-    m_stack.push_back( "Trace run 1: move J2" );
-    m_stack.push_back( "Trace run 1: draw track" );
+    m_stack.push_back( "PCBuddy run 1: move J2" );
+    m_stack.push_back( "PCBuddy run 1: draw track" );
 
     PCB_REVIEW::REVERT_RESULT r = m_review.RevertRun( false );
 
@@ -214,7 +214,7 @@ BOOST_AUTO_TEST_CASE( RevertWithoutARunDoesNothing )
 BOOST_AUTO_TEST_CASE( RevertRunWarnsOnUserEntries )
 {
     m_review.BeginRun( 1 );
-    m_stack.push_back( "Trace run 1: move J2" );
+    m_stack.push_back( "PCBuddy run 1: move J2" );
     m_stack.push_back( "Move U1" );
 
     PCB_REVIEW::REVERT_RESULT r = m_review.RevertRun( false );
@@ -248,7 +248,7 @@ BOOST_AUTO_TEST_CASE( RecordStagedMakesRoutedCopperRejectable )
     commit.Remove( doomed );
     m_review.RecordStaged( commit );
     m_review.SetAgentEditing( true );
-    commit.Push( wxS( "Trace test" ), SKIP_UNDO );
+    commit.Push( wxS( "PCBuddy test" ), SKIP_UNDO );
     m_review.SetAgentEditing( false );
 
     BOOST_CHECK( m_proposal.Contains( added->m_Uuid ) );

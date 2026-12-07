@@ -19,6 +19,7 @@
 
 #include <trace/ui/chat_view.h>
 #include <trace/ui/chat_page.h>
+#include <trace/ui/model_picker.h>
 
 #include <trace/core/chat_store.h>
 
@@ -28,7 +29,9 @@
 
 #include <math/util.h>
 
+#include <fstream>
 #include <wx/base64.h>
+#include <wx/filedlg.h>
 #include <wx/image.h>
 #include <wx/mstream.h>
 #include <wx/settings.h>
@@ -62,13 +65,15 @@ wxColour mix( const wxColour& aFrom, const wxColour& aTo, int aPercent )
 }
 
 
-/// The page's colour variables, taken from the system theme so the panel follows light and dark.
+/// The page's colour variables: background and text from the system theme so the panel follows light
+/// and dark, the accent from the PCBuddy brand.
 wxString themeVars()
 {
     wxColour bg = wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOW );
     wxColour fg = wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOWTEXT );
-    wxColour accent = wxSystemSettings::GetColour( wxSYS_COLOUR_HOTLIGHT );
     bool     dark = bg.Red() + bg.Green() + bg.Blue() < 3 * 128;
+    // PCBuddy mask green, lighter on dark backgrounds
+    wxColour accent = dark ? wxColour( 0x4c, 0xc7, 0x92 ) : wxColour( 0x0a, 0x68, 0x47 );
 
     wxString v;
     v << wxS( "--bg:" ) << hex( bg ) << wxS( ";--fg:" ) << hex( fg ) << wxS( ";--accent:" ) << hex( accent )
@@ -242,7 +247,7 @@ TRACE_CHAT_VIEW::TRACE_CHAT_VIEW( wxWindow* aParent ) :
                  } );
 
     wxString page = wxString::FromUTF8( TRACE_CHAT_PAGE_HEAD ) + wxString::FromUTF8( TRACE_CHAT_PAGE_SCRIPT )
-                    + wxString::FromUTF8( TRACE_CHAT_PAGE_MENTIONS );
+                    + wxString::FromUTF8( TRACE_CHAT_PAGE_MENTIONS ) + wxString::FromUTF8( TRACE_CHAT_PAGE_SLASH );
     page.Replace( wxS( "/*VARS*/" ), themeVars() );
 
 #ifdef TRACE_CHAT_SCHEME
@@ -330,9 +335,31 @@ std::string thumbnail( const AGENT_IMAGE& aImage )
 } // namespace
 
 
+wxString TRACE_CHAT_VIEW::ToolStatus( const nlohmann::json& aCall )
+{
+    wxString status = wxString::FromUTF8( aCall.value( "name", "" ) );
+    const nlohmann::json input = aCall.value( "input", nlohmann::json::object() );
+
+    // The argument that usually names what the tool acts on, before any other text
+    for( const char* key : { "ref", "net", "name", "query", "path" } )
+    {
+        if( input.contains( key ) && input[key].is_string() && !input[key].get_ref<const std::string&>().empty() )
+            return status + wxS( " " ) + wxString::FromUTF8( input[key].get<std::string>() ).Left( 60 );
+    }
+
+    for( const auto& [key, value] : input.items() )
+    {
+        if( value.is_string() && !value.get_ref<const std::string&>().empty() )
+            return status + wxS( " " ) + wxString::FromUTF8( value.get<std::string>() ).Left( 60 );
+    }
+
+    return status;
+}
+
+
 void TRACE_CHAT_VIEW::Add( KIND aKind, const wxString& aText, const std::vector<AGENT_IMAGE>& aImages )
 {
-    static const char* names[] = { "user", "text", "tool", "err", "note", "end", "ask", "usage" };
+    static const char* names[] = { "user", "text", "tool", "err", "note", "end", "ask", "usage", "live" };
 
     // The thumbnails travel with the message, so a queued message shows its own pictures
     nlohmann::json thumbs = nlohmann::json::array();
@@ -458,6 +485,58 @@ bool TRACE_CHAT_VIEW::HandleHistory( const wxString& aAction, const wxString& aA
             if( !messages.is_null() )
                 ShowTranscript( messages );
         }
+    }
+    else if( aAction == wxS( "compact" ) )
+    {
+        if( aSession.HasAgent() )
+            aSession.Agent().CompactNext();
+
+        Add( NOTE, _( "Older messages will be summarized before the next one, if there are enough." ) );
+    }
+    else if( aAction == wxS( "autocompact" ) )
+    {
+        // "/autocompact 300" summarizes at 300k tokens, "off" never; no argument shows the setting
+        long thousands = 0;
+
+        if( aArg.Lower() == wxS( "off" ) || aArg == wxS( "0" ) )
+            TraceSetAutoCompact( 0 );
+        else if( aArg.ToLong( &thousands ) && thousands > 0 )
+            TraceSetAutoCompact( thousands * 1000 );
+        else if( !aArg.IsEmpty() )
+            Add( ERR, _( "Usage: /autocompact <thousands of tokens> or /autocompact off" ) );
+
+        long tokens = TraceAutoCompact();
+
+        if( aSession.HasAgent() )
+            aSession.Agent().SetAutoCompact( tokens );
+
+        Add( NOTE, tokens > 0 ? wxString::Format( _( "Auto-compress at %ldk tokens." ), tokens / 1000 )
+                              : wxString( _( "Auto-compress is off." ) ) );
+    }
+    else if( aAction == wxS( "export" ) )
+    {
+        if( !aSession.HasAgent() )
+            return true;
+
+        wxFileDialog dlg( this, _( "Export Chat" ), wxEmptyString, wxS( "trace-chat.md" ), wxS( "Markdown (*.md)|*.md" ),
+                          wxFD_SAVE | wxFD_OVERWRITE_PROMPT );
+
+        if( dlg.ShowModal() != wxID_OK )
+            return true;
+
+        std::ofstream out( dlg.GetPath().fn_str(), std::ios::binary );
+
+        for( const auto& [kind, text] : CHAT_STORE::Replay( aSession.Agent().Messages() ) )
+        {
+            if( kind == "user" )
+                out << "## You\n\n" << text << "\n\n";
+            else if( kind == "text" )
+                out << "## PCBuddy\n\n" << text << "\n\n";
+            else
+                out << "- `" << text << "`\n\n";
+        }
+
+        Add( out ? NOTE : ERR, out ? _( "Saved to " ) + dlg.GetPath() : _( "Could not write " ) + dlg.GetPath() );
     }
     else if( aAction == wxS( "delete" ) )
     {

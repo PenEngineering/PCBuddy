@@ -29,6 +29,7 @@
 #include <pcb_shape.h>
 #include <pcb_track.h>
 #include <ratsnest/ratsnest_data.h>
+#include <zone.h>
 
 #include <trace/agent/tool_registry.h>
 #include <trace/core/proposal.h>
@@ -38,6 +39,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <queue>
 
 using json = nlohmann::json;
@@ -392,6 +394,269 @@ json statsJson( const NET_STATS& aStats )
 }
 
 
+/**
+ * Stage a via of aNet at each of aPoints that passes the board's clearance rules and is at least
+ * aMinSpacing from every via placed before it (0 = no spacing check).  Returns the tool result:
+ * placed, skipped, unchecked and ids.
+ */
+json stageVias( PCB_EDIT_SESSION& aS, const wxString& aNet, const std::vector<VECTOR2I>& aPoints,
+                PCB_LAYER_ID aFrom, PCB_LAYER_ID aTo, std::optional<double> aSize, std::optional<double> aDrill,
+                int aMinSpacing, const wxString& aLabel )
+{
+    BOARD&                                             b = *aS.board;
+    std::vector<std::unique_ptr<BOARD_CONNECTED_ITEM>> placed;
+    std::vector<VECTOR2I>                              at;
+    int                                                skipped = 0, unchecked = 0;
+
+    for( const VECTOR2I& p : aPoints )
+    {
+        bool crowded = std::any_of( at.begin(), at.end(),
+                                    [&]( const VECTOR2I& q ) { return ( q - p ).EuclideanNorm() < aMinSpacing; } );
+
+        if( crowded )
+        {
+            ++skipped;
+            continue;
+        }
+
+        BUILT                  built = BuildVia( b, aNet, p, aFrom, aTo, aSize, aDrill );
+        std::vector<UNCHECKED> unc;
+
+        if( !CheckItems( b, { built.items.front().get() }, unc ).empty() )
+        {
+            ++skipped;
+            continue;
+        }
+
+        unchecked += unc.empty() ? 0 : 1;
+        at.push_back( p );
+        placed.push_back( std::move( built.items.front() ) );
+    }
+
+    json ids = json::array();
+
+    for( auto& v : placed )
+    {
+        ids.push_back( idOf( *v ) );
+
+        if( aS.proposal )
+            aS.proposal->Record( v.get(), CHT_ADD, aLabel );
+
+        aS.commit().Add( v.release() );
+    }
+
+    if( !ids.empty() )
+        aS.push();
+
+    return json{ { "placed", ids.size() }, { "skipped", skipped }, { "unchecked", unchecked }, { "ids", ids } };
+}
+
+
+// ---- Printed antennas ----
+// Wire antennas: quarter-wave lengths scaled by a velocity factor (default 0.8, a trace on FR4 at the
+// board edge), meanders given 20 % more wire for the coupling between their runs.  Patch: the
+// transmission-line model with an inset feed (Balanis, Antenna Theory, 4th ed., section 14.2).
+// All of it is a starting point to tune on a VNA, not a solved design.
+
+constexpr double C_MM_MHZ = 299792.458;  ///< speed of light, mm * MHz
+constexpr double MEANDER_EXTRA = 1.2;
+
+
+/// One antenna pad.  Coordinates are mm in the antenna frame: feed at the origin, the board's
+/// ground plane at y > 0, the radiator at y < 0 running toward +x.
+struct ANT_PAD
+{
+    wxString                           number;
+    VECTOR2D                           at;
+    bool                               ground = false; ///< on the ground net, else the feed net
+    bool                               via = false;    ///< plated hole down to the bottom ground
+    std::vector<std::vector<VECTOR2D>> wires;          ///< polylines, trace width wide
+    std::vector<VECTOR2D>              fill;           ///< filled polygon
+};
+
+
+/// Extend aPath toward +x with a meander adding aLength of wire: runs of aPitch along x joined by
+/// swings of aAmp toward the ground and back.
+void meander( std::vector<VECTOR2D>& aPath, double aLength, double aAmp, double aPitch )
+{
+    VECTOR2D p = aPath.back();
+    bool     along = true;
+    int      dir = 1;
+
+    for( double left = aLength; left > 1e-6; along = !along )
+    {
+        double step = std::min( along ? aPitch : aAmp, left );
+
+        p += along ? VECTOR2D( step, 0 ) : VECTOR2D( 0, dir * step );
+        aPath.push_back( p );
+        left -= step;
+
+        if( !along )
+            dir = -dir;
+    }
+}
+
+
+double pathLength( const std::vector<VECTOR2D>& aPath )
+{
+    double len = 0;
+
+    for( size_t i = 1; i < aPath.size(); ++i )
+        len += ( aPath[i] - aPath[i - 1] ).EuclideanNorm();
+
+    return len;
+}
+
+
+double numArg( const json& aArgs, const char* aKey, double aDefault )
+{
+    return aArgs.contains( aKey ) ? positive( aArgs, aKey ) : aDefault;
+}
+
+
+/// Antenna pads for add_printed_antenna's arguments; aInfo receives the dimensions used.
+std::vector<ANT_PAD> buildAntenna( const json& a, json& aInfo )
+{
+    std::string type = a.at( "type" ).get<std::string>();
+    double      f = positive( a, "frequency_mhz" );
+    double      w = numArg( a, "trace_width_mm", 0.5 );
+    double      vf = numArg( a, "velocity_factor", 0.8 );
+
+    if( vf > 1 )
+        throw TOOL_ERROR( "add_printed_antenna: velocity_factor must be at most 1" );
+
+    double               quarter = C_MM_MHZ / f / 4 * vf;
+    std::vector<ANT_PAD> pads;
+
+    aInfo = { { "type", type }, { "frequency_mhz", f } };
+
+    if( type == "patch" )
+    {
+        double er = numArg( a, "epsilon_r", 4.3 );
+        double h = numArg( a, "substrate_mm", 1.6 );
+        double fw = numArg( a, "feed_width_mm", 1.9 * h );
+        double fl = numArg( a, "feed_length_mm", 2.0 );
+        double width = C_MM_MHZ / ( 2 * f ) * std::sqrt( 2 / ( er + 1 ) );
+        double eEff = ( er + 1 ) / 2 + ( er - 1 ) / 2 / std::sqrt( 1 + 12 * h / width );
+        double dL = 0.412 * h * ( eEff + 0.3 ) * ( width / h + 0.264 ) / ( ( eEff - 0.258 ) * ( width / h + 0.8 ) );
+        double len = C_MM_MHZ / ( 2 * f * std::sqrt( eEff ) ) - 2 * dL;
+        double rEdge = 90 * er * er / ( er - 1 ) * ( len / width ) * ( len / width );
+        double inset = rEdge > 50 ? len / M_PI * std::acos( std::sqrt( 50 / rEdge ) ) : 0;
+        double nw = fw * 2; // notch: the feed plus a feed width of gap on each side
+
+        ANT_PAD p{ wxS( "1" ), { 0, 0 } };
+
+        p.wires.push_back( { { 0, 0 }, { 0, -fl - inset } } );
+        p.fill = { { -width / 2, -fl }, { -nw / 2, -fl }, { -nw / 2, -fl - inset }, { nw / 2, -fl - inset },
+                   { nw / 2, -fl }, { width / 2, -fl }, { width / 2, -fl - len }, { -width / 2, -fl - len } };
+        pads.push_back( p );
+
+        aInfo["patch_mm"] = { { "width", width }, { "length", len }, { "inset", inset } };
+        aInfo["feed_width_mm"] = fw;
+        aInfo["needs"] = "ground plane under the whole patch on the next copper layer";
+        return pads;
+    }
+
+    if( type == "dipole" )
+    {
+        double g = numArg( a, "feed_gap_mm", 1.0 );
+        double arm = quarter * 0.95 - g / 2;
+
+        ANT_PAD p1{ wxS( "1" ), { -g / 2, 0 } }, p2{ wxS( "2" ), { g / 2, 0 } };
+
+        p1.wires.push_back( { { -g / 2, 0 }, { -g / 2 - arm, 0 } } );
+        p2.wires.push_back( { { g / 2, 0 }, { g / 2 + arm, 0 } } );
+        p2.ground = true;
+        pads = { p1, p2 };
+
+        aInfo["arm_mm"] = arm;
+        aInfo["needs"] = "balanced feed: a balun, or accept some pattern skew; no ground plane near the arms";
+        return pads;
+    }
+
+    bool   ifa = type == "ifa" || type == "meander_ifa";
+    bool   meandered = type == "meander_ifa" || type == "meander_monopole";
+    double height = numArg( a, "height_mm", std::clamp( quarter / 6, 3.0, 10.0 ) );
+    double amp = numArg( a, "amplitude_mm", 0.6 * height );
+    double pitch = numArg( a, "pitch_mm", std::max( 3 * w, 1.5 ) );
+    double feedAt = numArg( a, "feed_offset_mm", std::max( 2 * w + 0.5, height / 2 ) );
+
+    if( type != "monopole" && !ifa && !meandered )
+        throw TOOL_ERROR( "add_printed_antenna: type must be ifa, meander_ifa, monopole, meander_monopole, "
+                          "dipole or patch" );
+
+    if( meandered && amp > height - 2 * w )
+        throw TOOL_ERROR( "add_printed_antenna: amplitude_mm must leave two trace widths above the ground edge" );
+
+    std::vector<VECTOR2D> path = { { 0, 0 } };
+
+    if( type == "monopole" )
+    {
+        path.push_back( { 0, -quarter } );
+    }
+    else
+    {
+        double wire = meandered ? quarter * MEANDER_EXTRA : quarter;
+        double lead = ifa ? feedAt + pitch : 0;
+
+        path.push_back( { 0, -height } );
+
+        if( lead > 0 )
+            path.push_back( { lead, -height } );
+
+        double left = wire - pathLength( path );
+
+        if( left <= w )
+            throw TOOL_ERROR( "add_printed_antenna: height_mm and feed_offset_mm use up the whole quarter wave; "
+                              "make them smaller" );
+
+        if( meandered )
+            meander( path, left, amp, pitch );
+        else
+            path.push_back( path.back() + VECTOR2D( left, 0 ) );
+    }
+
+    ANT_PAD feed{ wxS( "1" ), { ifa ? feedAt : 0, 0 } };
+
+    feed.wires.push_back( path );
+
+    if( ifa )
+    {
+        feed.wires.push_back( { { feedAt, 0 }, { feedAt, -height } } );
+
+        ANT_PAD gnd{ wxS( "2" ), { 0, 0 } };
+
+        gnd.ground = true;
+        gnd.via = true;
+        pads.push_back( gnd );
+        aInfo["feed_offset_mm"] = feedAt;
+    }
+
+    pads.insert( pads.begin(), feed );
+
+    BOX2D box;
+
+    for( const VECTOR2D& p : path )
+        box.Merge( p );
+
+    if( a.contains( "max_length_mm" ) && box.GetWidth() > positive( a, "max_length_mm" ) )
+        throw TOOL_ERROR( "add_printed_antenna: needs " + std::to_string( box.GetWidth() ) + " mm along the edge; "
+                          "raise height_mm or amplitude_mm, or use a meander type" );
+
+    aInfo["wire_length_mm"] = pathLength( path );
+    aInfo["extent_mm"] = { { "along_edge", box.GetWidth() }, { "from_ground", box.GetHeight() } };
+
+    if( type != "monopole" )
+        aInfo["height_mm"] = height;
+
+    if( meandered )
+        aInfo["meander_mm"] = { { "amplitude", amp }, { "pitch", pitch } };
+
+    aInfo["needs"] = "ground plane on all layers ending at the feed edge (y=0 line); none under the radiator";
+    return pads;
+}
+
+
 void add( TOOL_REGISTRY& aTools, const std::string& aName, const std::string& aDescription, const std::string& aSchema,
           bool aEdits, std::function<json( const json& )> aRun )
 {
@@ -686,8 +951,7 @@ void RegisterFeatureTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
              if( cols * rows > MAX_CANDIDATES )
                  throw TOOL_ERROR( "via_stitch: area and pitch give more than 5000 grid positions; use a larger pitch or a smaller area" );
 
-             std::vector<std::unique_ptr<BOARD_CONNECTED_ITEM>> placed;
-             int                                                skipped = 0, unchecked = 0;
+             std::vector<VECTOR2I> points;
 
              for( size_t r = 0; r < rows; ++r )
              {
@@ -695,39 +959,108 @@ void RegisterFeatureTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
                  {
                      VECTOR2I at( box.GetX() + step / 2 + int( c ) * step, box.GetY() + step / 2 + int( r ) * step );
 
-                     if( !area.Contains( at ) )
-                         continue;
-
-                     BUILT                  built = BuildVia( b, net, at, from, to, size, drill );
-                     std::vector<UNCHECKED> unc;
-
-                     if( !CheckItems( b, { built.items.front().get() }, unc ).empty() )
-                     {
-                         ++skipped;
-                         continue;
-                     }
-
-                     unchecked += unc.empty() ? 0 : 1;
-                     placed.push_back( std::move( built.items.front() ) );
+                     if( area.Contains( at ) )
+                         points.push_back( at );
                  }
              }
 
-             json ids = json::array();
+             return stageVias( aS, net, points, from, to, size, drill, 0, wxS( "stitching via" ) );
+         } );
 
-             for( auto& v : placed )
+    add( aTools, "via_fence",
+         "Line both sides of an RF net's tracks with ground vias, as for a grounded coplanar waveguide or to "
+         "shield a sensitive line. Vias go offset_mm from each track centreline (default: half the track width "
+         "+ gap_mm + half the via size, gap_mm default 0.25, so the via lands in the pour just past the CPW "
+         "gap), every pitch_mm along the track. Give pitch_mm, or frequency_mhz to use lambda/20 in FR4 "
+         "(epsilon_r default 4.3) so the fence does not resonate in band (RF-011). via net default GND; "
+         "size_mm/drill_mm default to that net's via. A position is skipped when it would break the clearance, "
+         "hole or edge rules or sits closer than half a pitch to a fence via already placed. Arcs are fenced "
+         "along their chord. Returns placed, skipped, unchecked, pitch_mm, offset_mm and the via ids.",
+         R"({"type":"object","properties":{"net":{"type":"string"},"via_net":{"type":"string"},
+            "pitch_mm":{"type":"number"},"frequency_mhz":{"type":"number"},"epsilon_r":{"type":"number"},
+            "offset_mm":{"type":"number"},"gap_mm":{"type":"number"},"size_mm":{"type":"number"},
+            "drill_mm":{"type":"number"}},"required":["net"]})",
+         true,
+         [&aS]( const json& a )
+         {
+             BOARD&        b = *aS.board;
+             NETINFO_ITEM& rf = findNet( b, a.at( "net" ).get<std::string>() );
+             wxString      viaNet = wxString::FromUTF8( a.value( "via_net", std::string( "GND" ) ) );
+
+             if( a.contains( "pitch_mm" ) == a.contains( "frequency_mhz" ) )
+                 throw TOOL_ERROR( "via_fence: give exactly one of pitch_mm or frequency_mhz" );
+
+             std::optional<double> size, drill;
+
+             if( a.contains( "size_mm" ) )
+                 size = a["size_mm"].get<double>();
+
+             if( a.contains( "drill_mm" ) )
+                 drill = a["drill_mm"].get<double>();
+
+             BUILT  probe = BuildVia( b, viaNet, VECTOR2I(), F_Cu, B_Cu, size, drill );
+             int    viaSize = static_cast<PCB_VIA*>( probe.items.front().get() )->GetWidth( PADSTACK::ALL_LAYERS );
+             double pitch = 0;
+
+             if( a.contains( "pitch_mm" ) )
              {
-                 ids.push_back( idOf( *v ) );
+                 pitch = positive( a, "pitch_mm" );
+             }
+             else
+             {
+                 double er = a.contains( "epsilon_r" ) ? positive( a, "epsilon_r" ) : 4.3;
+                 double lambdaMm = 299792.458 / positive( a, "frequency_mhz" ) / std::sqrt( ( er + 1 ) / 2 );
 
-                 if( aS.proposal )
-                     aS.proposal->Record( v.get(), CHT_ADD, wxS( "stitching via" ) );
-
-                 aS.commit().Add( v.release() );
+                 pitch = lambdaMm / 20;
              }
 
-             if( !ids.empty() )
-                 aS.push();
+             if( iu( pitch ) < viaSize )
+                 throw TOOL_ERROR( "via_fence: pitch is smaller than the via size" );
 
-             return json{ { "placed", ids.size() }, { "skipped", skipped }, { "unchecked", unchecked }, { "ids", ids } };
+             double gap = a.contains( "gap_mm" ) ? positive( a, "gap_mm" ) : 0.25;
+             int    step = iu( pitch );
+             double offsetMm = 0;
+
+             std::vector<VECTOR2I> points;
+
+             for( PCB_TRACK* t : b.Tracks() )
+             {
+                 if( t->Type() == PCB_VIA_T || t->GetNetCode() != rf.GetNetCode() )
+                     continue;
+
+                 VECTOR2I d = t->GetEnd() - t->GetStart();
+                 double   len = d.EuclideanNorm();
+
+                 if( len <= 0 )
+                     continue;
+
+                 int offset = a.contains( "offset_mm" ) ? iu( positive( a, "offset_mm" ) )
+                                                        : t->GetWidth() / 2 + iu( gap ) + viaSize / 2;
+                 VECTOR2D n( -d.y / len, d.x / len );
+                 int      count = std::max( 1, KiROUND( len / step ) );
+
+                 offsetMm = mmOf( offset );
+
+                 for( int i = 0; i <= count; ++i )
+                 {
+                     VECTOR2D c = VECTOR2D( t->GetStart() ) + VECTOR2D( d ) * ( double( i ) / count );
+
+                     for( int side : { -1, 1 } )
+                         points.emplace_back( KiROUND( c.x + side * n.x * offset ), KiROUND( c.y + side * n.y * offset ) );
+                 }
+             }
+
+             if( points.empty() )
+                 throw TOOL_ERROR( "via_fence: net " + a["net"].get<std::string>() + " has no tracks" );
+
+             if( points.size() > MAX_CANDIDATES )
+                 throw TOOL_ERROR( "via_fence: more than 5000 positions; use a larger pitch" );
+
+             json r = stageVias( aS, viaNet, points, F_Cu, B_Cu, size, drill, step / 2, wxS( "fence via" ) );
+
+             r["pitch_mm"] = pitch;
+             r["offset_mm"] = offsetMm;
+             return r;
          } );
 
     add( aTools, "net_length",
@@ -800,5 +1133,209 @@ void RegisterFeatureTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
                           { "skew_mm", skew },
                           { "ps_per_mm", ps },
                           { "skew_ps", skew * ps } };
+         } );
+
+    add( aTools, "add_printed_antenna",
+         "Generate a printed PCB antenna as a board-only footprint AE<n> (no symbol, out of BOM and "
+         "position files). type: ifa (inverted-F, compact for 1.5 GHz and up), meander_ifa (inverted-F "
+         "folded to fit sub-GHz bands), monopole, meander_monopole, dipole, or patch (microstrip patch "
+         "with inset feed; large below 2 GHz). Sizes come from frequency_mhz: wire types use a quarter "
+         "wave times velocity_factor (default 0.8 for a trace on FR4; meanders get 20 percent more wire), "
+         "patch uses epsilon_r (4.3) and substrate_mm (1.6). The antenna frame: pad 1 (feed) at x_mm,y_mm "
+         "on the ground-plane edge, radiator extending away from the ground; rotation_deg turns it "
+         "counter-clockwise from 'radiator toward -y, running toward +x', mirror runs it toward -x. "
+         "Place it at a board edge/corner with the radiator overhanging no ground (RF-002). Pads: 1 feed "
+         "(feed_net), 2 ground via for ifa types and the second arm for a dipole (ground_net, default "
+         "GND). Wire types get an all-layer keep-out (no pours, vias or tracks; dipole allows tracks) "
+         "keepout_mm (default 2) around the radiator, plus a strip keepout_mm deep on the ground side where "
+         "tracks may not run (pour and via fence may; the feed has a gap). Optional shape inputs: trace_width_mm (0.5), "
+         "height_mm (from ground edge), feed_offset_mm, amplitude_mm and pitch_mm (meanders), "
+         "max_length_mm (fail if longer along the edge), feed_gap_mm (dipole), feed_width_mm and "
+         "feed_length_mm (patch; feed width should be a 50 ohm line, see calc_impedance). Returns the "
+         "reference, pads and the dimensions used. The result is an estimate (±15 percent on frequency): "
+         "put a pi match (0402 C-L-C) at the feed and tune on a VNA.",
+         R"({"type":"object","properties":{"type":{"type":"string","enum":["ifa","meander_ifa","monopole",
+            "meander_monopole","dipole","patch"]},"frequency_mhz":{"type":"number"},"x_mm":{"type":"number"},
+            "y_mm":{"type":"number"},"rotation_deg":{"type":"number"},"mirror":{"type":"boolean"},
+            "feed_net":{"type":"string"},"ground_net":{"type":"string"},"trace_width_mm":{"type":"number"},
+            "velocity_factor":{"type":"number"},"height_mm":{"type":"number"},"feed_offset_mm":{"type":"number"},
+            "amplitude_mm":{"type":"number"},"pitch_mm":{"type":"number"},"max_length_mm":{"type":"number"},
+            "feed_gap_mm":{"type":"number"},"epsilon_r":{"type":"number"},"substrate_mm":{"type":"number"},
+            "feed_width_mm":{"type":"number"},"feed_length_mm":{"type":"number"},"keepout_mm":{"type":"number"}},
+            "required":["type","frequency_mhz","x_mm","y_mm"]})",
+         true,
+         [&aS]( const json& a )
+         {
+             BOARD&               b = *aS.board;
+             json                 info;
+             std::vector<ANT_PAD> pads = buildAntenna( a, info );
+             bool                 mirror = a.value( "mirror", false );
+             std::string          type = info["type"];
+             double               w = numArg( a, "trace_width_mm", 0.5 );
+             NETINFO_ITEM*        feedNet = a.contains( "feed_net" ) ? &findNet( b, a["feed_net"].get<std::string>() ) : nullptr;
+             NETINFO_ITEM*        gndNet = &findNet( b, a.value( "ground_net", std::string( "GND" ) ) );
+
+             auto local = [&]( const VECTOR2D& aMm )
+             {
+                 return VECTOR2I( iu( mirror ? -aMm.x : aMm.x ), iu( aMm.y ) );
+             };
+
+             int n = 1;
+
+             while( b.FindFootprintByReference( wxString::Format( wxS( "AE%d" ), n ) ) )
+                 ++n;
+
+             auto fp = std::make_unique<FOOTPRINT>( &b );
+
+             fp->SetFPID( LIB_ID( wxEmptyString, wxString::FromUTF8( "Antenna_" + type ) ) );
+             fp->SetReference( wxString::Format( wxS( "AE%d" ), n ) );
+             fp->SetValue( wxString::Format( wxS( "%s %g MHz" ), type, info["frequency_mhz"].get<double>() ) );
+             fp->Reference().SetLayer( F_Fab );
+             fp->Value().SetLayer( F_Fab );
+             fp->Value().SetVisible( false );
+             fp->SetBoardOnly();
+             fp->SetExcludedFromBOM();
+             fp->SetExcludedFromPosFiles();
+
+             BOX2I radiator;
+             json  padsOut = json::array();
+
+             for( const ANT_PAD& p : pads )
+             {
+                 PAD*     pad = new PAD( fp.get() );
+                 VECTOR2I at = local( p.at );
+
+                 pad->SetNumber( p.number );
+                 pad->SetPosition( at );
+
+                 if( p.via )
+                 {
+                     shapeHolePad( *pad, 0.3, 0.6 );
+                 }
+                 else
+                 {
+                     pad->SetAttribute( PAD_ATTRIB::SMD );
+                     pad->SetLayerSet( LSET( { F_Cu } ) );
+                     pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CUSTOM );
+                     pad->SetAnchorPadShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
+                     pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( iu( w ), iu( w ) ) );
+                 }
+
+                 for( const std::vector<VECTOR2D>& wire : p.wires )
+                 {
+                     for( size_t i = 1; i < wire.size(); ++i )
+                     {
+                         PCB_SHAPE* s = new PCB_SHAPE( nullptr, SHAPE_T::SEGMENT );
+
+                         s->SetStart( local( wire[i - 1] ) - at );
+                         s->SetEnd( local( wire[i] ) - at );
+                         s->SetWidth( iu( type == "patch" ? numArg( a, "feed_width_mm", 0 ) : w ) );
+                         pad->AddPrimitive( PADSTACK::ALL_LAYERS, s );
+                         radiator.Merge( local( wire[i - 1] ) );
+                         radiator.Merge( local( wire[i] ) );
+                     }
+                 }
+
+                 if( !p.fill.empty() )
+                 {
+                     std::vector<VECTOR2I> poly;
+
+                     for( const VECTOR2D& q : p.fill )
+                         poly.push_back( local( q ) - at );
+
+                     pad->AddPrimitivePoly( PADSTACK::ALL_LAYERS, poly, 0, true );
+                 }
+
+                 if( NETINFO_ITEM* net = p.ground ? gndNet : feedNet )
+                     pad->SetNet( net );
+
+                 fp->Add( pad );
+             }
+
+             if( pads.size() == 2 && pads[1].via )
+                 fp->AddNetTiePadGroup( wxS( "1,2" ) );
+
+             if( type != "patch" )
+             {
+                 int   k = iu( numArg( a, "keepout_mm", 2.0 ) );
+                 int   bottom = type == "dipole" ? radiator.GetBottom() + k : -iu( w );
+                 ZONE* z = new ZONE( fp.get() );
+
+                 z->SetIsRuleArea( true );
+                 z->SetLayerSet( LSET::AllCuMask() );
+                 z->SetDoNotAllowZoneFills( true );
+                 z->SetDoNotAllowVias( true );
+                 z->SetDoNotAllowTracks( type != "dipole" );
+                 z->SetDoNotAllowPads( false );
+                 z->SetDoNotAllowFootprints( false );
+                 z->Outline()->NewOutline();
+                 z->Outline()->Append( radiator.GetLeft() - k, radiator.GetTop() - k );
+                 z->Outline()->Append( radiator.GetRight() + k, radiator.GetTop() - k );
+                 z->Outline()->Append( radiator.GetRight() + k, bottom );
+                 z->Outline()->Append( radiator.GetLeft() - k, bottom );
+                 fp->Add( z );
+
+                 // Tracks along the ground edge couple into the radiator: keep them keepout_mm off it on the
+                 // ground side too, leaving the pour and the via fence, and a gap for the feed
+                 if( type != "dipole" )
+                 {
+                     int feedX = 0;
+
+                     for( const ANT_PAD& p : pads )
+                     {
+                         if( !p.ground )
+                             feedX = local( p.at ).x;
+                     }
+
+                     auto strip = [&]( int aLeft, int aRight )
+                     {
+                         if( aRight <= aLeft )
+                             return;
+
+                         ZONE* s = new ZONE( fp.get() );
+                         s->SetIsRuleArea( true );
+                         s->SetLayerSet( LSET::AllCuMask() );
+                         s->SetDoNotAllowTracks( true );
+                         s->SetDoNotAllowVias( false );
+                         s->SetDoNotAllowZoneFills( false );
+                         s->SetDoNotAllowPads( false );
+                         s->SetDoNotAllowFootprints( false );
+                         s->Outline()->NewOutline();
+                         s->Outline()->Append( aLeft, bottom );
+                         s->Outline()->Append( aRight, bottom );
+                         s->Outline()->Append( aRight, k );
+                         s->Outline()->Append( aLeft, k );
+                         fp->Add( s );
+                     };
+
+                     strip( radiator.GetLeft() - k, feedX - k );
+                     strip( feedX + k, radiator.GetRight() + k );
+                 }
+             }
+
+             fp->SetPosition( parsePoint( a ) );
+             fp->SetOrientationDegrees( a.value( "rotation_deg", 0.0 ) );
+
+             FOOTPRINT* raw = fp.get();
+
+             for( PAD* pad : raw->Pads() )
+             {
+                 padsOut.push_back( { { "pad", ( raw->GetReference() + wxS( "." ) + pad->GetNumber() ).ToStdString() },
+                                      { "x_mm", mmOf( pad->GetPosition().x ) },
+                                      { "y_mm", mmOf( pad->GetPosition().y ) },
+                                      { "net", pad->GetNetname().ToStdString() } } );
+             }
+
+             if( aS.proposal )
+                 aS.proposal->Record( raw, CHT_ADD, wxS( "printed antenna " ) + raw->GetReference() );
+
+             aS.commit().Add( fp.release() );
+             aS.push();
+
+             info["ref"] = raw->GetReference().ToStdString();
+             info["pads"] = padsOut;
+             info["next"] = "route the feed as a 50 ohm line (calc_impedance cpwg) with a pi match at pad 1, "
+                            "via_fence it, then run_drc";
+             return info;
          } );
 }

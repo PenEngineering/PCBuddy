@@ -79,7 +79,7 @@ struct COLLECTOR
     COLLECTOR()
     {
         events.onText = [this]( const std::string& aText ) { text += aText; };
-        events.onThinking = [this]( size_t aChars ) { thinking.push_back( aChars ); };
+        events.onThinking = [this]( const std::string& aText ) { thinking.push_back( aText.size() ); };
         events.onDone = [this]( const nlohmann::json& aMsg ) { done.push_back( aMsg ); };
     }
 

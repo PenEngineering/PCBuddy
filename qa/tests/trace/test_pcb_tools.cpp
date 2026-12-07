@@ -57,7 +57,7 @@ struct PCB_TOOLS_FIXTURE : AKIRA_BOARD
         m_session.push = [this]()
         {
             if( m_commit )
-                m_commit->Push( wxS( "Trace test" ), SKIP_UNDO );
+                m_commit->Push( wxS( "PCBuddy test" ), SKIP_UNDO );
 
             m_commit.reset();
         };

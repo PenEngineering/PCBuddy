@@ -24,6 +24,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -35,6 +36,7 @@ struct PROVIDER_SETTINGS
     std::vector<PROVIDER> providers;
     std::string           selectedId;
     std::string           selectedModel;
+    long                  autoCompact = 300000; ///< Tokens a request may carry before the chat is summarized; 0: never
 
     const PROVIDER* Find( const std::string& aId ) const
     {
@@ -74,6 +76,8 @@ inline PROVIDER_SETTINGS LoadProviderSettings( const std::filesystem::path& aFil
 
             s.providers.push_back( p );
         }
+
+        s.autoCompact = std::max( 0L, j.value( "autoCompact", s.autoCompact ) );
 
         if( j.contains( "selected" ) )
         {
@@ -118,7 +122,8 @@ inline bool SaveProviderSettings( const std::filesystem::path& aFile, const PROV
     }
 
     nlohmann::json j = { { "providers", list },
-                         { "selected", { { "id", aSettings.selectedId }, { "model", aSettings.selectedModel } } } };
+                         { "selected", { { "id", aSettings.selectedId }, { "model", aSettings.selectedModel } } },
+                         { "autoCompact", aSettings.autoCompact } };
 
     std::error_code ec;
     std::filesystem::create_directories( aFile.parent_path(), ec );

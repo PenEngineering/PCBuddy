@@ -197,12 +197,12 @@ BOOST_AUTO_TEST_CASE( CreateSymbolRoundTrips )
 {
     json out = call( "create_symbol", chip( "MYCHIP" ) );
 
-    BOOST_CHECK_EQUAL( out["lib_id"], "trace:MYCHIP" );
+    BOOST_CHECK_EQUAL( out["lib_id"], "PCBuddy:MYCHIP" );
     BOOST_CHECK_EQUAL( out["table_row_added"], true );
 
     // Read the file back with a fresh plugin
     IO_RELEASER<SCH_IO> pi( SCH_IO_MGR::FindPlugin( SCH_IO_MGR::SCH_KICAD ) );
-    LIB_SYMBOL*         symbol = pi->LoadSymbol( wxString( ( m_dir / "trace.kicad_sym" ).string() ), wxS( "MYCHIP" ) );
+    LIB_SYMBOL*         symbol = pi->LoadSymbol( wxString( ( m_dir / "PCBuddy.kicad_sym" ).string() ), wxS( "MYCHIP" ) );
 
     BOOST_REQUIRE( symbol );
     BOOST_CHECK_EQUAL( symbol->GetReferenceField().GetText(), wxS( "IC" ) );
@@ -236,8 +236,8 @@ BOOST_AUTO_TEST_CASE( CreateSymbolRoundTrips )
     }
 
     // And through the library table, as add_symbol will see it
-    BOOST_CHECK_EQUAL( call( "symbol_pins", { { "lib_id", "trace:MYCHIP" } } )["pins"].size(), 5 );
-    BOOST_CHECK( found( "test chip" ).count( "trace:MYCHIP" ) );
+    BOOST_CHECK_EQUAL( call( "symbol_pins", { { "lib_id", "PCBuddy:MYCHIP" } } )["pins"].size(), 5 );
+    BOOST_CHECK( found( "test chip" ).count( "PCBuddy:MYCHIP" ) );
 }
 
 
@@ -260,12 +260,12 @@ BOOST_AUTO_TEST_CASE( TableRowAddedOnceAndOverwriteNeedsReplace )
     std::string text = table.str();
     size_t      rows = 0;
 
-    for( size_t at = text.find( "(name \"trace\")" ); at != std::string::npos; at = text.find( "(name \"trace\")", at + 1 ) )
+    for( size_t at = text.find( "(name \"PCBuddy\")" ); at != std::string::npos; at = text.find( "(name \"PCBuddy\")", at + 1 ) )
         ++rows;
 
     BOOST_CHECK_EQUAL( rows, 1 );
-    BOOST_CHECK( found( "test chip" ).count( "trace:A" ) );
-    BOOST_CHECK( found( "test chip" ).count( "trace:B" ) );
+    BOOST_CHECK( found( "test chip" ).count( "PCBuddy:A" ) );
+    BOOST_CHECK( found( "test chip" ).count( "PCBuddy:B" ) );
 }
 
 

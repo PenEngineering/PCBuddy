@@ -453,7 +453,7 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                               .Name( wxS( "TracePanel" ) )
                               .Right()
                               .Layer( 6 )
-                              .Caption( _( "Trace" ) )
+                              .Caption( _( "PCBuddy" ) )
                               .PaneBorder( false )
                               .MinSize( FromDIP( wxSize( 260, 200 ) ) )
                               .BestSize( FromDIP( wxSize( 420, 600 ) ) )

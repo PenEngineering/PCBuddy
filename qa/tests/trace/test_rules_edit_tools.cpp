@@ -436,6 +436,36 @@ BOOST_AUTO_TEST_CASE( ImpedanceFr4MicrostripIsAbout50Ohm )
 }
 
 
+BOOST_AUTO_TEST_CASE( ImpedanceCpwg )
+{
+    json base = { { "type", "cpwg" }, { "height_mm", 1.6 }, { "epsilon_r", 4.3 }, { "copper_thickness_mm", 0.035 } };
+    json ms = call( "calc_impedance", { { "type", "microstrip" }, { "width_mm", 3.0 }, { "height_mm", 1.6 },
+                                        { "epsilon_r", 4.3 }, { "copper_thickness_mm", 0.035 } } );
+    json far = base, near = base, solve = base;
+
+    // A far-away pour leaves a microstrip
+    far["width_mm"] = 3.0;
+    far["gap_mm"] = 10.0;
+    BOOST_CHECK_CLOSE( call( "calc_impedance", far )["z0_ohm"].get<double>(), ms["z0_ohm"].get<double>(), 10.0 );
+
+    // A close pour lowers the impedance
+    near["width_mm"] = 3.0;
+    near["gap_mm"] = 0.2;
+    BOOST_CHECK_LT( call( "calc_impedance", near )["z0_ohm"].get<double>(), ms["z0_ohm"].get<double>() - 3 );
+
+    // Width for 50 ohm round-trips
+    solve["target_z0_ohm"] = 50.0;
+    solve["gap_mm"] = 0.2;
+    json r = call( "calc_impedance", solve );
+    BOOST_CHECK_CLOSE( r["z0_ohm"].get<double>(), 50.0, 1.0 );
+    BOOST_CHECK_LT( r["width_mm"].get<double>(), 3.0 );
+
+    json noGap = base;
+    noGap["width_mm"] = 1.0;
+    fails( "calc_impedance", noGap );
+}
+
+
 BOOST_AUTO_TEST_CASE( ImpedanceStriplineMatchesCohn )
 {
     // Cohn / Pozar: Z0 = 30 pi / sqrt(er) * b / (We + 0.441 b) = 64.5 ohm for w 0.1, b 0.36, er 4.2

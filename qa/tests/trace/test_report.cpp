@@ -67,7 +67,7 @@ BOOST_AUTO_TEST_CASE( ConnectsAfterPush )
         commit.Add( item.release() );
     }
 
-    commit.Push( wxS( "Trace test route" ), SKIP_UNDO );
+    commit.Push( wxS( "PCBuddy test route" ), SKIP_UNDO );
 
     FINDING_STORE  store;
     nlohmann::json report = BuildReport( *m_board, items, built.adjusted, m_engine, store, {}, before );
@@ -104,7 +104,7 @@ BOOST_AUTO_TEST_CASE( StubIsNotNewlyConnected )
         commit.Add( item.release() );
     }
 
-    commit.Push( wxS( "Trace test stub" ), SKIP_UNDO );
+    commit.Push( wxS( "PCBuddy test stub" ), SKIP_UNDO );
 
     FINDING_STORE  store;
     nlohmann::json report = BuildReport( *m_board, items, built.adjusted, m_engine, store, {}, before );
@@ -138,7 +138,7 @@ BOOST_AUTO_TEST_CASE( OpenEdgeBetweenTracksStaysListed )
             commit.Add( item.release() );
     }
 
-    commit.Push( wxS( "Trace test two stubs" ), SKIP_UNDO );
+    commit.Push( wxS( "PCBuddy test two stubs" ), SKIP_UNDO );
 
     // The open connection left runs from one stub end to the other
     BOOST_CHECK_EQUAL( SnapshotRatsnest( *m_board, { n->GetNetCode() } ).edges.size(), 1u );

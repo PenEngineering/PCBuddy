@@ -18,10 +18,12 @@
  */
 
 #include <trace/editor/frame_dispatcher.h>
+#include <trace/agent/tool_progress.h>
 
 #include <eda_draw_frame.h>
 #include <tool/actions.h>
 #include <widgets/ui_common.h>
+#include <widgets/wx_progress_reporters.h>
 
 #include <wx/timer.h>
 #include <wx/window.h>
@@ -50,6 +52,39 @@ FRAME_DISPATCHER::FRAME_DISPATCHER( EDA_DRAW_FRAME* aFrame ) :
                 {
                     return !aFrame->IsCurrentTool( ACTIONS::selectionTool ) || KIUI::IsModalDialogFocused()
                            || wxWindow::GetCapture() != nullptr;
-                } )
+                } ),
+        m_frame( aFrame )
 {
+}
+
+
+nlohmann::json FRAME_DISPATCHER::Run( std::function<nlohmann::json()> aFn, std::chrono::seconds aTimeout )
+{
+    return GATED_DISPATCHER::Run(
+            [frame = m_frame, fn = std::move( aFn )]()
+            {
+                const auto                            start = std::chrono::steady_clock::now();
+                std::unique_ptr<WX_PROGRESS_REPORTER> progress;
+
+                // A quick tool never shows the dialog; a long one gets it after a second
+                TOOL_PROGRESS::Source() = [&]( bool aNow ) -> PROGRESS_REPORTER*
+                {
+                    if( !progress && ( aNow || std::chrono::steady_clock::now() - start > std::chrono::seconds( 1 ) ) )
+                    {
+                        progress = std::make_unique<WX_PROGRESS_REPORTER>( frame, _( "PCBuddy" ), 1, PR_CAN_ABORT );
+                        progress->SetIndeterminate( true );
+                        progress->Report( _( "PCBuddy is working..." ) );
+                    }
+
+                    return progress.get();
+                };
+
+                struct CLEAR
+                {
+                    ~CLEAR() { TOOL_PROGRESS::Source() = nullptr; }
+                } clear;
+
+                return fn();
+            },
+            aTimeout );
 }

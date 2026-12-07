@@ -36,6 +36,7 @@
 #include <kiplatform/app.h>
 
 #include <eeschema_settings.h>
+#include <kiface_base.h>
 #include <pgm_base.h>
 #include <settings/kicad_settings.h>
 #include <settings/settings_manager.h>
@@ -47,7 +48,7 @@ bool init_unit_test()
     KI_TEST::SetMockConfigDir();
     SetPgm( new MOCK_PGM_BASE() );
     KIPLATFORM::APP::Init();
-    boost::unit_test::framework::master_test_suite().p_name.value = "Trace schematic tests";
+    boost::unit_test::framework::master_test_suite().p_name.value = "PCBuddy schematic tests";
 
     wxApp::SetInstance( new wxAppConsole );
 
@@ -59,7 +60,7 @@ bool init_unit_test()
 
     Pgm().InitPgm( true, true );
     Pgm().GetSettingsManager().RegisterSettings( new KICAD_SETTINGS, false );
-    Pgm().GetSettingsManager().RegisterSettings( new EESCHEMA_SETTINGS, false );
+    Kiface().InitSettings( Pgm().GetSettingsManager().RegisterSettings( new EESCHEMA_SETTINGS, false ) );
     Pgm().GetSettingsManager().RegisterSettings( new SYMBOL_EDITOR_SETTINGS, false );
     Pgm().GetSettingsManager().Load();
     Pgm().GetSettingsManager().LoadProject( "" );

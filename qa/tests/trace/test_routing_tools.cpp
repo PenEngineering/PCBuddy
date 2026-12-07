@@ -341,22 +341,15 @@ BOOST_AUTO_TEST_CASE( NonCopperLayerNothingStaged )
 }
 
 
-BOOST_AUTO_TEST_CASE( PlanModeOffersOnlyReadTools )
+BOOST_AUTO_TEST_CASE( PlanModeRefusesOnlyEditTools )
 {
-    nlohmann::json specs = m_tools.Specs( AGENT_MODE::PLAN );
-    std::set<std::string> names;
-
-    for( const auto& s : specs )
-        names.insert( s["name"] );
-
+    // Plan mode refuses the tools marked as edits; the read tools must not be marked
     for( const char* edit : EDIT_TOOLS )
-        BOOST_CHECK_MESSAGE( !names.count( edit ), edit << " offered in Plan mode" );
+        BOOST_CHECK_MESSAGE( m_tools.Find( edit )->edits, edit << " not marked as an edit" );
 
     for( const char* look : { "get_copper_near", "get_ratsnest", "get_net_tracks", "get_pad", "check_track",
                               "review_routing", "get_routing_rules" } )
-        BOOST_CHECK_MESSAGE( names.count( look ), look << " missing in Plan mode" );
-
-    BOOST_CHECK_EQUAL( m_tools.Specs( AGENT_MODE::AUTO ).size(), names.size() + std::size( EDIT_TOOLS ) );
+        BOOST_CHECK_MESSAGE( !m_tools.Find( look )->edits, look << " marked as an edit" );
 }
 
 

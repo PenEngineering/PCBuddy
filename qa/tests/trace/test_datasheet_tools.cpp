@@ -166,7 +166,7 @@ BOOST_AUTO_TEST_CASE( SearchFindsLinesWithContext )
     BOOST_CHECK_EQUAL( r["hits"][0]["line"], 20 ); // the only line with both words
     BOOST_CHECK_EQUAL( r["hits"][0]["matched_words"], 2 );
     BOOST_CHECK_EQUAL( r["hits"][0]["section"], "8.2 Typical Application" );
-    BOOST_CHECK( r["hits"][0]["text"].get<std::string>().find( "11: |-----" ) != std::string::npos );
+    BOOST_CHECK( r["hits"][0]["text"].get<std::string>().find( "18: ### 8.2" ) != std::string::npos );
 
     BOOST_CHECK( run( "datasheet_search", { { "name", "lm1117" }, { "query", "zzqx" } } )["hits"].empty() );
     BOOST_CHECK( error( "datasheet_search", { { "name", "nope" }, { "query", "x" } } ).find( "no ingested" )
@@ -285,7 +285,7 @@ BOOST_AUTO_TEST_CASE( IngestRunsOffUiWithUiHook )
     RegisterDatasheetTools( bg, project.string(), h );
     BOOST_CHECK( bg.Find( "ingest_datasheet" )->background );
 
-    // The ref lookup and the conversion start go to the UI thread; the download does not
+    // The LCSC and Datasheet field lookups and the conversion start go to the UI thread; the download does not
     try
     {
         bg.Find( "ingest_datasheet" )->run( { { "ref", "U1" } } );
@@ -294,7 +294,7 @@ BOOST_AUTO_TEST_CASE( IngestRunsOffUiWithUiHook )
     {
     }
 
-    BOOST_CHECK_EQUAL( uiCalls, 2 );
+    BOOST_CHECK_EQUAL( uiCalls, 3 );
     BOOST_CHECK_EQUAL( fetchesOnUi, 0 );
     BOOST_CHECK( fs::exists( project / ".trace" / "datasheets" / "lm1117.pdf" ) );
 }

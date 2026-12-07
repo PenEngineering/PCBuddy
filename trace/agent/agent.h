@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -60,6 +61,10 @@ public:
 
     void SetSystemPrompt( const std::string& aPrompt ) { m_systemPrompt = aPrompt; }
 
+    /// Asked on the worker thread after each round of tools; a non-empty answer (such as the user
+    /// undoing an edit mid-run) goes to the model with those tool results.
+    void SetFeedbackSource( std::function<std::string()> aSource ) { m_feedbackSource = std::move( aSource ); }
+
     /// Blocking; call from a worker thread.  The images go in the user message after the text.
     void Run( const std::string& aUserText, AGENT_MODE aMode, const std::vector<AGENT_IMAGE>& aImages = {} );
 
@@ -76,6 +81,13 @@ public:
     /// Restore a Summary() after SetMessages(); ignored if it does not fit the messages.
     void SetSummary( const nlohmann::json& aSummary );
 
+    /// Summarize the older messages at the start of the next Run(), even if the window is not yet full.
+    void CompactNext() { m_forceCompact = true; }
+
+    /// Summarize on its own once a request would carry \a aTokens (at most 75% of the window); 0: only
+    /// when asked with CompactNext().
+    void SetAutoCompact( long aTokens ) { m_autoCompact = aTokens; }
+
 private:
     void runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::vector<AGENT_IMAGE>& aImages );
     void emit( const nlohmann::json& aEvent ) { m_sink( aEvent ); }
@@ -87,19 +99,30 @@ private:
     /// messages; later requests send that summary in their place.  Messages() keeps them all.
     void compact( AGENT_MODE aMode );
 
+    /// The request size, in tokens, above which compact() summarizes; old tool results are cut before it.
+    long compactPoint() const;
+
     nlohmann::json runTool( const nlohmann::json& aCall, AGENT_MODE aMode );
+
+    /// Run the finish checks of the domains edited since the last call; their findings as a message
+    /// for the model, or empty when all are clean.
+    std::string finishFindings();
 
     LLM_BACKEND&       m_backend;
     TOOL_REGISTRY&     m_tools;
     UI_DISPATCHER&     m_dispatcher;
     AGENT_EVENT_SINK   m_sink;
     TOOL_APPROVER      m_approver;
+    std::function<std::string()> m_feedbackSource;
     std::string        m_systemPrompt;
     std::atomic<bool>  m_cancel{ false };
+    std::atomic<bool>  m_forceCompact{ false };
+    std::atomic<long>  m_autoCompact{ 300000 }; ///< Tokens; 0: no automatic summary
     mutable std::mutex m_mutex;
     nlohmann::json     m_messages = nlohmann::json::array();
     std::string        m_summary;           ///< Sent instead of m_messages[0, m_summarized); empty: none
     size_t             m_summarized = 0;
+    std::set<TOOL_DOMAIN> m_edited;         ///< Domains whose edit tools ran this run; worker thread only
 };
 
 #endif

@@ -30,8 +30,8 @@
 class FOOTPRINT;
 
 
-/// The library create_footprint saves to: <project>/Trace.pretty, nickname "Trace".
-inline const char* const TRACE_FP_LIB = "Trace";
+/// The library create_footprint saves to: <project>/PCBuddy.pretty, nickname "PCBuddy".
+inline const char* const TRACE_FP_LIB = "PCBuddy";
 
 /**
  * Build a footprint from create_footprint's arguments: a dual or quad pattern and/or a list of pads,
@@ -41,7 +41,7 @@ inline const char* const TRACE_FP_LIB = "Trace";
 std::unique_ptr<FOOTPRINT> BuildFootprint( const nlohmann::json& aArgs );
 
 /**
- * Register create_footprint (TOOL_DOMAIN::PCB): saves the footprint to <aProjectDir>/Trace.pretty and adds
+ * Register create_footprint (TOOL_DOMAIN::PCB): saves the footprint to <aProjectDir>/PCBuddy.pretty and adds
  * that library to the project footprint table when it is not there yet.  aSession must outlive aTools.
  */
 void RegisterFootprintGenTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aSession,

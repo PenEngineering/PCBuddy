@@ -117,6 +117,27 @@ BOOST_AUTO_TEST_CASE( ReplayShowsImageAsPlaceholder )
 }
 
 
+BOOST_AUTO_TEST_CASE( LastModeIsTheNewestMessagesNote )
+{
+    auto said = []( const char* aNote )
+    {
+        return nlohmann::json{ { "role", "user" },
+                               { "content", nlohmann::json::array( { { { "type", "text" }, { "text", "hi" } },
+                                                                     { { "type", "text" }, { "text", aNote } } } ) } };
+    };
+
+    nlohmann::json msgs = nlohmann::json::array();
+    BOOST_CHECK_EQUAL( CHAT_STORE::LastMode( msgs ), -1 );
+
+    msgs.push_back( said( "[Mode: Auto. Your edits apply at once.]" ) );
+    msgs.push_back( { { "role", "assistant" }, { "content", nlohmann::json::array( { { { "type", "text" }, { "text", "ok" } } } ) } } );
+    BOOST_CHECK_EQUAL( CHAT_STORE::LastMode( msgs ), 2 );
+
+    msgs.push_back( said( "[Mode: Plan. Read and answer only; tools that edit are refused.]" ) );
+    BOOST_CHECK_EQUAL( CHAT_STORE::LastMode( msgs ), 0 );
+}
+
+
 BOOST_AUTO_TEST_CASE( SmallImageIsStoredLargeOneBecomesPlaceholder )
 {
     const std::string small( 1000, 'A' );

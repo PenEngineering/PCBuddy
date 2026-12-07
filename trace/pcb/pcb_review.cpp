@@ -66,7 +66,7 @@ void PCB_REVIEW::Accept()
 
     std::unique_ptr<BOARD_COMMIT> commit = m_makeCommit();
     m_proposal->AcceptAll( *commit );
-    commit->Push( wxS( "Trace changes" ) );
+    commit->Push( wxS( "PCBuddy changes" ) );
     end();
 }
 
@@ -81,7 +81,7 @@ void PCB_REVIEW::Reject()
     // The restore is its own edit; it must not release the items it puts back
     m_agentEditing = true;
     m_proposal->RejectAll( *commit );
-    commit->Push( wxS( "Trace reject" ), SKIP_UNDO );
+    commit->Push( wxS( "PCBuddy reject" ), SKIP_UNDO );
     m_agentEditing = false;
     end();
 }
@@ -103,7 +103,7 @@ void PCB_REVIEW::Undo( const KIID& aId )
 
     m_agentEditing = true;
     m_proposal->RejectOne( aId, *commit );
-    commit->Push( wxS( "Trace reject" ), SKIP_UNDO );
+    commit->Push( wxS( "PCBuddy reject" ), SKIP_UNDO );
     m_agentEditing = false;
 }
 

@@ -21,7 +21,9 @@
 
 #include <trace/agent/agent.h>
 #include <trace/agent/tool_approval.h>
+#include <trace/core/chat_store.h>
 
+#include <algorithm>
 #include <deque>
 #include <thread>
 
@@ -55,7 +57,7 @@ public:
         script.pop_front();
 
         for( size_t c = 100; c <= reply.thinkingChars; c += 100 )
-            aEvents.onThinking( c );
+            aEvents.onThinking( std::string( c - 1, 'x' ) + "\n" + "Checking the clearance" );
 
         if( reply.duringStream )
             reply.duringStream();
@@ -229,7 +231,7 @@ BOOST_AUTO_TEST_CASE( UserMessageCarriesImages )
 
     json content = agent.Messages()[0]["content"];
 
-    BOOST_REQUIRE_EQUAL( content.size(), 3u );
+    BOOST_REQUIRE_EQUAL( content.size(), 4u ); // text, two pictures, mode note
     BOOST_CHECK_EQUAL( content[0], ( json{ { "type", "text" }, { "text", "what is this?" } } ) );
     BOOST_CHECK_EQUAL( content[1], ( json{ { "type", "image" },
                                            { "source", { { "type", "base64" }, { "media_type", "image/png" }, { "data", "QUJD" } } } } ) );
@@ -248,7 +250,7 @@ BOOST_AUTO_TEST_CASE( ImageWithoutTextHasNoEmptyTextBlock )
 
     agent.Run( "", AGENT_MODE::PLAN, { { "image/png", "QUJD" } } );
 
-    BOOST_REQUIRE_EQUAL( agent.Messages()[0]["content"].size(), 1u );
+    BOOST_REQUIRE_EQUAL( agent.Messages()[0]["content"].size(), 2u ); // picture, mode note
     BOOST_CHECK_EQUAL( agent.Messages()[0]["content"][0]["type"], "image" );
 }
 
@@ -307,15 +309,101 @@ BOOST_AUTO_TEST_CASE( BackgroundToolSkipsUiDispatcher )
 }
 
 
-BOOST_AUTO_TEST_CASE( PlanModeHidesEditTools )
+BOOST_AUTO_TEST_CASE( FinishCheckSendsFindingsBack )
 {
-    backend.script = { { textMessage( "ok" ) } };
+    int checkRuns = 0;
+
+    tools.Register( { "check_board", "Check", json::object(), false, TOOL_DOMAIN::PCB,
+                      [&]( const json& ) { return json{ { "clean", ++checkRuns > 1 }, { "issue", "U1 on U2" } }; } } );
+    tools.SetFinishCheck( "check_board" );
+
+    // An edit, a finish with findings, a fix and a clean finish
+    backend.script = { { toolUseMessage( "move_footprint", json::object() ) },
+                       { textMessage( "Moved." ) },
+                       { toolUseMessage( "move_footprint", json::object() ) },
+                       { textMessage( "Fixed." ) } };
+
+    agent.Run( "move it", AGENT_MODE::AUTO );
+
+    BOOST_CHECK_EQUAL( checkRuns, 2 );
+    BOOST_CHECK_EQUAL( backend.requests.size(), 4u );
+    BOOST_CHECK( has( "notice" ) && has( "done" ) );
+    BOOST_CHECK( backend.requests[2]["messages"].back().dump().find( "U1 on U2" ) != std::string::npos );
+    checkPairing( agent.Messages() );
+}
+
+
+BOOST_AUTO_TEST_CASE( FinishCheckSkippedWithoutEdits )
+{
+    int checkRuns = 0;
+
+    tools.Register( { "check_board", "Check", json::object(), false, TOOL_DOMAIN::PCB,
+                      [&]( const json& ) { checkRuns++; return json{ { "clean", false } }; } } );
+    tools.SetFinishCheck( "check_board" );
+
+    backend.script = { { toolUseMessage( "get_board_summary", json::object() ) }, { textMessage( "Three." ) } };
+    agent.Run( "what is there?", AGENT_MODE::AUTO );
+
+    BOOST_CHECK_EQUAL( checkRuns, 0 );
+    BOOST_CHECK_EQUAL( backend.requests.size(), 2u );
+}
+
+
+BOOST_AUTO_TEST_CASE( LongToolResultKeepsHeadAndTail )
+{
+    tools.Register( { "big", "Big", json::object(), false, TOOL_DOMAIN::PCB,
+                      []( const json& ) { return json{ { "text", std::string( 20000, 'x' ) + "END" } }; } } );
+
+    backend.script = { { toolUseMessage( "big", json::object() ) }, { textMessage( "ok" ) } };
+    agent.Run( "go", AGENT_MODE::AUTO );
+
+    std::string sent = backend.requests[1]["messages"][2]["content"][0]["content"];
+    BOOST_CHECK_LT( sent.size(), 6000u );
+    BOOST_CHECK( sent.find( "characters cut" ) != std::string::npos );
+    BOOST_CHECK( sent.find( "END" ) != std::string::npos );
+}
+
+
+BOOST_AUTO_TEST_CASE( ThinkingDroppedAfterTheTurnItBelongsTo )
+{
+    json thought = { { "type", "thinking" }, { "thinking", "hmm" }, { "signature", "s" } };
+    json first = textMessage( "One." );
+    json call = toolUseMessage( "get_board_summary", json::object() );
+
+    first["content"].insert( first["content"].begin(), thought );
+    call["content"].insert( call["content"].begin(), thought );
+    backend.script = { { first }, { call }, { textMessage( "Two." ) } };
+
+    agent.Run( "first", AGENT_MODE::AUTO );
+    agent.Run( "second", AGENT_MODE::AUTO );
+
+    // The open tool loop keeps its thinking; the earlier turn's is gone
+    const json& msgs = backend.requests[2]["messages"];
+    BOOST_CHECK( msgs[1].dump().find( "thinking" ) == std::string::npos );
+    BOOST_CHECK( msgs[3].dump().find( "thinking" ) != std::string::npos );
+}
+
+
+BOOST_AUTO_TEST_CASE( EveryModeSendsTheSameTools )
+{
+    // Same tools, so a mode switch keeps the cached prefix; the mode goes with the message instead
+    backend.script = { { textMessage( "ok" ) }, { textMessage( "ok" ) } };
 
     agent.Run( "plan", AGENT_MODE::PLAN );
+    agent.Run( "now do it", AGENT_MODE::AUTO );
 
-    const json& specs = backend.requests[0]["tools"];
-    BOOST_REQUIRE_EQUAL( specs.size(), 1u );
-    BOOST_CHECK_EQUAL( specs[0]["name"], "get_board_summary" );
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 2u );
+    BOOST_CHECK_EQUAL( backend.requests[0]["tools"], backend.requests[1]["tools"] );
+    BOOST_CHECK_GT( backend.requests[0]["tools"].size(), 1u );
+
+    const json& asked = backend.requests[0]["messages"][0]["content"];
+    BOOST_CHECK_EQUAL( asked.back()["text"].get<std::string>().rfind( "[Mode: Plan.", 0 ), 0u );
+
+    // The note is not shown as something the user typed
+    auto shown = CHAT_STORE::Replay( agent.Messages() );
+    BOOST_REQUIRE_GE( shown.size(), 1u );
+    BOOST_CHECK_EQUAL( shown[0].second, "plan" );
+    BOOST_CHECK( std::none_of( shown.begin(), shown.end(), []( const auto& s ) { return s.second.rfind( "[Mode", 0 ) == 0; } ) );
 }
 
 
@@ -429,6 +517,7 @@ BOOST_AUTO_TEST_CASE( ThinkingProgressThrottled )
             continue;
 
         count++;
+        BOOST_CHECK_EQUAL( e["line"], "Checking the clearance" );
         BOOST_CHECK_GE( e["tokens"].get<double>(), last );
         last = e["tokens"].get<double>();
     }
@@ -761,7 +850,7 @@ BOOST_AUTO_TEST_CASE( HistoryOverTheWindowIsNeverSent )
 
     for( const json& request : backend.requests )
     {
-        BOOST_CHECK_LT( request.dump().size() / 4, 150000u );
+        BOOST_CHECK_LT( request.dump().size() / 4, 1000000u );
         BOOST_CHECK( request["messages"][0]["role"] == "user" );
         checkPairing( request["messages"] );
     }
@@ -804,7 +893,8 @@ BOOST_AUTO_TEST_CASE( UsageAfterEveryModelCall )
         if( e["type"] == "usage" )
         {
             usage++;
-            BOOST_CHECK_EQUAL( e["window"], 150000 );
+            BOOST_CHECK_EQUAL( e["window"], 1000000 );
+            BOOST_CHECK_EQUAL( e["compact_at"], 300000 );
         }
     }
 
@@ -812,11 +902,11 @@ BOOST_AUTO_TEST_CASE( UsageAfterEveryModelCall )
 }
 
 
-BOOST_AUTO_TEST_CASE( LargeWindowIsCapped )
+BOOST_AUTO_TEST_CASE( ResultsCutBeforeAutoCompact )
 {
-    // ~120k tokens is far under 60% of a 1M window, but over 60% of the 150k working cap
+    // ~255k tokens: far under a 1M window, but past 80% of the default 300k auto-compress point
     backend.window = 1000000;
-    agent.SetMessages( longHistory( 6, 80000 ) );
+    agent.SetMessages( longHistory( 6, 170000 ) );
     backend.script = { { textMessage( "ok" ) } };
 
     agent.Run( "next", AGENT_MODE::PLAN );
@@ -825,6 +915,45 @@ BOOST_AUTO_TEST_CASE( LargeWindowIsCapped )
     const json& sent = backend.requests[0]["messages"];
     BOOST_CHECK_LT( sent[2]["content"][0]["content"].get<std::string>().size(), 500u );
     checkPairing( sent );
+}
+
+
+BOOST_AUTO_TEST_CASE( FeedbackMidRunGoesWithToolResults )
+{
+    int asked = 0;
+    agent.SetFeedbackSource( [&]() { return asked++ == 0 ? std::string( "The user undid R1" ) : std::string(); } );
+    backend.script = { { toolUseMessage( "get_board_summary", json::object() ) }, { textMessage( "done" ) } };
+
+    agent.Run( "go", AGENT_MODE::PLAN );
+
+    BOOST_REQUIRE_EQUAL( backend.requests.size(), 2u );
+    const json& results = backend.requests[1]["messages"].back()["content"];
+    BOOST_CHECK_EQUAL( results.front()["type"], "tool_result" );
+    BOOST_CHECK_EQUAL( results.back()["type"], "text" );
+    BOOST_CHECK_EQUAL( results.back()["text"], "The user undid R1" );
+}
+
+
+BOOST_AUTO_TEST_CASE( AutoCompactFollowsTheSetting )
+{
+    // ~9k tokens of history in a 1M window
+    backend.window = 1000000;
+    agent.SetMessages( longHistory( 6, 6000 ) );
+
+    // Off: no summary call, however full
+    agent.SetAutoCompact( 0 );
+    backend.script = { { textMessage( "ok" ) } };
+    agent.Run( "next", AGENT_MODE::PLAN );
+    BOOST_CHECK_EQUAL( backend.requests.size(), 1u );
+    BOOST_CHECK( agent.Summary().is_null() );
+
+    // Set low: summarized before the turn
+    agent.SetAutoCompact( 2000 );
+    backend.requests.clear();
+    backend.script = { { textMessage( "Summary of the board." ) }, { textMessage( "ok" ) } };
+    agent.Run( "again", AGENT_MODE::PLAN );
+    BOOST_CHECK_EQUAL( backend.requests.size(), 2u );
+    BOOST_CHECK( agent.Summary().is_object() );
 }
 
 

@@ -1,4 +1,4 @@
-# Trace PCB design knowledge
+# PCBuddy PCB design knowledge
 
 Short, citable layout and design rules that the agent reads through the
 `lookup_guideline` tool.  One file per topic.  The text is written in our own

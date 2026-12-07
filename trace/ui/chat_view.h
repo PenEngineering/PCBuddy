@@ -51,7 +51,8 @@ public:
         NOTE,  ///< a status line from Trace itself
         END,   ///< the agent finished a reply; the next TEXT starts a new message
         ASK,   ///< the agent waits for Allow once or Skip before a tool; the text describes the call
-        USAGE  ///< tokens now in the conversation, as decimal text, for the context ring
+        USAGE, ///< tokens now in the conversation, as decimal text, for the context ring
+        LIVE   ///< what the agent is doing right now, for the status line: its latest thought or tool
     };
 
     explicit TRACE_CHAT_VIEW( wxWindow* aParent );
@@ -60,6 +61,9 @@ public:
     void Add( KIND aKind, const wxString& aText, const std::vector<AGENT_IMAGE>& aImages = {} );
 
     void Clear();
+
+    /// A tool_call event as the status line shows it: the tool and its first text argument, e.g. "route_net GND".
+    static wxString ToolStatus( const nlohmann::json& aCall );
 
     /// Called with the action name and argument when the person uses the page's composer or review bar
     /// ("send", "stop", "accept", "reject", "revert", "new", "mode", "model").
@@ -76,7 +80,7 @@ public:
     /// Replace the page's conversation with a saved one.
     void ShowTranscript( const nlohmann::json& aMessages );
 
-    /// Handle the page's history actions ("history", "open", "delete", "new") against \a aSession.
+    /// Handle the page's history actions ("history", "open", "delete", "new", "compact", "export") against \a aSession.
     /// Returns true when \a aAction was one of them.  Nothing changes while \a aRunning.
     bool HandleHistory( const wxString& aAction, const wxString& aArg, TRACE_SESSION& aSession, bool aRunning );
 

@@ -694,8 +694,8 @@ TOOL_ACTION ACTIONS::cycleArcEditMode( TOOL_ACTION_ARGS()
 TOOL_ACTION ACTIONS::showTrace( TOOL_ACTION_ARGS()
         .Name( "common.Interactive.trace" )
         .Scope( AS_GLOBAL )
-        .FriendlyName( _( "Trace" ) )
-        .Tooltip( _( "Show/hide the Trace agent panel" ) ) );
+        .FriendlyName( _( "PCBuddy" ) )
+        .Tooltip( _( "Show/hide the PCBuddy agent panel" ) ) );
 
 TOOL_ACTION ACTIONS::showSearch( TOOL_ACTION_ARGS()
         .Name( "common.Interactive.search" )

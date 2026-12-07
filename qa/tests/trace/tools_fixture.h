@@ -52,7 +52,7 @@ struct TOOLS_FIXTURE : RULES_FIXTURE
 
         m_session.board = m_board.get();
         m_session.commit = [this]() -> BOARD_COMMIT& { return m_commit; };
-        m_session.push = [this]() { m_commit.Push( wxS( "Trace test tool" ), SKIP_UNDO ); };
+        m_session.push = [this]() { m_commit.Push( wxS( "PCBuddy test tool" ), SKIP_UNDO ); };
 
         RegisterRoutingTools( m_tools, m_session );
     }

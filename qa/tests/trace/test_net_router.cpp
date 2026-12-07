@@ -20,9 +20,12 @@
 
 #include "tools_fixture.h"
 
+#include <trace/agent/tool_progress.h>
 #include <trace/pcb/board_router.h>
+#include <widgets/progress_reporter_base.h>
 
 #include <drc/drc_item.h>
+#include <project/net_settings.h>
 
 
 namespace
@@ -175,6 +178,35 @@ BOOST_AUTO_TEST_CASE( NoPathDrawsNothing )
 }
 
 
+BOOST_AUTO_TEST_CASE( CancelStopsTheSearchAndDrawsNothing )
+{
+    // A dialog whose Cancel was pressed
+    struct CANCELLED : PROGRESS_REPORTER_BASE
+    {
+        CANCELLED() : PROGRESS_REPORTER_BASE( 1 ) {}
+        bool updateUI() override { return false; }
+    } cancelled;
+
+    int asked = 0;
+
+    TOOL_PROGRESS::Source() = [&]( bool ) -> PROGRESS_REPORTER*
+    {
+        asked++;
+        return &cancelled;
+    };
+
+    wall( copper(), 1.5 ); // a route that needs a search
+    size_t tracks = m_board->Tracks().size();
+
+    BOOST_CHECK_THROW( call( "route_net", { { "net", "TEST_N" } } ), TOOL_ERROR );
+    TOOL_PROGRESS::Source() = nullptr;
+
+    BOOST_CHECK_GT( asked, 0 );
+    BOOST_CHECK_EQUAL( m_board->Tracks().size(), tracks );
+    BOOST_CHECK( m_commit.Empty() );
+}
+
+
 BOOST_AUTO_TEST_CASE( DrawTrackRefusesShort )
 {
     NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
@@ -280,7 +312,8 @@ BOOST_AUTO_TEST_CASE( RouteBoardRipsUpBlockingCopper )
 
 BOOST_AUTO_TEST_CASE( RouteBoardLeavesPouredNetsToTheirZone )
 {
-    // TEST_G has an unfilled zone: its pour, not tracks, connects its pads
+    // TEST_G has an unfilled zone: its pour, not tracks, connects its pads; each pad only gets a
+    // via of its own on a short stub
     blank();
     NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
     NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
@@ -306,8 +339,34 @@ BOOST_AUTO_TEST_CASE( RouteBoardLeavesPouredNetsToTheirZone )
     BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
     BOOST_CHECK( call( "get_ratsnest", { { "net", "TEST_A" } } )["nets"].empty() );
 
+    BOOST_CHECK_EQUAL( report["stitch_vias"], 2 );
+
     for( PCB_TRACK* t : m_board->Tracks() )
-        BOOST_CHECK_MESSAGE( t->GetNetname() != wxS( "TEST_G" ), "a track was drawn on the poured net" );
+    {
+        BOOST_CHECK_MESSAGE( t->GetNetname() != wxS( "TEST_G" ) || t->GetLength() < mm( 2 ),
+                             "a track was drawn on the poured net" );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardLeavesNamedPlaneNetsWithoutAZone )
+{
+    // No zone yet: TEST_G is named as a net the caller will pour
+    blank();
+    NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
+    pad( wxS( "R3" ), g, 0, 5 );
+    pad( wxS( "R4" ), g, 10, 5 );
+    m_board->BuildConnectivity();
+
+    nlohmann::json report = call( "route_board", { { "mode", "from_scratch" },
+                                                   { "time_s", 2 },
+                                                   { "plane_nets", { "TEST_G" } } } );
+
+    BOOST_CHECK_EQUAL( report["plane_nets"], nlohmann::json::array( { "TEST_G" } ) );
+    BOOST_CHECK_EQUAL( report["stitch_vias"], 2 );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        BOOST_CHECK( t->Type() == PCB_VIA_T || t->GetLength() < mm( 2 ) );
 }
 
 
@@ -323,6 +382,176 @@ BOOST_AUTO_TEST_CASE( RouteBoardKeepsListedNets )
 
     BOOST_CHECK( m_board->ResolveItem( kept[0]->m_Uuid, true ) == kept[0] );
     BOOST_CHECK( call( "get_ratsnest", { { "net", "TEST_A" } } )["nets"].empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( EntersPadsOnTheirCentreLine )
+{
+    // The second pad sits 0.2 mm below the first's line: the jog must happen before the pad
+    NETINFO_ITEM* n = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R98" ), n, OX, OY );
+    pad( wxS( "R99" ), n, OX + 5, OY + 0.2 );
+
+    nlohmann::json report = call( "route_net", { { "net", "TEST_N" } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_REQUIRE( report["completed"].get<bool>() );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->GetNetname() != wxS( "TEST_N" ) )
+            continue;
+
+        for( PAD* p : m_board->GetPads() )
+        {
+            for( auto [at, other] : { std::pair( t->GetStart(), t->GetEnd() ), std::pair( t->GetEnd(), t->GetStart() ) } )
+            {
+                if( at == p->GetPosition() )
+                    BOOST_CHECK_MESSAGE( !p->GetBoundingBox().Contains( other ),
+                                         "track into " << p->GetParentFootprint()->GetReference()
+                                                       << " turns inside the pad, from " << other.x << "," << other.y
+                                                       << " to " << at.x << "," << at.y );
+            }
+        }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( TracksNarrowNearSmallPads )
+{
+    // A 0.5 mm net between 0.3 mm pads: 0.24 mm stubs, the full width in between
+    m_board->GetDesignSettings().m_NetSettings->GetDefaultNetclass()->SetTrackWidth( mm( 0.5 ) );
+    NETINFO_ITEM* n = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R98" ), n, OX, OY );
+    pad( wxS( "R99" ), n, OX + 5, OY );
+
+    for( PAD* p : m_board->GetPads() )
+    {
+        if( p->GetNetname() == wxS( "TEST_N" ) )
+            p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 0.3 ), mm( 0.3 ) ) );
+    }
+
+    nlohmann::json report = call( "route_net", { { "net", "TEST_N" } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_REQUIRE( report["completed"].get<bool>() );
+
+    int widest = 0;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->GetNetname() != wxS( "TEST_N" ) )
+            continue;
+
+        widest = std::max( widest, t->GetWidth() );
+
+        for( PAD* p : m_board->GetPads() )
+        {
+            if( t->GetStart() == p->GetPosition() || t->GetEnd() == p->GetPosition() )
+                BOOST_CHECK_LE( t->GetWidth(), mm( 0.24 ) );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( widest, mm( 0.5 ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( KeepsOutFromUnderOtherNets )
+{
+    // TEST_B runs on B.Cu along the straight line: TEST_N on F.Cu should step aside, not ride on it
+    twoPads( newNet( wxS( "TEST_N" ) ) );
+    newNet( wxS( "TEST_B" ) );
+    draw( wxS( "TEST_B" ), { { mm( OX + 2 ), mm( OY ) }, { mm( OX + 8 ), mm( OY ) } }, 0.25, false, B_Cu );
+
+    nlohmann::json report = call( "route_net", { { "net", "TEST_N" } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_REQUIRE( report["completed"].get<bool>() );
+
+    // Length of TEST_N copper over TEST_B copper, sampled every 0.05 mm
+    double over = 0;
+    SEG    under( VECTOR2I( mm( OX + 2 ), mm( OY ) ), VECTOR2I( mm( OX + 8 ), mm( OY ) ) );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->GetNetname() != wxS( "TEST_N" ) || t->Type() != PCB_TRACE_T )
+            continue;
+
+        VECTOR2D span( t->GetEnd() - t->GetStart() );
+        int      steps = int( span.EuclideanNorm() / mm( 0.05 ) );
+
+        for( int i = 0; i < steps; ++i )
+        {
+            if( under.Distance( t->GetStart() + VECTOR2I( span * ( double( i ) / steps ) ) ) < ( t->GetWidth() + mm( 0.25 ) ) / 2 )
+                over += 0.05;
+        }
+    }
+
+    BOOST_CHECK_LT( over, 1.0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( ViasKeepOffOtherNetsPads )
+{
+    // A front-only wall forces a layer change; TEST_B pads line the wall where a via would go
+    wall( { F_Cu }, 30 );
+    NETINFO_ITEM* b = m_board->FindNet( wxS( "TEST_B" ) );
+
+    for( double y : { -1.0, 0.0, 1.0 } )
+    {
+        pad( wxString::Format( wxS( "R%d" ), int( 80 + y ) ), b, OX + 4, OY + y );
+        pad( wxString::Format( wxS( "R%d" ), int( 90 + y ) ), b, OX + 6, OY + y );
+    }
+
+    nlohmann::json report = call( "route_net", { { "net", "TEST_N" } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_REQUIRE( report["completed"].get<bool>() );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T || t->GetNetname() != wxS( "TEST_N" ) )
+            continue;
+
+        for( PAD* p : m_board->GetPads() )
+        {
+            if( p->GetNetname() == wxS( "TEST_B" ) )
+                BOOST_CHECK_GE( ( t->GetPosition() - p->GetPosition() ).EuclideanNorm(), mm( 0.7 ) );
+        }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardIsRepeatable )
+{
+    // Crossing nets that need rip-up: two runs must draw the same copper
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* b = newNet( wxS( "TEST_B" ) );
+    NETINFO_ITEM* c = newNet( wxS( "TEST_C" ) );
+    pad( wxS( "R1" ), a, 0, 0 );
+    pad( wxS( "R2" ), a, 10, 0 );
+    pad( wxS( "R3" ), b, 5, -5 );
+    pad( wxS( "R4" ), b, 5, 5 );
+    pad( wxS( "R5" ), c, 2, -5 );
+    pad( wxS( "R6" ), c, 8, 5 );
+
+    auto copperOf = [&]()
+    {
+        std::multiset<std::tuple<wxString, int, int, int, int, int>> out;
+
+        for( PCB_TRACK* t : m_board->Tracks() )
+            out.emplace( t->GetNetname(), t->GetLayer(), t->GetStart().x, t->GetStart().y, t->GetEnd().x, t->GetEnd().y );
+
+        return out;
+    };
+
+    call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+    auto first = copperOf();
+    call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+    BOOST_CHECK( !first.empty() );
+    BOOST_CHECK( copperOf() == first );
 }
 
 

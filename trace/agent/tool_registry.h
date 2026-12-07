@@ -72,6 +72,10 @@ struct TRACE_TOOL
     /// Runs on the agent's worker thread instead of the UI thread, so a slow network call does not
     /// freeze the editor.  Only for tools that never touch the design or wx state directly.
     bool background = false;
+
+    /// Run by the agent, without input, when the model ends a turn that edited this tool's domain.  A
+    /// result with "clean": false goes back to the model to fix before it finishes.
+    bool finishCheck = false;
 };
 
 
@@ -96,6 +100,31 @@ public:
             it->second.confirm = true;
     }
 
+    /// Make the named tool a finish check.  Does nothing for an unknown name.
+    void SetFinishCheck( const std::string& aName )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        auto                        it = m_tools.find( aName );
+
+        if( it != m_tools.end() )
+            it->second.finishCheck = true;
+    }
+
+    /// Copies of the finish checks of aDomain.
+    std::vector<TRACE_TOOL> FinishChecks( TOOL_DOMAIN aDomain ) const
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        std::vector<TRACE_TOOL>     out;
+
+        for( const auto& [name, tool] : m_tools )
+        {
+            if( tool.finishCheck && tool.domain == aDomain )
+                out.push_back( tool );
+        }
+
+        return out;
+    }
+
     void Unregister( TOOL_DOMAIN aDomain )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
@@ -118,17 +147,15 @@ public:
         return false;
     }
 
-    /// Tool specs for the API request.  Plan mode offers read-only tools only.
-    nlohmann::json Specs( AGENT_MODE aMode ) const
+    /// Tool specs for the API request: all tools in every mode, so the provider's prefix cache survives a
+    /// mode switch.  Plan mode refuses edit tools when they are called (AGENT::runTool).
+    nlohmann::json Specs() const
     {
         std::lock_guard<std::mutex> lock( m_mutex );
         nlohmann::json              specs = nlohmann::json::array();
 
         for( const auto& [name, tool] : m_tools )
         {
-            if( aMode == AGENT_MODE::PLAN && tool.edits )
-                continue;
-
             specs.push_back( { { "name", tool.name },
                                { "description", tool.description },
                                { "input_schema", tool.inputSchema } } );

@@ -34,6 +34,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::json;
@@ -45,12 +46,13 @@ namespace
 
 constexpr size_t MAX_DOWNLOAD = 50 * 1024 * 1024;
 constexpr size_t MAX_OUTLINE = 80;
-constexpr size_t MAX_SECTION = 12 * 1024;
-constexpr size_t MAX_HIT = 4 * 1024;
-constexpr size_t MAX_SEARCH = 16 * 1024;
-constexpr int    CONTEXT_LINES = 10;
+constexpr size_t MAX_SECTION = 6 * 1024; ///< Under the agent's 8 KB result cap once JSON-escaped
+constexpr size_t MAX_HIT = 1536;
+constexpr size_t MAX_SEARCH = 6 * 1024;
+constexpr int    CONTEXT_LINES = 3; ///< Each hit stays in the history, so keep it short; datasheet_section reads on
 
 const std::chrono::minutes CONVERT_TIMEOUT( 15 );
+const std::chrono::seconds CONVERT_WAIT( 90 ); ///< How long one ingest_datasheet call waits, so the model does not poll
 
 /// Run as python -c SCRIPT <source> <markdown> <error file>.  The Markdown appears atomically when done;
 /// a failure leaves its message in the error file.
@@ -692,19 +694,34 @@ void RegisterDatasheetTools( TOOL_REGISTRY& aTools, const std::string& aProjectD
     add( aTools, "ingest_datasheet",
          "Convert a datasheet (PDF, DOCX or HTML) to Markdown with Docling and cache it in the project.  Give one "
          "of: path (a local file), url (downloaded once, then cached), or ref (uses that part's LCSC number, "
-         "else its Datasheet field).  Conversion runs in the background and can take minutes: the first call returns status 'converting'; "
-         "call again with the same arguments to get the name, size and the outline of headings with line "
+         "else its Datasheet field).  Conversion runs in the background; a call waits up to 90 s for it, then "
+         "returns status 'converting' if it is still going: do other work, then call again with the same "
+         "arguments.  When done it returns the name, size and the outline of headings with line "
          "numbers.  Then use datasheet_search and datasheet_section.",
          R"({"type":"object","properties":{
              "path":{"type":"string","description":"Datasheet file, absolute or relative to the project"},
              "url":{"type":"string","description":"http(s) link to a PDF or HTML datasheet"},
              "ref":{"type":"string","description":"Part reference whose datasheet to fetch, e.g. U3"}}})",
-         [project, aHooks]( const json& a ) { return ingest( project, a, aHooks ); },
+         [project, aHooks]( const json& a )
+         {
+             json r = ingest( project, a, aHooks );
+
+             // Off the UI thread it waits for the conversion here instead of being called again and again
+             for( auto end = std::chrono::steady_clock::now() + CONVERT_WAIT;
+                  aHooks.onUi && r.value( "status", "" ) == "converting" && std::chrono::steady_clock::now() < end; )
+             {
+                 std::this_thread::sleep_for( std::chrono::seconds( 3 ) );
+                 r = ingest( project, a, aHooks );
+             }
+
+             return r;
+         },
          static_cast<bool>( aHooks.onUi ) ); // without a way back to the UI thread it stays on it
 
     add( aTools, "datasheet_search",
          "Keyword search in an ingested datasheet.  Returns the best matching lines (most query words first) "
-         "with about 20 lines of numbered context and the section each is in.",
+         "with 7 lines of numbered context and the section each is in; read more around a hit with "
+         "datasheet_section.",
          R"({"type":"object","properties":{
              "name":{"type":"string","description":"Datasheet name from ingest_datasheet or list_datasheets"},
              "query":{"type":"string","description":"Keywords, e.g. 'pin configuration' or 'typical application'"},
@@ -713,7 +730,7 @@ void RegisterDatasheetTools( TOOL_REGISTRY& aTools, const std::string& aProjectD
 
     add( aTools, "datasheet_section",
          "Read part of an ingested datasheet: a whole section by heading (up to the next heading of the same "
-         "level), or count lines from a line number.  Output is capped at 12 KB with a note on where to continue.",
+         "level), or count lines from a line number.  Output is capped at 6 KB with a note on where to continue.",
          R"({"type":"object","properties":{
              "name":{"type":"string"},
              "heading":{"type":"string","description":"Heading title or part of it"},

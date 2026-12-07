@@ -234,7 +234,8 @@ void checkPowerFloor( BOARD& aBoard, const std::vector<BOARD_ITEM*>& aItems, std
             continue;
         }
 
-        if( *role != NET_ROLE::POWER || t->GetWidth() >= floor )
+        // A stub into a small pad need not be wider than the pad
+        if( *role != NET_ROLE::POWER || t->GetWidth() >= std::min( floor, StubWidthNear( aBoard, *t ) ) )
             continue;
 
         aFindings.push_back( MakeFinding( "PWR-014", role, { t->m_Uuid }, t->GetStart(),
@@ -293,7 +294,7 @@ void checkEsp32Supply( BOARD& aBoard, const std::vector<BOARD_ITEM*>& aItems, st
                                                     || pad->HitTest( t->GetEnd(), 0, t->GetLayer() ) );
                                     } );
 
-        int  required = touches ? pinWidth : mainWidth;
+        int  required = std::min( touches ? pinWidth : mainWidth, StubWidthNear( aBoard, *t ) );
         bool subject = touches || t->GetWidth() == narrowest[t->GetNetCode()];
 
         if( !subject || t->GetWidth() >= required )

@@ -25,6 +25,7 @@
 #include <zone.h>
 #include <zone_filler.h>
 
+#include <trace/agent/tool_progress.h>
 #include <trace/agent/tool_registry.h>
 #include <trace/core/proposal.h>
 
@@ -534,6 +535,7 @@ void RegisterZoneTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
              }
 
              ZONE_FILLER filler( &b, &aS.commit() );
+             filler.SetProgressReporter( TOOL_PROGRESS::Reporter() ); // keeps the editor painting
 
              if( !filler.Fill( fillable, false, nullptr ) )
                  throw TOOL_ERROR( "refill_zones: the fill was cancelled or failed" );
@@ -554,7 +556,9 @@ void RegisterZoneTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
     add( aTools, "add_rule_area",
          std::string( "Add a rule area (keepout) with the outline given as points (x_mm, y_mm, at least 3) or "
                       "use_board_outline=true. layer or layers: any board layers. Forbid flags, each default false: "
-                      "no_copper (zone fills), no_vias, no_tracks, no_pads, no_footprints; at least one must be true. "
+                      "no_copper (zone fills only: tracks and vias still pass), no_vias, no_tracks, no_pads, no_footprints; at "
+                      "least one must be true. An area nothing may cross, as around an antenna, needs no_copper, "
+                      "no_tracks and no_vias. "
                       "Optional name. Returns the rule area (kind rule_area); delete it with delete_zone." ),
          std::string( R"({"type":"object","properties":{"layer":{"type":"string"},"layers":{"type":"array",
             "items":{"type":"string"}},)" ) + POINTS_SCHEMA +

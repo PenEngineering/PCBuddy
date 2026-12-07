@@ -22,10 +22,13 @@
 #include <board.h>
 #include <board_design_settings.h>
 #include <board_stackup_manager/board_stackup.h>
+#include <drc/drc_engine.h>
 #include <eda_pattern_match.h>
 #include <netclass.h>
 #include <netinfo.h>
 #include <project/net_settings.h>
+#include <transline_calculations/coplanar.h>
+#include <transline_calculations/units_scales.h>
 
 #include <trace/agent/tool_registry.h>
 #include <trace/core/proposal.h>
@@ -101,8 +104,27 @@ wxString keyLabel( const char* aKey )
 void recordSetting( PCB_EDIT_SESSION& aS, const std::string& aKey, const wxString& aLabel,
                     std::function<void()> aRestore )
 {
+    // The DRC engine compiles net classes and minimums into its constraints when initialised, and
+    // routing and DRC resolve clearances through it: recompile, as Board Setup does, after the
+    // change and after a restore
+    BOARD* board = aS.board;
+    auto   recompile = [board]()
+    {
+        if( std::shared_ptr<DRC_ENGINE> drc = board->GetDesignSettings().m_DRCEngine )
+            drc->InitEngine( board->GetDesignRulesPath() );
+    };
+
+    recompile();
+
     if( aS.settings )
-        aS.settings->Record( aKey, aLabel, std::move( aRestore ) );
+    {
+        aS.settings->Record( aKey, aLabel,
+                             [restore = std::move( aRestore ), recompile]()
+                             {
+                                 restore();
+                                 recompile();
+                             } );
+    }
 
     if( aS.modified )
         aS.modified();
@@ -420,11 +442,44 @@ double striplineZ0( double aW, double aB, double aT, double aEr )
 }
 
 
+/// Grounded coplanar waveguide: trace with ground pour aGap away on both sides and a plane aH below.
+/// KiCad's conformal-mapping COPLANAR calculator with back metal, evaluated at 1 GHz.
+double cpwgZ0( double aW, double aGap, double aH, double aT, double aEr )
+{
+    using TCP = TRANSLINE_PARAMETERS;
+    constexpr double MM = TRANSLINE_CALCULATIONS::UNIT_MM;
+    COPLANAR         calc;
+
+    calc.SetParameter( TCP::EPSILONR, aEr );
+    calc.SetParameter( TCP::TAND, 0.0 );
+    calc.SetParameter( TCP::MURC, 1.0 );
+    calc.SetParameter( TCP::SIGMA, 5.8e7 );
+    calc.SetParameter( TCP::H, aH * MM );
+    calc.SetParameter( TCP::T, aT * MM );
+    calc.SetParameter( TCP::PHYS_WIDTH, aW * MM );
+    calc.SetParameter( TCP::PHYS_S, aGap * MM );
+    calc.SetParameter( TCP::PHYS_LEN, 100 * MM );
+    calc.SetParameter( TCP::FREQUENCY, 1.0e9 );
+    calc.SetParameter( TCP::Z0, 0.0 );
+    calc.SetParameter( TCP::ANG_L, 0.0 );
+    calc.SetParameter( TCP::CPW_BACKMETAL, 1.0 );
+    calc.Analyse();
+
+    double z0 = calc.GetAnalysisResults()[TCP::Z0].first;
+
+    if( !std::isfinite( z0 ) || z0 <= 0 )
+        throw TOOL_ERROR( "calc_impedance: no cpwg solution for this geometry" );
+
+    return z0;
+}
+
+
 struct GEOMETRY
 {
+    bool   cpwg;
     bool   stripline;
     bool   differential;
-    double gapMm;
+    double gapMm;    ///< pair: edge to edge.  cpwg: trace edge to ground pour
     double heightMm; ///< microstrip: to the plane.  stripline: plane to plane
     double thicknessMm;
     double epsilonR;
@@ -434,6 +489,9 @@ struct GEOMETRY
 /// Single-ended Z0, or the differential impedance when aG.differential.
 double impedance( const GEOMETRY& aG, double aWidthMm )
 {
+    if( aG.cpwg )
+        return cpwgZ0( aWidthMm, aG.gapMm, aG.heightMm, aG.thicknessMm, aG.epsilonR );
+
     double z0 = aG.stripline ? striplineZ0( aWidthMm, aG.heightMm, aG.thicknessMm, aG.epsilonR )
                              : microstripZ0( aWidthMm, aG.heightMm, aG.thicknessMm, aG.epsilonR );
 
@@ -450,7 +508,8 @@ double impedance( const GEOMETRY& aG, double aWidthMm )
 double solveWidth( const GEOMETRY& aG, double aTarget )
 {
     double lo = 0.001 * aG.heightMm;
-    double hi = aG.stripline ? ( 1.9 * aG.heightMm - aG.thicknessMm ) / 0.8 * 0.999 : 50 * aG.heightMm;
+    double hi = aG.stripline ? ( 1.9 * aG.heightMm - aG.thicknessMm ) / 0.8 * 0.999
+                             : ( aG.cpwg ? 5 : 50 ) * aG.heightMm; // past 5 h the coplanar model rounds to 0 ohm
 
     if( aTarget > impedance( aG, lo ) || aTarget < impedance( aG, hi ) )
         throw TOOL_ERROR( "calc_impedance: no width reaches that impedance with this geometry" );
@@ -1018,16 +1077,18 @@ void RegisterRulesEditTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
 
     add( aTools, "calc_impedance",
          "Characteristic impedance by formula; changes nothing. type is microstrip (outer layer, one reference "
-         "plane at height_mm) or stripline (inner layer, planes height_mm apart, trace centred). Set "
+         "plane at height_mm), stripline (inner layer, planes height_mm apart, trace centred) or cpwg "
+         "(grounded coplanar waveguide, the usual RF feed on 2-layer boards: outer-layer trace with ground pour "
+         "gap_mm from each edge and a plane height_mm below; tie the pour down with via_fence). Set "
          "differential true for a pair and give gap_mm (edge to edge). Give width_mm to get the impedance "
          "(z0_ohm, or zdiff_ohm for a pair), or target_z0_ohm to get the width_mm that reaches it (the target "
          "is the differential impedance for a pair; the gap stays as given). Inputs in mm: height_mm, "
          "copper_thickness_mm (default 0.035), epsilon_r (default 4.3). Or pass layer (a copper layer name) "
          "to take height_mm, epsilon_r and copper_thickness_mm from the board stackup; explicit values "
          "override. Method: Hammerstad-Jensen microstrip, IPC-2141 stripline and differential coupling. "
-         "Accuracy: single microstrip about 2 percent, single stripline about 5 percent (w/b below 0.35), "
+         "cpwg uses KiCad's conformal-mapping coplanar model (about 5 percent). Accuracy: single microstrip about 2 percent, single stripline about 5 percent (w/b below 0.35), "
          "differential about 10 percent. Use the fab's field solver for tight tolerances.",
-         R"({"type":"object","properties":{"type":{"type":"string","enum":["microstrip","stripline"]},
+         R"({"type":"object","properties":{"type":{"type":"string","enum":["microstrip","stripline","cpwg"]},
             "differential":{"type":"boolean"},"width_mm":{"type":"number"},"target_z0_ohm":{"type":"number"},
             "gap_mm":{"type":"number"},"height_mm":{"type":"number"},"epsilon_r":{"type":"number"},
             "copper_thickness_mm":{"type":"number"},"layer":{"type":"string"}},"required":["type"]})",
@@ -1036,10 +1097,21 @@ void RegisterRulesEditTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
          {
              std::string type = a.at( "type" ).get<std::string>();
 
-             if( type != "microstrip" && type != "stripline" )
-                 throw TOOL_ERROR( "calc_impedance: type must be microstrip or stripline" );
+             if( type != "microstrip" && type != "stripline" && type != "cpwg" )
+                 throw TOOL_ERROR( "calc_impedance: type must be microstrip, stripline or cpwg" );
 
-             GEOMETRY g = { type == "stripline", a.value( "differential", false ), 0, 0, 0.035, 4.3 };
+             GEOMETRY g = { type == "cpwg", type == "stripline", a.value( "differential", false ), 0, 0, 0.035, 4.3 };
+
+             if( g.cpwg )
+             {
+                 if( g.differential )
+                     throw TOOL_ERROR( "calc_impedance: cpwg is single-ended" );
+
+                 if( !a.contains( "gap_mm" ) )
+                     throw TOOL_ERROR( "calc_impedance: cpwg needs gap_mm (trace edge to ground pour)" );
+
+                 g.gapMm = lengthArg( a, "gap_mm" );
+             }
              std::set<std::string> given;
 
              if( a.contains( "width_mm" ) == a.contains( "target_z0_ohm" ) )
@@ -1084,7 +1156,7 @@ void RegisterRulesEditTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
                           { "epsilon_r", g.epsilonR },
                           { "copper_thickness_mm", g.thicknessMm } };
 
-             if( g.differential )
+             if( g.differential || g.cpwg )
                  out["gap_mm"] = g.gapMm;
 
              double width = a.contains( "width_mm" ) ? lengthArg( a, "width_mm" ) : 0;

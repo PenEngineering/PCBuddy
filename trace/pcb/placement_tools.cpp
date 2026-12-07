@@ -117,6 +117,45 @@ BOX2I keepBox( const FOOTPRINT& aFp )
 }
 
 
+/// Board sides, indexed counter-clockwise on screen so a +90 degree footprint turn is +1.
+const char* const SIDE_NAMES[4] = { "right", "up", "left", "down" };
+
+
+/**
+ * The side a connector's plug opening faces, as a SIDE_NAMES index, or -1 when unclear.
+ *
+ * A right-angle connector has its SMD signal pads at the rear and its body reaching forward
+ * to the opening, so the opening is the way from the pads' centroid to the keep-out's centre.
+ * Vertical or symmetric parts, whose pads sit near the centre, return -1.
+ */
+int connectorOpening( const FOOTPRINT& aFp )
+{
+    VECTOR2D sum;
+    int      n = 0;
+
+    for( PAD* pad : aFp.Pads() )
+    {
+        if( pad->GetAttribute() == PAD_ATTRIB::SMD )
+        {
+            sum += VECTOR2D( pad->GetPosition() );
+            ++n;
+        }
+    }
+
+    if( n == 0 )
+        return -1;
+
+    BOX2I    box = keepBox( aFp );
+    VECTOR2D v = VECTOR2D( box.Centre() ) - sum / n;
+
+    // The offset must be a clear share of the body along its axis
+    if( std::abs( v.x ) >= std::abs( v.y ) )
+        return std::abs( v.x ) < 0.2 * box.GetWidth() ? -1 : ( v.x > 0 ? 0 : 2 );
+
+    return std::abs( v.y ) < 0.2 * box.GetHeight() ? -1 : ( v.y < 0 ? 1 : 3 );
+}
+
+
 /// Strict overlap: boxes that only touch do not overlap.
 bool boxesOverlap( const BOX2I& aA, const BOX2I& aB )
 {
@@ -757,11 +796,15 @@ json placementReport( PCB_EDIT_SESSION& aS, const json& aArgs )
             out[aList].push_back( std::move( aEntry ) );
     };
 
-    for( const char* list : { "off_board", "overlapping", "far_decoupling", "connectors_off_edge", "pads_over_tracks" } )
+    for( const char* list : { "off_board", "overlapping", "far_decoupling", "connectors_off_edge",
+                              "connector_facing_inward", "pads_over_tracks" } )
+    {
         out[list] = json::array();
+    }
 
     SHAPE_POLY_SET outline;
     bool           hasOutline = b.GetBoardPolygonOutlines( outline, false ) && outline.OutlineCount() > 0;
+    BOX2I          outlineBox = hasOutline ? outline.BBox() : BOX2I();
 
     auto inside = [&]( const VECTOR2I& aP ) { return outline.Contains( aP ); };
 
@@ -806,6 +849,25 @@ json placementReport( PCB_EDIT_SESSION& aS, const json& aArgs )
 
         if( hasOutline && fp->GetReference().Upper().StartsWith( wxS( "J" ) ) && allInside( box.GetInflated( edgeDist, edgeDist ) ) )
             add( "connectors_off_edge", { { "ref", refOf( *fp ) }, { "at", pointJson( fp->GetPosition() ) } } );
+
+        int opening = hasOutline && fp->GetReference().Upper().StartsWith( wxS( "J" ) ) ? connectorOpening( *fp ) : -1;
+
+        if( opening >= 0 )
+        {
+            // The nearest side of the outline's bounding box is the edge the opening should face
+            VECTOR2I c = box.Centre();
+            int      gaps[4] = { outlineBox.GetRight() - c.x, c.y - outlineBox.GetTop(), c.x - outlineBox.GetLeft(),
+                                 outlineBox.GetBottom() - c.y };
+            int      edge = int( std::min_element( gaps, gaps + 4 ) - gaps );
+
+            if( edge != opening )
+            {
+                EDA_ANGLE turn( 90.0 * ( ( edge - opening + 4 ) % 4 ), DEGREES_T );
+                add( "connector_facing_inward",
+                     { { "ref", refOf( *fp ) }, { "opening", SIDE_NAMES[opening] }, { "edge", SIDE_NAMES[edge] },
+                       { "rotation_deg", ( fp->GetOrientation() + turn ).Normalize().AsDegrees() } } );
+            }
+        }
     }
 
     // A pad on another net's track or via shorts them; one entry per pad and net
@@ -841,7 +903,7 @@ json placementReport( PCB_EDIT_SESSION& aS, const json& aArgs )
     }
 
     if( !hasOutline )
-        out["note"] = "no closed board outline: off_board and connectors_off_edge were not checked";
+        out["note"] = "no closed board outline: off_board, connectors_off_edge and connector_facing_inward were not checked";
 
     out["cap_distance_mm"] = mmOf( capDist );
     return out;
@@ -920,7 +982,9 @@ void RegisterPlacementTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
          "Placement problems: footprints off or partly off the board outline, footprints whose keep-outs (courtyards) "
          "overlap on the same side, decoupling caps farther than cap_distance_mm (default the PWR-020 warn distance, "
          "pad centre to nearest IC pin on the net) and J connectors more than edge_distance_mm (default 1) from the "
-         "board edge, and pads_over_tracks: pads that touch a track or via of another net on their layer (a short). "
+         "board edge, connector_facing_inward: right-angle J connectors whose plug opening (the side away from their "
+         "SMD pads) does not face the nearest board edge, with the rotation_deg that turns it outward, "
+         "and pads_over_tracks: pads that touch a track or via of another net on their layer (a short). "
          "Run it before routing. Each list holds at most 100 entries.",
          R"({"type":"object","properties":{"cap_distance_mm":{"type":"number"},"edge_distance_mm":{"type":"number"}}})",
          false, [&aS]( const json& a ) { return placementReport( aS, a ); } );

@@ -30,6 +30,8 @@
 class BOARD;
 class FOOTPRINT;
 class NETINFO_ITEM;
+class PAD;
+class PCB_TRACK;
 
 
 /**
@@ -64,5 +66,17 @@ struct DEFAULTS
  * RF and USB nets (HS-028).
  */
 DEFAULTS DefaultsFor( const BOARD& aBoard, const NETINFO_ITEM& aNet, PCB_LAYER_ID aLayer );
+
+/// Within this reach (1 mm) of a pad of its net, a track may narrow to that pad's StubWidth.
+constexpr int STUB_REACH = 1000000;
+
+/// The widest track that joins aPad without reading as a bar of pad width: half the pad's narrow side.
+int StubWidth( const PAD& aPad );
+
+/**
+ * The narrowest StubWidth among the pads of aTrack's net within STUB_REACH of it, or INT_MAX: a
+ * width rule asks no more than this of a stub into a small pad.
+ */
+int StubWidthNear( const BOARD& aBoard, const PCB_TRACK& aTrack );
 
 #endif

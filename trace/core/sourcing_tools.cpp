@@ -251,7 +251,7 @@ std::string CurlHttpGet( const std::string& aUrl )
     KICAD_CURL_EASY easy;
 
     easy.SetURL( aUrl );
-    easy.SetUserAgent( "Trace" );
+    easy.SetUserAgent( "PCBuddy" );
     easy.SetFollowRedirects( true );
     easy.SetTimeout( 15 );
 

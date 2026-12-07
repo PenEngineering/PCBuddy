@@ -28,7 +28,7 @@ class TOOL_REGISTRY;
 
 /**
  * Register the symbol library tools as TOOL_DOMAIN::SCH tools: search_symbols, symbol_pins, create_symbol
- * and replace_symbol.  New symbols go into <project>/trace.kicad_sym, registered as library "trace" in the
+ * and replace_symbol.  New symbols go into <project>/PCBuddy.kicad_sym, registered as library "PCBuddy" in the
  * project symbol library table.  aSession must outlive aTools.
  */
 void RegisterSchLibraryTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aSession );

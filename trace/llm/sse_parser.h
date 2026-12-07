@@ -31,7 +31,7 @@
 struct LLM_EVENTS
 {
     std::function<void( const std::string& )>    onText;     ///< Text delta
-    std::function<void( size_t )>                onThinking; ///< Thinking chars so far in the block
+    std::function<void( const std::string& )>    onThinking; ///< The thinking block so far
     std::function<void( const nlohmann::json& )> onDone;     ///< Complete message, once
 };
 
@@ -109,7 +109,6 @@ private:
             m_message = ev["message"];
             m_message["content"] = nlohmann::json::array();
             m_partialJson.clear();
-            m_thinkingChars.clear();
         }
         else if( type == "content_block_start" )
         {
@@ -121,7 +120,6 @@ private:
 
             content[idx] = ev["content_block"];
             m_partialJson[idx].clear();
-            m_thinkingChars[idx] = 0;
         }
         else if( type == "content_block_delta" )
         {
@@ -185,10 +183,9 @@ private:
         {
             const std::string text = aDelta.value( "thinking", "" );
             block["thinking"] = block.value( "thinking", "" ) + text;
-            m_thinkingChars[aIdx] += text.size();
 
             if( m_events.onThinking )
-                m_events.onThinking( m_thinkingChars[aIdx] );
+                m_events.onThinking( block["thinking"].get_ref<const std::string&>() );
         }
         else if( kind == "signature_delta" )
         {
@@ -205,7 +202,6 @@ private:
     std::string                 m_data;
     nlohmann::json              m_message = nlohmann::json::object();
     std::map<size_t, std::string> m_partialJson;
-    std::map<size_t, size_t>    m_thinkingChars;
     bool                        m_failed = false;
     std::string                 m_error;
 };

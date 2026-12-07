@@ -474,6 +474,10 @@ json labelBusPins( SCH_EDIT_SESSION& aS, const json& aArgs )
                                        : new SCH_LABEL( pin->GetPosition(), members[i] );
 
         TraceOrientLabel( *label, *pin );
+
+        if( std::vector<VECTOR2I> stub = TraceLabelStub( *label, *pin, sheet.LastScreen() ); !stub.empty() )
+            TraceAddWires( aS, sheet.LastScreen(), stub );
+
         place( aS, label, sheet.LastScreen(), members[i] );
         out.push_back( { { "pin", pins[i] }, { "net", utf8( members[i] ) } } );
     }
@@ -528,6 +532,117 @@ json TraceAddWires( SCH_EDIT_SESSION& aS, SCH_SCREEN* aScreen, const std::vector
         place( aS, new SCH_JUNCTION( at ), aScreen, wxS( "junction" ) );
 
     return ids;
+}
+
+
+bool TraceAreaFree( SCH_SCREEN* aScreen, const BOX2I& aBox, const SCH_ITEM* aSkip )
+{
+    BOX2I box = aBox;
+    box.Normalize().Inflate( -schIUScale.mmToIU( 0.1 ) );
+
+    for( SCH_ITEM* item : aScreen->Items().Overlapping( box ) )
+    {
+        if( item == aSkip )
+            continue;
+
+        if( item->Type() == SCH_SYMBOL_T )
+        {
+            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
+
+            if( symbol->GetBodyAndPinsBoundingBox().Intersects( box ) )
+                return false;
+
+            for( const SCH_FIELD& field : symbol->GetFields() )
+            {
+                if( field.IsVisible() && !field.GetText().IsEmpty() && field.GetBoundingBox().Intersects( box ) )
+                    return false;
+            }
+        }
+        else if( item->IsType( { SCH_LABEL_T, SCH_GLOBAL_LABEL_T, SCH_HIER_LABEL_T } )
+                 && item->GetBoundingBox().Intersects( box ) )
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+bool TraceSettleSymbol( SCH_SYMBOL& aSymbol, SCH_SCREEN* aScreen, bool aMayMove )
+{
+    const int step = schIUScale.MilsToIU( 100 );
+    VECTOR2I  start = aSymbol.GetPosition();
+    bool      moved = false;
+
+    // Fields included, as autoplace puts them at this spot
+    auto isFree = [&]()
+    {
+        aSymbol.AutoplaceFields( aScreen, AUTOPLACE_MANUAL );
+
+        BOX2I box = aSymbol.GetBodyAndPinsBoundingBox().Inflate( step );
+        return TraceAreaFree( aScreen, box.Merge( aSymbol.GetBoundingBox() ), &aSymbol );
+    };
+
+    if( aMayMove && !isFree() )
+    {
+        for( int r = 1; r <= 30 && !moved; ++r )
+        {
+            std::vector<VECTOR2I> ring;
+
+            for( int dx = -r; dx <= r; ++dx )
+            {
+                for( int dy = -r; dy <= r; ++dy )
+                {
+                    if( std::max( std::abs( dx ), std::abs( dy ) ) == r )
+                        ring.emplace_back( dx, dy );
+                }
+            }
+
+            std::stable_sort( ring.begin(), ring.end(),
+                              []( const VECTOR2I& aA, const VECTOR2I& aB )
+                              { return aA.SquaredEuclideanNorm() < aB.SquaredEuclideanNorm(); } );
+
+            for( const VECTOR2I& d : ring )
+            {
+                aSymbol.SetPosition( start + d * step );
+
+                if( isFree() )
+                {
+                    moved = true;
+                    break;
+                }
+            }
+        }
+
+        if( !moved )
+            aSymbol.SetPosition( start );
+    }
+
+    aSymbol.AutoplaceFields( aScreen, AUTOPLACE_MANUAL );
+    return moved;
+}
+
+
+std::vector<VECTOR2I> TraceLabelStub( SCH_LABEL_BASE& aLabel, const SCH_PIN& aPin, SCH_SCREEN* aScreen )
+{
+    const int step = schIUScale.MilsToIU( 100 );
+    VECTOR2I  at = aPin.GetPosition();
+    VECTOR2I  out = TracePinOutward( aPin );
+
+    for( int k = 0; k <= 12; ++k ) // up to 30 mm out: past a long label running the same way
+    {
+        aLabel.SetPosition( at + out * ( step * k ) );
+
+        if( TraceAreaFree( aScreen, aLabel.GetBoundingBox(), aPin.GetParentSymbol() ) )
+            return k ? std::vector<VECTOR2I>{ at, aLabel.GetPosition() } : std::vector<VECTOR2I>();
+
+        if( out == VECTOR2I() )
+            break;
+    }
+
+    aLabel.SetPosition( at );
+    return {};
 }
 
 

@@ -132,6 +132,10 @@ inline std::vector<std::pair<std::string, std::string>> Replay( const nlohmann::
 
         const bool user = message.value( "role", "" ) == "user";
         int        userEntry = -1; // this message's entry in shown, which a picture is added to
+        bool       notes = false;  // text beside tool results is Trace's own (feedback during a run)
+
+        for( const nlohmann::json& block : message["content"] )
+            notes |= user && block.is_object() && block.value( "type", "" ) == "tool_result";
 
         for( const nlohmann::json& block : message["content"] )
         {
@@ -155,6 +159,10 @@ inline std::vector<std::pair<std::string, std::string>> Replay( const nlohmann::
             }
             else if( type == "text" && block.contains( "text" ) && block["text"].is_string() )
             {
+                // Nor is the mode note sent with each message
+                if( user && ( notes || block["text"].get_ref<const std::string&>().rfind( "[Mode: ", 0 ) == 0 ) )
+                    continue;
+
                 std::string text = block["text"].get<std::string>();
                 size_t      cut = user ? text.find( SELECTION_MARKER ) : std::string::npos;
 
@@ -167,6 +175,39 @@ inline std::vector<std::pair<std::string, std::string>> Replay( const nlohmann::
     }
 
     return shown;
+}
+
+
+/// The mode the last message was sent in, from its mode note: 0 Plan, 1 Manual, 2 Auto, or -1 when none has one.
+inline int LastMode( const nlohmann::json& aMessages )
+{
+    if( !aMessages.is_array() )
+        return -1;
+
+    for( auto message = aMessages.rbegin(); message != aMessages.rend(); ++message )
+    {
+        if( !message->is_object() || message->value( "role", "" ) != "user" || !message->contains( "content" )
+            || !( *message )["content"].is_array() )
+            continue;
+
+        for( const nlohmann::json& block : ( *message )["content"] )
+        {
+            if( !block.is_object() || !block.contains( "text" ) || !block["text"].is_string() )
+                continue;
+
+            const std::string& text = block["text"].get_ref<const std::string&>();
+
+            for( int mode = 0; mode < 3; ++mode )
+            {
+                static const char* names[] = { "[Mode: Plan", "[Mode: Manual", "[Mode: Auto" };
+
+                if( text.rfind( names[mode], 0 ) == 0 )
+                    return mode;
+            }
+        }
+    }
+
+    return -1;
 }
 
 

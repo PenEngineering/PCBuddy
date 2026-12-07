@@ -25,6 +25,8 @@
 #include <trace/pcb/review_tools.h>
 #include <trace/pcb/routing_tools.h>
 
+#include <pcb_shape.h>
+
 using json = nlohmann::json;
 
 
@@ -55,7 +57,7 @@ struct PLACEMENT_FIXTURE : RULES_FIXTURE
         m_session.push = [this]()
         {
             if( m_commit )
-                m_commit->Push( wxS( "Trace test" ), SKIP_UNDO );
+                m_commit->Push( wxS( "PCBuddy test" ), SKIP_UNDO );
 
             m_commit.reset();
         };
@@ -305,6 +307,55 @@ BOOST_AUTO_TEST_CASE( PlacementReportFlagsProblems )
 }
 
 
+BOOST_AUTO_TEST_CASE( PlacementReportFlagsConnectorFacingInward )
+{
+    // A 40x20 mm board with a right-angle connector near its left edge: signal pads at the
+    // rear (+x), body reaching forward (-x), so the plug opening faces left, out of the board
+    noOutline();
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( VECTOR2I( mm( PX ), mm( PY ) ) );
+    edge->SetEnd( VECTOR2I( mm( PX + 40 ), mm( PY + 20 ) ) );
+    m_board->Add( edge );
+
+    NETINFO_ITEM* a = newNet( wxS( "FACE_A" ) );
+    NETINFO_ITEM* b = newNet( wxS( "FACE_B" ) );
+    FOOTPRINT*    j = addPart( wxS( "J97" ), wxS( "USB" ), VECTOR2I( mm( PX + 4 ), mm( PY + 10 ) ),
+                               { { "1", a, "passive", { mm( 2.5 ), mm( -1 ) } },
+                                 { "2", b, "passive", { mm( 2.5 ), mm( 1 ) } } } );
+
+    PCB_SHAPE* body = new PCB_SHAPE( j, SHAPE_T::RECTANGLE );
+    body->SetLayer( F_Fab );
+    body->SetStart( j->GetPosition() + VECTOR2I( mm( -4 ), mm( -4 ) ) );
+    body->SetEnd( j->GetPosition() + VECTOR2I( mm( 3 ), mm( 4 ) ) );
+    j->Add( body );
+
+    auto entry = [&]() -> json
+    {
+        json r = call( "placement_report", json::object() );
+
+        for( const json& e : r["connector_facing_inward"] )
+        {
+            if( e["ref"] == "J97" )
+                return e;
+        }
+
+        return nullptr;
+    };
+
+    BOOST_CHECK( entry().is_null() );
+
+    // Turned round, the opening faces into the board; a half turn fixes it
+    j->SetOrientationDegrees( 180 );
+    json e = entry();
+    BOOST_REQUIRE( !e.is_null() );
+    BOOST_CHECK_EQUAL( e["opening"], "right" );
+    BOOST_CHECK_EQUAL( e["edge"], "left" );
+    BOOST_CHECK_CLOSE( e["rotation_deg"].get<double>(), 0.0, 1e-6 );
+}
+
+
 BOOST_AUTO_TEST_CASE( MoveRefusesOverlapUnlessAllowed )
 {
     noOutline();
@@ -335,6 +386,27 @@ BOOST_AUTO_TEST_CASE( MoveRefusesOverlapUnlessAllowed )
         found |= e["refs"] == json::array( { "R90", "R91" } ) || e["refs"] == json::array( { "R91", "R90" } );
 
     BOOST_CHECK( found );
+}
+
+
+BOOST_AUTO_TEST_CASE( MovesInOneCallAreCheckedTogether )
+{
+    noOutline();
+    std::vector<FOOTPRINT*> fps = stack();
+
+    call( "move_footprint", { { "ref", "R90" }, { "x_mm", PX + 60 }, { "y_mm", PY } } );
+    call( "move_footprint", { { "ref", "R91" }, { "x_mm", PX + 70 }, { "y_mm", PY } } );
+
+    // Swapping the two one by one is refused; together each lands where the other left
+    json swap = { { "moves", { { { "ref", "R90" }, { "x_mm", PX + 70 }, { "y_mm", PY } },
+                               { { "ref", "R91" }, { "x_mm", PX + 60 }, { "y_mm", PY } } } } };
+
+    refusal( "move_footprint", swap["moves"][0] );
+    json r = call( "move_footprint", swap );
+
+    BOOST_CHECK_EQUAL( r["moved"].size(), 2u );
+    BOOST_CHECK_EQUAL( fps[0]->GetPosition(), VECTOR2I( mm( PX + 70 ), mm( PY ) ) );
+    BOOST_CHECK_EQUAL( fps[1]->GetPosition(), VECTOR2I( mm( PX + 60 ), mm( PY ) ) );
 }
 
 

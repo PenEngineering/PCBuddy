@@ -26,9 +26,11 @@
 #include <netclass.h>
 #include <netinfo.h>
 #include <pad.h>
+#include <pcb_track.h>
 #include <project/net_settings.h>
 
 #include <algorithm>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -330,4 +332,34 @@ DEFAULTS DefaultsFor( const BOARD& aBoard, const NETINFO_ITEM& aNet, PCB_LAYER_I
 
     d.arcCorners = role == NET_ROLE::RF || role == NET_ROLE::USB;
     return d;
+}
+
+
+int StubWidth( const PAD& aPad )
+{
+    VECTOR2I size = aPad.GetSize( aPad.GetPrincipalLayer() );
+    return std::min( size.x, size.y ) / 2;
+}
+
+
+int StubWidthNear( const BOARD& aBoard, const PCB_TRACK& aTrack )
+{
+    int  out = std::numeric_limits<int>::max();
+    SEG  seg( aTrack.GetStart(), aTrack.GetEnd() );
+
+    for( const FOOTPRINT* fp : aBoard.Footprints() )
+    {
+        for( const PAD* pad : fp->Pads() )
+        {
+            if( pad->GetNetCode() != aTrack.GetNetCode() || !pad->IsOnLayer( aTrack.GetLayer() ) )
+                continue;
+
+            VECTOR2I size = pad->GetSize( pad->GetPrincipalLayer() );
+
+            if( seg.Distance( pad->GetPosition() ) <= STUB_REACH + std::max( size.x, size.y ) / 2 )
+                out = std::min( out, StubWidth( *pad ) );
+        }
+    }
+
+    return out;
 }

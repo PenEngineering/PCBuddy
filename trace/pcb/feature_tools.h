@@ -27,7 +27,8 @@ class TOOL_REGISTRY;
 
 /**
  * Register board feature and measurement tools as TOOL_DOMAIN::PCB tools: add_mounting_hole,
- * edit_mounting_hole, delete_mounting_hole, add_cutout, via_stitch, net_length and diff_pair_skew.
+ * edit_mounting_hole, delete_mounting_hole, add_cutout, via_stitch, via_fence, net_length,
+ * diff_pair_skew and add_printed_antenna.
  * Lengths are mm.  aSession must outlive aTools.  There is no automatic length tuning.
  */
 void RegisterFeatureTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aSession );

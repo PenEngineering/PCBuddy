@@ -146,7 +146,7 @@ std::string CurlHttpPost( const std::string& aUrl, const std::string& aBody, con
     KICAD_CURL_EASY easy;
 
     easy.SetURL( aUrl );
-    easy.SetUserAgent( "Trace" );
+    easy.SetUserAgent( "PCBuddy" );
     easy.SetTimeout( 20 );
 
     for( const auto& [name, value] : aHeaders )

@@ -33,15 +33,19 @@ const char* const   CUT_OFF_NOTE =
         "Your last reply hit the output limit and was cut off; no tool call in it was run. Continue from "
         "there in smaller steps: fewer items per tool call, and keep thinking and text short.";
 const std::chrono::seconds TOOL_TIMEOUT( 120 );
+const int MAX_FINISH_CHECKS = 2; ///< Times one run sends finish-check findings back before it lets the turn end
 
 const size_t KEPT_IMAGES = 2;       ///< Pictures sent with a request; older ones become a line of text
 const size_t RECENT_MESSAGES = 6;   ///< Last messages always sent whole: never cut or summarized
+const size_t CUT_STEP = 10;         ///< Old tool results are cut this many messages at a time
 const size_t RESULT_HEAD_CHARS = 400;
+const size_t RESULT_MAX_CHARS = 8192; ///< A longer tool result keeps only its head and tail
+const size_t RESULT_KEEP_HEAD = 4096;
+const size_t RESULT_KEEP_TAIL = 1024;
 const long   IMAGE_TOKENS = 1600;   ///< About what a board render costs, whatever its base64 length
 const long   DEFAULT_WINDOW = 128000;
-const long   WORKING_WINDOW_CAP = 150000; ///< Larger backend windows are treated as this, to bound the history
-const double TRUNCATE_SHARE = 0.6;  ///< Old tool results are cut to their head above this share of the window
-const double SUMMARIZE_SHARE = 0.75; ///< Old messages are summarized above this share
+const double TRUNCATE_SHARE = 0.8;  ///< Old tool results are cut to their head above this share of the compact point
+const double SUMMARIZE_SHARE = 0.75; ///< Old messages are summarized above this share of the window at most
 const int    SUMMARY_MAX_TOKENS = 4000;
 
 const char* IMAGE_OMITTED = "[image from earlier, omitted]";
@@ -115,10 +119,14 @@ void cutToHead( std::string& aText )
 }
 
 
-/// Cut the tool results of all but the last RECENT_MESSAGES messages to their first characters.
+/// Cut the tool results of the older messages to their first characters, leaving at least the last
+/// RECENT_MESSAGES whole.  The cut edge moves in steps of CUT_STEP messages, so the cut part stays the
+/// same from one request to the next and the backend's prefix cache holds across it.
 void truncateOldResults( nlohmann::json& aMessages )
 {
-    for( size_t i = 0; i + RECENT_MESSAGES < aMessages.size(); i++ )
+    size_t older = aMessages.size() > RECENT_MESSAGES ? aMessages.size() - RECENT_MESSAGES : 0;
+
+    for( size_t i = 0; i < older / CUT_STEP * CUT_STEP; i++ )
     {
         if( !aMessages[i]["content"].is_array() )
             continue;
@@ -153,6 +161,48 @@ void truncateOldResults( nlohmann::json& aMessages )
 }
 
 
+/// Drop the thinking of replies before the newest user text: only the open tool loop needs it back.
+void stripOldThinking( nlohmann::json& aMessages )
+{
+    size_t turn = aMessages.size();
+
+    while( turn-- > 0 )
+    {
+        const nlohmann::json& content = aMessages[turn]["content"];
+
+        if( aMessages[turn].value( "role", "" ) == "user"
+            && ( content.is_string()
+                 || std::any_of( content.begin(), content.end(),
+                                 []( const nlohmann::json& b ) { return b.value( "type", "" ) == "text"; } ) ) )
+        {
+            break;
+        }
+    }
+
+    for( size_t i = 0; i < turn && turn < aMessages.size(); i++ )
+    {
+        nlohmann::json& content = aMessages[i]["content"];
+
+        if( aMessages[i].value( "role", "" ) != "assistant" || !content.is_array() )
+            continue;
+
+        nlohmann::json kept = nlohmann::json::array();
+
+        for( const nlohmann::json& block : content )
+        {
+            std::string type = block.value( "type", "" );
+
+            if( type != "thinking" && type != "redacted_thinking" )
+                kept.push_back( block );
+        }
+
+        // A reply cut off while thinking has nothing else, and an empty one is refused
+        if( !kept.empty() )
+            content = std::move( kept );
+    }
+}
+
+
 /// Put a cache breakpoint on the last block of \a aMessage.
 void markForCache( nlohmann::json& aMessage )
 {
@@ -177,7 +227,9 @@ void markHistoryForCache( nlohmann::json& aMessages )
 
     markForCache( aMessages.back() );
 
-    for( size_t i = aMessages.size() > RECENT_MESSAGES ? aMessages.size() - RECENT_MESSAGES : 0; i-- > 0; )
+    size_t older = aMessages.size() > RECENT_MESSAGES ? aMessages.size() - RECENT_MESSAGES : 0;
+
+    for( size_t i = older / CUT_STEP * CUT_STEP; i-- > 0; )
     {
         if( aMessages[i].value( "role", "" ) == "user" )
         {
@@ -207,10 +259,31 @@ long estimateTokens( nlohmann::json aRequest )
 }
 
 
+/// The last non-blank line of \a aText, at most its final 100 bytes (on a UTF-8 boundary), for the status line.
+std::string lastLine( const std::string& aText )
+{
+    size_t end = aText.find_last_not_of( " \t\r\n" );
+
+    if( end == std::string::npos )
+        return std::string();
+
+    size_t nl = aText.rfind( '\n', end );
+    size_t start = nl == std::string::npos ? 0 : nl + 1;
+
+    if( end + 1 - start > 100 )
+        start = end + 1 - 100;
+
+    while( start <= end && ( static_cast<unsigned char>( aText[start] ) & 0xC0 ) == 0x80 )
+        start++;
+
+    return aText.substr( start, end + 1 - start );
+}
+
+
 long contextWindow( LLM_BACKEND& aBackend )
 {
     long window = aBackend.ContextWindow();
-    return std::min( window > 0 ? window : DEFAULT_WINDOW, WORKING_WINDOW_CAP );
+    return window > 0 ? window : DEFAULT_WINDOW;
 }
 
 
@@ -338,11 +411,18 @@ void AGENT::rollbackTo( size_t aSize )
 }
 
 
+long AGENT::compactPoint() const
+{
+    long most = static_cast<long>( SUMMARIZE_SHARE * contextWindow( m_backend ) );
+    return m_autoCompact > 0 ? std::min<long>( m_autoCompact, most ) : most;
+}
+
+
 nlohmann::json AGENT::buildRequest( AGENT_MODE aMode, size_t* aDropped ) const
 {
     bool summarized = false;
 
-    nlohmann::json tools = m_tools.Specs( aMode );
+    nlohmann::json tools = m_tools.Specs();
 
     if( !tools.empty() )
         tools.back()["cache_control"] = { { "type", "ephemeral" } };
@@ -379,8 +459,9 @@ nlohmann::json AGENT::buildRequest( AGENT_MODE aMode, size_t* aDropped ) const
     }
 
     stripOldImages( request["messages"] );
+    stripOldThinking( request["messages"] );
 
-    if( estimateTokens( request ) > TRUNCATE_SHARE * window )
+    if( estimateTokens( request ) > TRUNCATE_SHARE * compactPoint() )
         truncateOldResults( request["messages"] );
 
     // Never more than the working window, which is far under any real model's
@@ -401,7 +482,7 @@ void AGENT::compact( AGENT_MODE aMode )
     size_t         dropped = 0;
     nlohmann::json request = buildRequest( aMode, &dropped );
 
-    if( estimateTokens( request ) <= SUMMARIZE_SHARE * contextWindow( m_backend ) )
+    if( !m_forceCompact.exchange( false ) && ( m_autoCompact == 0 || estimateTokens( request ) <= compactPoint() ) )
         return;
 
     size_t from;
@@ -446,12 +527,13 @@ void AGENT::compact( AGENT_MODE aMode )
 
     request["messages"] = std::move( older );
     request["max_tokens"] = SUMMARY_MAX_TOKENS;
+    request["thinking"] = { { "type", "disabled" } }; // only its text is kept
 
     std::string summary;
     std::string error;
     LLM_EVENTS  events;
     events.onText = []( const std::string& ) {};
-    events.onThinking = []( size_t ) {};
+    events.onThinking = []( const std::string& ) {};
     events.onDone = [&]( const nlohmann::json& aMsg )
     {
         for( const nlohmann::json& block : aMsg.value( "content", nlohmann::json::array() ) )
@@ -541,6 +623,9 @@ nlohmann::json AGENT::runTool( const nlohmann::json& aCall, AGENT_MODE aMode )
 
             content = value.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
             ok = true;
+
+            if( tool->edits )
+                m_edited.insert( tool->domain );
         }
         catch( const std::exception& e )
         {
@@ -552,6 +637,15 @@ nlohmann::json AGENT::runTool( const nlohmann::json& aCall, AGENT_MODE aMode )
             { "name", name },
             { "ok", ok },
             { "summary", ok ? summarize( nlohmann::json::parse( content ) ) : content } } );
+
+    // Cut once, here: the history then never changes under the backend's prefix cache
+    if( content.size() > RESULT_MAX_CHARS )
+    {
+        size_t cut = content.size() - RESULT_KEEP_HEAD - RESULT_KEEP_TAIL;
+
+        content = content.substr( 0, RESULT_KEEP_HEAD ) + "\n... [" + std::to_string( cut )
+                  + " characters cut; ask for less] ...\n" + content.substr( content.size() - RESULT_KEEP_TAIL );
+    }
 
     nlohmann::json result = { { "type", "tool_result" },
                               { "tool_use_id", aCall["id"] },
@@ -597,9 +691,48 @@ void AGENT::Run( const std::string& aUserText, AGENT_MODE aMode, const std::vect
 }
 
 
+std::string AGENT::finishFindings()
+{
+    std::set<TOOL_DOMAIN> edited;
+    std::string           out;
+
+    edited.swap( m_edited );
+
+    for( TOOL_DOMAIN domain : edited )
+    {
+        for( const TRACE_TOOL& check : m_tools.FinishChecks( domain ) )
+        {
+            try
+            {
+                nlohmann::json r = m_dispatcher.RunFor(
+                        domain, [&]() { return check.run( nlohmann::json::object() ); }, TOOL_TIMEOUT );
+
+                if( r.is_object() && !r.value( "clean", true ) )
+                {
+                    out += "[automatic check] " + check.name + " after your edits: "
+                           + r.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace ) + "\n";
+                }
+            }
+            catch( const std::exception& )
+            {
+                // A check that cannot run must not keep the turn from ending
+            }
+        }
+    }
+
+    if( !out.empty() )
+        out += "Fix every finding above, then finish.";
+
+    return out;
+}
+
+
 void AGENT::runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::vector<AGENT_IMAGE>& aImages )
 {
     m_cancel = false;
+    m_edited.clear();
+
+    int finishRounds = 0;
 
     size_t consistent;
 
@@ -616,6 +749,13 @@ void AGENT::runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::
                                            { "media_type", image.mediaType },
                                            { "data", image.data } } } } );
     }
+
+    // Every mode is offered the same tools, so the cached prefix survives a mode switch; the mode is
+    // told here instead, and runTool refuses edits in Plan
+    static const char* modeNotes[] = { "[Mode: Plan. Read and answer only; tools that edit are refused.]",
+                                       "[Mode: Manual. Your edits wait for the user to keep or undo them.]",
+                                       "[Mode: Auto. Your edits apply at once.]" };
+    content.push_back( { { "type", "text" }, { "text", modeNotes[static_cast<int>( aMode )] } } );
 
     {
         std::lock_guard<std::mutex> lock( m_mutex );
@@ -640,15 +780,17 @@ void AGENT::runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::
         {
             emit( { { "type", "text" }, { "delta", aText } } );
         };
-        events.onThinking = [&]( size_t aChars )
+        events.onThinking = [&]( const std::string& aText )
         {
-            if( aChars < lastThinkingEmit )
+            size_t chars = aText.size();
+
+            if( chars < lastThinkingEmit )
                 lastThinkingEmit = 0; // a new thinking block
 
-            if( aChars - lastThinkingEmit >= THINKING_STEP_CHARS )
+            if( chars - lastThinkingEmit >= THINKING_STEP_CHARS )
             {
-                lastThinkingEmit = aChars;
-                emit( { { "type", "thinking" }, { "tokens", aChars / 3 } } );
+                lastThinkingEmit = chars;
+                emit( { { "type", "thinking" }, { "tokens", chars / 3 }, { "line", lastLine( aText ) } } );
             }
         };
         events.onDone = [&]( const nlohmann::json& aMsg ) { finalMessage = aMsg; };
@@ -733,10 +875,27 @@ void AGENT::runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::
         // After every model call, against the window the history is held to
         emit( { { "type", "usage" },
                 { "usage", finalMessage.value( "usage", nlohmann::json::object() ) },
-                { "window", contextWindow( m_backend ) } } );
+                { "window", contextWindow( m_backend ) },
+                { "compact_at", m_autoCompact > 0 ? compactPoint() : 0 } } );
 
         if( stop != "tool_use" )
         {
+            if( finishRounds < MAX_FINISH_CHECKS && !m_cancel )
+            {
+                if( std::string findings = finishFindings(); !findings.empty() )
+                {
+                    ++finishRounds;
+                    emit( { { "type", "notice" }, { "text", "The layout check found problems; fixing them" } } );
+
+                    std::lock_guard<std::mutex> lock( m_mutex );
+                    m_messages.push_back( { { "role", "user" },
+                                            { "content", nlohmann::json::array( { { { "type", "text" },
+                                                                                     { "text", findings } } } ) } } );
+                    safeSize = m_messages.size();
+                    continue;
+                }
+            }
+
             emit( { { "type", "done" },
                     { "usage", finalMessage.value( "usage", nlohmann::json::object() ) },
                     { "window", m_backend.ContextWindow() } } );
@@ -758,6 +917,12 @@ void AGENT::runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::
             }
 
             results.push_back( runTool( block, aMode ) );
+        }
+
+        if( m_feedbackSource )
+        {
+            if( std::string note = m_feedbackSource(); !note.empty() )
+                results.push_back( { { "type", "text" }, { "text", note } } );
         }
 
         {

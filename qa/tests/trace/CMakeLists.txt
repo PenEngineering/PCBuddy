@@ -42,6 +42,8 @@ add_executable( qa_trace
     test_zone_tools.cpp
     test_pcb_review.cpp
     test_routing_acceptance.cpp
+    test_routing_lab.cpp
+    test_agent_lab.cpp
     test_trace_session.cpp
     test_mentions.cpp
     test_mcp_client.cpp
@@ -103,6 +105,7 @@ add_executable( qa_trace_sch
     test_sch_edit_tools.cpp
     test_sch_structure_tools.cpp
     test_sch_library_tools.cpp
+    test_agent_lab_sch.cpp
     test_sourcing_tools.cpp
 )
 

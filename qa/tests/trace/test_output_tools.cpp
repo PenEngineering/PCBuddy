@@ -98,21 +98,12 @@ bool hasSuffix( const json& aResult, const std::string& aSuffix )
 
 BOOST_AUTO_TEST_SUITE( TraceOutputTools )
 
-BOOST_FIXTURE_TEST_CASE( NotOfferedInPlanMode, OUTPUT_TOOLS_FIXTURE )
+BOOST_FIXTURE_TEST_CASE( MarkedAsEdits, OUTPUT_TOOLS_FIXTURE )
 {
-    // Writing fab files is a side effect; Plan mode makes none
-    json specs = m_tools.Specs( AGENT_MODE::PLAN );
-    std::set<std::string> names;
-
-    for( const json& spec : specs )
-        names.insert( spec["name"] );
-
+    // Writing fab files is a side effect, which Plan mode refuses
     for( const char* name : { "export_gerbers", "export_drill", "export_position_file", "export_bom", "export_step",
                               "export_fab_zip" } )
-    {
-        BOOST_CHECK_MESSAGE( !names.count( name ), name );
-        BOOST_CHECK( m_tools.Find( name )->edits );
-    }
+        BOOST_CHECK_MESSAGE( m_tools.Find( name )->edits, name );
 }
 
 

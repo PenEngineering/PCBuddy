@@ -634,13 +634,15 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
          "via first, complete (default) routes what is unconnected, improve also reroutes existing copper. "
          "Unlocked copper of nets not in keep may be ripped up and rerouted; differential pairs are skipped "
          "(route them with route_diff_pair). Nets with a copper zone are left to the pour, never tracked "
-         "(listed in plane_nets; fill zones after). Power and short nets go first; congestion is negotiated, then nets "
+         "(listed in plane_nets; fill zones after). A filled zone never blocks routing, so never delete a pour to "
+         "route; to route before a pour exists, name its nets in plane_nets. Power and short nets go first; congestion is negotiated, then nets "
          "are rerouted while that cuts unrouted connections, vias and length, for up to time_s (default 60). "
          "The best result is committed even when incomplete. Returns completion_pct, unrouted_count, unrouted "
          "(first 10, with reasons), vias, length_mm, time_s, skipped_pairs, plane_nets.",
          R"({"type":"object","properties":{
             "mode":{"type":"string","enum":["from_scratch","complete","improve"]},
             "keep":{"type":"array","items":{"type":"string"},"description":"Nets whose copper is never ripped up"},
+            "plane_nets":{"type":"array","items":{"type":"string"},"description":"Nets left to a pour you will add, routed with no tracks"},
             "time_s":{"type":"number"},
             "arc_corners":{"type":"boolean"}}})",
          true, [&aS]( const json& a ) { return RouteBoard( aS, a ); } );

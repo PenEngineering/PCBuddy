@@ -53,7 +53,7 @@ void SCH_REVIEW::Accept()
 
     std::unique_ptr<COMMIT> commit = m_makeCommit();
     m_proposal->AcceptAll( *commit );
-    commit->Push( wxS( "Trace changes" ) );
+    commit->Push( wxS( "PCBuddy changes" ) );
     m_proposal = nullptr;
 }
 
@@ -68,7 +68,7 @@ void SCH_REVIEW::Reject()
     // The removal is its own edit; it must not release the items it takes out
     m_agentEditing = true;
     m_proposal->RejectAll( *commit );
-    commit->Push( wxS( "Trace reject" ), 0x0001 /* SKIP_UNDO */ );
+    commit->Push( wxS( "PCBuddy reject" ), 0x0001 /* SKIP_UNDO */ );
     m_agentEditing = false;
     m_proposal = nullptr;
 }
@@ -90,7 +90,7 @@ void SCH_REVIEW::Undo( const KIID& aId )
 
     m_agentEditing = true;
     m_proposal->RejectOne( aId, *commit );
-    commit->Push( wxS( "Trace reject" ), 0x0001 /* SKIP_UNDO */ );
+    commit->Push( wxS( "PCBuddy reject" ), 0x0001 /* SKIP_UNDO */ );
     m_agentEditing = false;
 }
 

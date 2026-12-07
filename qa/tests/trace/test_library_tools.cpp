@@ -73,7 +73,7 @@ struct LIBRARY_TOOLS_FIXTURE : AKIRA_BOARD
         std::ofstream( m_dir / "lib.pretty" / "R_C.kicad_mod" ) << footprintText( "R_C", "2", "1" );
         std::ofstream( m_dir / "fp-lib-table" )
                 << "(fp_lib_table\n  (version 7)\n  (lib (name \"" << LIB_NICK << "\")(type \"KiCad\")(uri \""
-                << ( m_dir / "lib.pretty" ).string() << "\")(options \"\")(descr \"Trace test\"))\n)\n";
+                << ( m_dir / "lib.pretty" ).string() << "\")(options \"\")(descr \"PCBuddy test\"))\n)\n";
 
         Pgm().GetLibraryManager().LoadProjectTables( wxString( m_dir.string() ), { LIBRARY_TABLE_TYPE::FOOTPRINT } );
 
@@ -88,7 +88,7 @@ struct LIBRARY_TOOLS_FIXTURE : AKIRA_BOARD
         m_session.push = [this]()
         {
             if( m_commit )
-                m_commit->Push( wxS( "Trace test" ), SKIP_UNDO );
+                m_commit->Push( wxS( "PCBuddy test" ), SKIP_UNDO );
 
             m_commit.reset();
         };

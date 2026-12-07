@@ -264,7 +264,7 @@ void MCP_CLIENT::Start()
 
     request( "initialize", { { "protocolVersion", PROTOCOL_VERSION },
                              { "capabilities", nlohmann::json::object() },
-                             { "clientInfo", { { "name", "trace" }, { "version", "1.0" } } } } );
+                             { "clientInfo", { { "name", "pcbuddy" }, { "version", "1.0" } } } } );
 
     send( { { "jsonrpc", "2.0" }, { "method", "notifications/initialized" } } );
 #endif

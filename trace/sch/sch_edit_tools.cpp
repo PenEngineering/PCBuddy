@@ -372,11 +372,38 @@ bool mandatoryField( const wxString& aName, FIELD_T& aOut )
 
 
 /**
- * The wire from aPin to where aPower (still at the pin, unrotated) should sit so it points its own way,
- * down for ground and up for a supply.  Empty when the pin already faces that way.  A sideways pin gets a
- * 100 mil stub; a pin facing the opposite way goes out 100 mil, then round the left of its part.
+ * True when the straight wire aFrom..aTo touches a pin of aPin's part placed anywhere but aFrom.
  */
-std::vector<VECTOR2I> powerStub( const SCH_PIN& aPin, const SCH_SYMBOL& aPower )
+bool crossesPin( const SCH_PIN& aPin, const VECTOR2I& aFrom, const VECTOR2I& aTo )
+{
+    const SCH_SYMBOL* symbol = dynamic_cast<const SCH_SYMBOL*>( aPin.GetParentSymbol() );
+
+    if( !symbol )
+        return false;
+
+    BOX2I span = BOX2I( aFrom, aTo - aFrom ).Normalize();
+
+    for( const SCH_PIN* pin : symbol->GetPins( nullptr ) )
+    {
+        VECTOR2I p = pin->GetPosition();
+
+        if( p != aFrom && span.Contains( p ) )
+            return true;
+    }
+
+    return false;
+}
+
+
+/**
+ * The wire from aPin to where aPower (still at the pin, unrotated) should sit so it points its own way,
+ * down for ground and up for a supply, and moves aPower there.  Empty when it fits right on the pin.  A
+ * pin facing sideways or the symbol's own way gets a stub of 100 mil steps (up to 1200, outward or, for an
+ * up or down pin, sideways) until the symbol and its text clear everything else on aScreen; a pin facing
+ * the opposite way goes out 100 mil, then
+ * round the left of its part.
+ */
+std::vector<VECTOR2I> powerStub( const SCH_PIN& aPin, SCH_SYMBOL& aPower, SCH_SCREEN* aScreen )
 {
     VECTOR2I at = aPin.GetPosition();
     VECTOR2I out = TracePinOutward( aPin );
@@ -384,20 +411,49 @@ std::vector<VECTOR2I> powerStub( const SCH_PIN& aPin, const SCH_SYMBOL& aPower )
     VECTOR2I want( 0, ( body > 0 ) - ( body < 0 ) );
     int      step = schIUScale.MilsToIU( 100 );
 
-    if( want == VECTOR2I() || out == VECTOR2I() || out == want )
+    if( want == VECTOR2I() || out == VECTOR2I() )
         return {};
-
-    std::vector<VECTOR2I> path = { at, at + out * step };
 
     if( out == -want )
     {
         int grid = schIUScale.MilsToIU( 50 );
         int left = aPin.GetParentSymbol()->GetBoundingBox().GetLeft() - step;
 
+        std::vector<VECTOR2I> path = { at, at + out * step };
         path.push_back( VECTOR2I( (int) std::floor( (double) left / grid ) * grid, path.back().y ) );
+        aPower.SetPosition( path.back() );
+        return path;
     }
 
-    return path;
+    int first = out == want ? 0 : 1;
+
+    // A pin facing up or down can also go sideways, past a neighbour facing it
+    std::vector<VECTOR2I> dirs = { out };
+
+    if( out.x == 0 )
+        dirs.insert( dirs.end(), { VECTOR2I( 1, 0 ), VECTOR2I( -1, 0 ) } );
+
+    for( int k = first; k <= 12; ++k )
+    {
+        for( const VECTOR2I& dir : dirs )
+        {
+            if( k == 0 && dir != out )
+                continue;
+
+            aPower.SetPosition( at + dir * ( step * k ) );
+            aPower.AutoplaceFields( aScreen, AUTOPLACE_MANUAL );
+
+            // A sideways stub must not run onto another pin of the same part: that would short the nets
+            if( dir != out && crossesPin( aPin, at, aPower.GetPosition() ) )
+                continue;
+
+            if( TraceAreaFree( aScreen, aPower.GetBoundingBox(), aPin.GetParentSymbol() ) )
+                return k ? std::vector<VECTOR2I>{ at, aPower.GetPosition() } : std::vector<VECTOR2I>();
+        }
+    }
+
+    aPower.SetPosition( at + out * ( step * first ) );
+    return first ? std::vector<VECTOR2I>{ at, aPower.GetPosition() } : std::vector<VECTOR2I>();
 }
 
 
@@ -510,15 +566,22 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              }
 
              VECTOR2I at = a.contains( "x_mm" ) ? pointArg( a, "x_mm", "y_mm" ) : f.symbol->GetPosition();
+             bool     moved = false;
 
              edit( aS, f.symbol, f.sheet.LastScreen(), f.symbol->GetRef( &f.sheet, false ),
                    [&]()
                    {
                        f.symbol->SetOrientation( angle | mirror );
                        f.symbol->SetPosition( at );
+                       moved = TraceSettleSymbol( *f.symbol, f.sheet.LastScreen(), true );
                    } );
 
-             return json{ { "ref", a["ref"] }, { "at", pointJson( f.symbol->GetPosition() ) } };
+             json out = { { "ref", a["ref"] }, { "at", pointJson( f.symbol->GetPosition() ) } };
+
+             if( moved )
+                 out["note"] = "the spot asked for ran into other items, so it went to the nearest free one";
+
+             return out;
          } );
 
     add( aTools, "set_symbol_field",
@@ -776,7 +839,8 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              }
 
              SCH_SYMBOL* symbol = new SCH_SYMBOL( *lib, id, &sheet, 1, 0, at );
-             std::vector<VECTOR2I> path = pin ? powerStub( *pin, *symbol ) : std::vector<VECTOR2I>();
+             std::vector<VECTOR2I> path = pin ? powerStub( *pin, *symbol, sheet.LastScreen() )
+                                                       : std::vector<VECTOR2I>();
              json                  wires = json::array();
 
              if( !path.empty() )
@@ -784,6 +848,9 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
                  wires = TraceAddWires( aS, sheet.LastScreen(), path );
                  symbol->SetPosition( path.back() );
              }
+
+             // At a pin it must stay put to connect
+             bool moved = TraceSettleSymbol( *symbol, sheet.LastScreen(), !pin );
 
              wxString    ref = wxString::Format( wxS( "#PWR%02d" ),
                                                  highestNumbers( *aS.schematic )[wxS( "#PWR" )] + 1 );
@@ -795,6 +862,9 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
 
              if( !wires.empty() )
                  out["wires"] = wires;
+
+             if( moved )
+                 out["at"] = pointJson( symbol->GetPosition() );
 
              return out;
          } );
@@ -821,6 +891,9 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
          [&aS]( const json& a )
          {
              std::optional<VECTOR2I> at;
+
+             if( a.contains( "ref" ) && !a.contains( "pin" ) )
+                 throw TOOL_ERROR( "list_wires: give pin with ref, or neither for all wires" );
 
              if( a.contains( "ref" ) )
                  at = findPin( *aS.schematic, a )->GetPosition();

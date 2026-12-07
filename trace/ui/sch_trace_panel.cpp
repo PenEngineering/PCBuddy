@@ -324,7 +324,7 @@ public:
         m_review->SetAgentEditing( true );
         SCH_COMMIT undo( m_frame );
         m_proposal.RejectAll( undo );
-        undo.Push( wxS( "Trace reject" ), SKIP_UNDO );
+        undo.Push( wxS( "PCBuddy reject" ), SKIP_UNDO );
     }
 
     /// Answer the agent's open question (Allow once or Skip).
@@ -395,7 +395,7 @@ private:
         for( const auto& [item, screen] : m_runRemoved )
             commit.Removed( item, screen );
 
-        commit.Push( wxString::Format( wxS( "Trace run %d" ), ++m_run ) );
+        commit.Push( wxString::Format( wxS( "PCBuddy run %d" ), ++m_run ) );
         m_runItems.clear();
         m_runChanged.clear();
         m_runRemoved.clear();
@@ -421,6 +421,7 @@ private:
         if( m_session->HasAgent() )
         {
             m_session->SetBackend( std::move( backend ) );
+            m_session->Agent().SetAutoCompact( TraceAutoCompact() );
             return true;
         }
 
@@ -435,6 +436,7 @@ private:
             prompt += "\n\n# Lessons from your earlier mistakes\n\n" + lessons;
 
         std::string warning = m_session->CreateAgent( std::move( backend ), prompt, chatFile );
+        m_session->Agent().SetAutoCompact( TraceAutoCompact() );
 
         if( !warning.empty() )
             m_log( TRACE_CHAT_VIEW::NOTE, wxString::FromUTF8( warning ) );
@@ -488,7 +490,17 @@ private:
         if( type == "text" )
             m_log( TRACE_CHAT_VIEW::TEXT, wxString::FromUTF8( aEvent.value( "delta", "" ) ) );
         else if( type == "tool_call" )
+        {
             m_log( TRACE_CHAT_VIEW::TOOL, wxString::FromUTF8( aEvent.value( "name", "" ) ) );
+            m_log( TRACE_CHAT_VIEW::LIVE, TRACE_CHAT_VIEW::ToolStatus( aEvent ) );
+        }
+        else if( type == "thinking" && !aEvent.value( "line", "" ).empty() )
+            m_log( TRACE_CHAT_VIEW::LIVE, wxString::FromUTF8( aEvent.value( "line", "" ) ) );
+        else if( type == "tool_result" )
+        {
+            m_log( TRACE_CHAT_VIEW::LIVE, wxEmptyString ); // back to thinking
+            m_changed();                                  // the review list, live while the run goes on
+        }
         else if( type == "error" )
             m_log( TRACE_CHAT_VIEW::ERR, wxString::FromUTF8( aEvent.value( "message", "" ) ) );
         else if( type == "stopped" )
@@ -512,7 +524,8 @@ private:
                         + usage.value( "cache_creation_input_tokens", 0 ) + usage.value( "output_tokens", 0 );
 
             if( used > 0 )
-                m_log( TRACE_CHAT_VIEW::USAGE, wxString::Format( wxS( "%ld/%ld" ), used, aEvent.value( "window", 0L ) ) );
+                m_log( TRACE_CHAT_VIEW::USAGE, wxString::Format( wxS( "%ld/%ld/%ld" ), used, aEvent.value( "window", 0L ),
+                                                                  aEvent.value( "compact_at", 0L ) ) );
         }
     }
 
@@ -657,8 +670,12 @@ SCH_TRACE_PANEL::SCH_TRACE_PANEL( SCH_EDIT_FRAME* aFrame ) :
     root->Add( m_log, 1, wxEXPAND );
     SetSizer( root );
 
-    // Show the conversation this project left off with
-    m_log->ShowTranscript( CHAT_STORE::Load( sessionOf( m_frame )->ActiveChatFile() ) );
+    // Show the conversation this project left off with, in the mode it was last in
+    nlohmann::json messages = CHAT_STORE::Load( sessionOf( m_frame )->ActiveChatFile() );
+    m_log->ShowTranscript( messages );
+
+    if( int mode = CHAT_STORE::LastMode( messages ); mode >= 0 )
+        m_mode = mode;
 
     updateButtons();
 }
@@ -689,7 +706,7 @@ void SCH_TRACE_PANEL::updateButtons()
         m_host->Review().Reject();
     }
 
-    bool review = m_host->Review().Active() && !running;
+    bool review = m_host->Review().Active();
 
     m_log->SetState( running, review, m_host->ChangeList(), false, m_mode, TraceModelLabel(), m_host && m_host->CanRestore(), queued() );
 }
@@ -819,6 +836,17 @@ void SCH_TRACE_PANEL::onAction( const wxString& aAction, const wxString& aArg )
     else
     {
         m_log->HandleHistory( aAction, aArg, *sessionOf( m_frame ), m_host->Running() );
+
+        // An opened chat comes back in the mode it was last in
+        if( aAction == wxS( "open" ) && !m_host->Running() )
+        {
+            int mode = CHAT_STORE::LastMode( CHAT_STORE::Load( sessionOf( m_frame )->ActiveChatFile() ) );
+
+            if( mode >= 0 )
+                m_mode = mode;
+
+            updateButtons();
+        }
     }
 }
 
