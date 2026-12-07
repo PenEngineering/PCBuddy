@@ -8,6 +8,12 @@
 # Code that touches the board or schematic model (COMMIT, EDA_ITEM) cannot live in a shared
 # library: the kifaces link common statically and its symbols are hidden.  It is a static
 # library the kifaces link, so each editor has its own copy.
+
+# MSVC must import nlohmann::json from kicommon, or the kifaces get it twice at link time
+if( MSVC )
+    add_compile_options( /FIjson_common.h )
+endif()
+
 add_library( pcbuddy_model STATIC
     core/proposal.cpp
     core/guideline_lookup.cpp

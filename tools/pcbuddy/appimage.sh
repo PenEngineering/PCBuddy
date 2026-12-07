@@ -25,6 +25,7 @@ for lib in "${!libs[@]}"; do
     git -C "$work/$lib" fetch -q --depth 1 "https://gitlab.com/kicad/libraries/kicad-$lib.git" "${libs[$lib]}"
     git -C "$work/$lib" checkout -q FETCH_HEAD
     cmake -S "$work/$lib" -B "$work/$lib/build" -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build "$work/$lib/build"
     DESTDIR=$app cmake --install "$work/$lib/build"
 done
 
