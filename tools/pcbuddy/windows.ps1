@@ -42,6 +42,7 @@ $libs = @{
 
 # The symbol libraries are packed by a Python script that needs kicad-cli
 $env:PATH = "$stage/bin;$env:PATH"
+$env:PYTHONUTF8 = '1'   # the script writes the libraries in the ANSI code page otherwise
 foreach ($lib in $libs.Keys) {
     $dir = "$build/libs/$lib"
     git init -q $dir; Check
