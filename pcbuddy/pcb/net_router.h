@@ -35,6 +35,7 @@
 class BOARD_ITEM;
 class NETINFO_ITEM;
 class SHAPE;
+class ZONE;
 
 
 /// A routed connection, or the reason there is none (then built is empty).
@@ -54,6 +55,14 @@ using CONGESTION = std::unordered_map<int64_t, float>;
 void AddCongestion( CONGESTION& aCongestion, const std::vector<PCB_LAYER_ID>& aLayers, const BOARD_ITEM& aItem );
 
 
+/// Per layer of the copper stack: an inner layer poured over most of the board.
+std::vector<bool> PlaneLayers( BOARD& aBoard );
+
+/// A copper zone on outer layers only, under half the board: it carries a part's current, but it
+/// is not a plane that pads anywhere can reach with a via
+bool IsLocalPour( const BOARD& aBoard, const ZONE& aZone );
+
+
 /**
  * Routes connections of one net.  The other nets' copper, holes, the board edge and rule-area
  * keepouts are collected once with their clearances to the net, then rasterized for each
@@ -68,9 +77,10 @@ void AddCongestion( CONGESTION& aCongestion, const std::vector<PCB_LAYER_ID>& aL
 class NET_ROUTER
 {
 public:
-    /// aRippable: other nets' tracks and vias a rip-up search may run over.
+    /// aRippable: other nets' tracks and vias a rip-up search may run over.  On an inner plane layer
+    /// a fast net takes no track and others take none under a fast net, unless aUsePlaneLayers.
     NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> aArcCorners,
-                const std::set<KIID>& aRippable = {} );
+                const std::set<KIID>& aRippable = {}, bool aUsePlaneLayers = false );
 
     /**
      * Connect the copper of aFrom, starting at aFromPos, to the copper of aTo near aToPos (the
@@ -112,8 +122,9 @@ private:
     float                     m_returnCost; ///< per cell over a cap-to-IC return strip
     std::vector<OBSTACLE>     m_obstacles;
 
-    /// Area of another net's plane, on a layer that is not the parts' side: level 1 over the plane,
-    /// 2 under a multi-pin part as well, 3 between a decoupling cap's plane pad and its IC's
+    /// Area of another net's copper that tracks pay to cross: level 1 over a plane that is not on
+    /// the parts' side, 2 a local pour, 3 that plane under a multi-pin part, 4 between a
+    /// decoupling cap's plane pad and its IC's
     struct PLANE_AREA
     {
         size_t                 layer;
@@ -122,6 +133,11 @@ private:
     };
 
     std::vector<PLANE_AREA>   m_planeAreas;
+    std::vector<bool>         m_plane;  ///< per layer: an inner plane to keep whole under fast nets
+    bool                      m_fast = false;
+    bool                      m_switching = false;
+    int                       m_stubScale = 1;
+    std::vector<std::shared_ptr<SHAPE>> m_fastCopper; ///< other fast nets' tracks and pads
 
     std::vector<VECTOR2I>     m_snaps;    ///< the net's pad centres and track ends
     std::set<KIID>            m_rippable;

@@ -259,6 +259,62 @@ std::optional<NET_ROLE> NetRole( const BOARD& aBoard, const NETINFO_ITEM& aNet )
 }
 
 
+bool IsFastNet( const BOARD& aBoard, const NETINFO_ITEM& aNet )
+{
+    std::optional<NET_ROLE> role = NetRole( aBoard, aNet );
+
+    if( role == NET_ROLE::CLOCK || role == NET_ROLE::RF || role == NET_ROLE::USB || role == NET_ROLE::SDIO
+        || role == NET_ROLE::QSPI )
+    {
+        return true;
+    }
+
+    wxString name = aNet.GetNetname().AfterLast( '/' ).Upper();
+
+    return name.Contains( wxS( "SCK" ) ) || name.Contains( wxS( "SCLK" ) ) || name.Contains( wxS( "MOSI" ) )
+           || name.Contains( wxS( "MISO" ) );
+}
+
+
+bool IsSwitchingNet( const BOARD& aBoard, const NETINFO_ITEM& aNet )
+{
+    std::optional<NET_ROLE> role = NetRole( aBoard, aNet );
+
+    // A supply rail may be named like a switch pin (VS)
+    if( role == NET_ROLE::POWER || role == NET_ROLE::GROUND )
+        return false;
+
+    for( const FOOTPRINT* fp : aBoard.Footprints() )
+    {
+        bool transistor = fp->GetReference().Upper().StartsWith( wxS( "Q" ) );
+
+        for( const PAD* pad : fp->Pads() )
+        {
+            if( pad->GetNetCode() != aNet.GetNetCode() )
+                continue;
+
+            // KiCad appends the pad number: "VS1_18"
+            wxString pin = pad->GetPinFunction().Upper().BeforeFirst( '_' );
+
+            if( transistor && ( pin == wxS( "G" ) || pin == wxS( "GATE" ) ) )
+                return true;
+
+            if( !pin.empty() && wxIsdigit( pin.Last() ) )
+                pin.RemoveLast();
+
+            for( const wxChar* name : { wxS( "HO" ), wxS( "LO" ), wxS( "VB" ), wxS( "VS" ), wxS( "SW" ), wxS( "LX" ),
+                                        wxS( "PH" ), wxS( "BST" ), wxS( "BOOT" ) } )
+            {
+                if( pin == name )
+                    return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+
 bool IsCrystal( const FOOTPRINT& aFootprint )
 {
     wxString ref = aFootprint.GetReference().Upper();

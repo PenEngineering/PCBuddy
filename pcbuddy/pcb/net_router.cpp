@@ -70,6 +70,7 @@ constexpr float PAD_COST = 20;         ///< leaving or entering a pad off its lo
 constexpr float OFF_CENTRE_COST = 4;   ///< per cell inside an end pad off both its centre lines
 constexpr float UNDER_COST = 3;        ///< per cell over or under another net's copper on another layer
 constexpr float PLANE_COST = 1;        ///< per cell on another net's plane layer: cuts in the plane cost
+constexpr float POUR_COST = 4;         ///< per cell over another net's local pour: a nick beats two vias
 constexpr float PLANE_IC_COST = 16;    ///< per cell on that plane under a multi-pin part, the return path of its pins
 constexpr float RETURN_COST = 64;    ///< per cell on that plane between a decoupling cap and its IC
 constexpr float POWER_RETURN_COST = 512; ///< the same for a supply, which can be fed round the cap row
@@ -281,8 +282,44 @@ void AddCongestion( CONGESTION& aCongestion, const std::vector<PCB_LAYER_ID>& aL
 }
 
 
+bool IsLocalPour( const BOARD& aBoard, const ZONE& aZone )
+{
+    BOX2I edges = aBoard.GetBoardEdgesBoundingBox();
+    BOX2I box = aZone.Outline()->BBox();
+    LSET  inner = aZone.GetLayerSet() & ~LSET( { F_Cu, B_Cu } );
+
+    return !aZone.GetIsRuleArea() && inner.none()
+           && double( box.GetWidth() ) * box.GetHeight() < 0.5 * edges.GetWidth() * edges.GetHeight();
+}
+
+
+std::vector<bool> PlaneLayers( BOARD& aBoard )
+{
+    std::vector<PCB_LAYER_ID> layers = aBoard.GetEnabledLayers().CuStack();
+    std::vector<bool>         plane( layers.size(), false );
+    BOX2I                     edges = aBoard.GetBoardEdgesBoundingBox();
+    double                    half = 0.5 * edges.GetWidth() * edges.GetHeight();
+
+    for( size_t l = 0; l < layers.size(); ++l )
+    {
+        for( ZONE* z : aBoard.Zones() )
+        {
+            BOX2I box = z->Outline()->BBox();
+
+            if( layers[l] != F_Cu && layers[l] != B_Cu && !z->GetIsRuleArea() && z->GetNetCode() > 0
+                && z->IsOnLayer( layers[l] ) && double( box.GetWidth() ) * box.GetHeight() >= half )
+            {
+                plane[l] = true;
+            }
+        }
+    }
+
+    return plane;
+}
+
+
 NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> aArcCorners,
-                        const std::set<KIID>& aRippable ) :
+                        const std::set<KIID>& aRippable, bool aUsePlaneLayers ) :
         m_board( aBoard ),
         m_net( aNet ),
         m_arcCorners( aArcCorners ),
@@ -303,6 +340,10 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
     probe.SetNet( &aNet );
     probe.SetWidth( m_width );
     probe.SetLayer( F_Cu );
+
+    // Nets that carry current take the whole of a small pad's width, not half of it
+    m_switching = IsSwitchingNet( aBoard, aNet );
+    m_stubScale = m_switching || NetRole( aBoard, aNet ) == NET_ROLE::POWER ? 2 : 1;
 
     m_minWidth = std::max( bds.m_TrackMinWidth,
                            drc->EvalRules( TRACK_WIDTH_CONSTRAINT, &probe, nullptr, F_Cu ).GetValue().Min() );
@@ -416,7 +457,7 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
         if( !aZone->GetIsRuleArea() )
             return;
 
-        auto outline = std::make_shared<SHAPE_POLY_SET>( *aZone->Outline() );
+        auto outline = std::make_shared<SHAPE_POLY_SET>( aZone->GetBoardOutline() );
 
         for( size_t l = 0; l < m_layers.size(); ++l )
         {
@@ -442,6 +483,24 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
     for( ZONE* z : aBoard.Zones() )
         keepout( z );
 
+    // Nothing but the crystal's own nets and ground goes under a crystal, on any layer
+    NETINFO_ITEM* routed = aBoard.FindNet( code );
+
+    for( FOOTPRINT* fp : aBoard.Footprints() )
+    {
+        if( !IsCrystal( *fp ) || ( routed && NetRole( aBoard, *routed ) == NET_ROLE::GROUND )
+            || std::any_of( fp->Pads().begin(), fp->Pads().end(),
+                            [&]( const PAD* aPad ) { return aPad->GetNetCode() == code; } ) )
+        {
+            continue;
+        }
+
+        auto area = std::make_shared<SHAPE_RECT>( fp->GetBoundingBox( false ) );
+
+        for( size_t l = 0; l < m_layers.size(); ++l )
+            add( area, int( l ), 0, 0, false );
+    }
+
     // Another net's plane on a layer other than the parts' side: tracks there cut its return paths
     int top = 0;
 
@@ -450,14 +509,72 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
 
     PCB_LAYER_ID partSide = top >= 0 ? F_Cu : B_Cu;
 
+    // A track on a plane layer cuts the return path of the signals above and below it
+    m_plane = aUsePlaneLayers ? std::vector<bool>( m_layers.size(), false ) : PlaneLayers( aBoard );
+
+    if( std::find( m_plane.begin(), m_plane.end(), true ) != m_plane.end() )
+    {
+        std::set<int> fast;
+
+        for( NETINFO_ITEM* net : aBoard.GetNetInfo() )
+        {
+            if( net->GetNetCode() > 0 && IsFastNet( aBoard, *net ) )
+                fast.insert( net->GetNetCode() );
+        }
+
+        m_fast = fast.count( code ) > 0;
+
+        for( PCB_TRACK* t : aBoard.Tracks() )
+        {
+            if( t->Type() == PCB_VIA_T || t->GetNetCode() == code )
+                continue;
+
+            if( !m_fast && fast.count( t->GetNetCode() ) )
+                m_fastCopper.push_back( t->GetEffectiveShape( t->GetLayer() ) );
+
+            // A fast net pays dearly to cross a cut already in the plane above or below it
+            for( size_t l = 0; m_fast && l < m_layers.size(); ++l )
+            {
+                if( !m_plane[l] || !t->IsOnLayer( m_layers[l] ) )
+                    continue;
+
+                for( size_t side : { l - 1, l + 1 } )
+                {
+                    if( side < m_layers.size() )
+                        m_planeAreas.push_back( { side, t->GetEffectiveShape( m_layers[l] ), 4 } );
+                }
+            }
+        }
+
+        for( FOOTPRINT* fp : aBoard.Footprints() )
+        {
+            for( PAD* pad : fp->Pads() )
+            {
+                if( !m_fast && pad->GetNetCode() != code && fast.count( pad->GetNetCode() ) )
+                    m_fastCopper.push_back( pad->GetEffectiveShape( pad->GetPrincipalLayer() ) );
+            }
+        }
+    }
+
     for( ZONE* z : aBoard.Zones() )
     {
         if( z->GetIsRuleArea() || z->GetNetCode() == code || z->GetNetCode() <= 0 )
             continue;
 
+        // A track across a local pour pinches the copper that carries the current
+        bool local = IsLocalPour( aBoard, *z );
+
         for( size_t l = 0; l < m_layers.size(); ++l )
         {
-            if( m_layers[l] == partSide || !z->IsOnLayer( m_layers[l] ) )
+            if( local && z->IsOnLayer( m_layers[l] ) )
+                m_planeAreas.push_back( { l, std::make_shared<SHAPE_POLY_SET>( *z->Outline() ), 2 } );
+
+            // With a plane inside the stack, the far outer side is a routing layer
+            std::vector<bool> inner = PlaneLayers( aBoard );
+            bool              outer = m_layers[l] == F_Cu || m_layers[l] == B_Cu;
+
+            if( m_layers[l] == partSide || !z->IsOnLayer( m_layers[l] )
+                || ( outer && std::count( inner.begin(), inner.end(), true ) ) )
                 continue;
 
             m_planeAreas.push_back( { l, std::make_shared<SHAPE_RECT>( z->Outline()->BBox() ), 1 } );
@@ -465,7 +582,7 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
             for( FOOTPRINT* fp : aBoard.Footprints() )
             {
                 if( fp->Pads().size() > 2 && !IsDecouplingCap( *fp ) )
-                    m_planeAreas.push_back( { l, std::make_shared<SHAPE_RECT>( fp->GetBoundingBox( false ) ), 2 } );
+                    m_planeAreas.push_back( { l, std::make_shared<SHAPE_RECT>( fp->GetBoundingBox( false ) ), 3 } );
             }
 
             // A decoupling cap's return current runs in this plane from its plane pad to the plane
@@ -522,7 +639,7 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
                 {
                     m_planeAreas.push_back( { l, std::make_shared<SHAPE_SEGMENT>( ret->GetPosition(),
                                                                                   icRet->GetPosition(),
-                                                                                  RETURN_WIDTH ), 3 } );
+                                                                                  RETURN_WIDTH ), 4 } );
                 }
             }
         }
@@ -699,6 +816,22 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                       } );
     }
 
+    // Plane layers: no track for a fast net, none under a fast net for the rest; vias still pass
+    for( size_t l = 0; l < layers; ++l )
+    {
+        if( !m_plane[l] )
+            continue;
+
+        if( m_fast || m_switching )
+            map.track[l].assign( plane, BLOCKED );
+
+        for( const std::shared_ptr<SHAPE>& copper : m_fastCopper )
+        {
+            if( copper->BBox().Intersects( aWindow ) )
+                map.ForCells( *copper, halfW, [&]( int aCell, int ) { map.track[l][aCell] = BLOCKED; } );
+        }
+    }
+
     // The net's own vias, laid since the obstacles were collected too: a new via keeps its drill
     // the hole-to-hole distance off theirs
     for( PCB_TRACK* item : m_board.Tracks() )
@@ -745,7 +878,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     // Near a small end pad the track is no wider than the pad, though never below the rules' minimum
     auto stubOf = [&]( const BOARD_CONNECTED_ITEM& aItem )
     {
-        return aItem.Type() == PCB_PAD_T ? std::max( m_minWidth, StubWidth( static_cast<const PAD&>( aItem ) ) )
+        return aItem.Type() == PCB_PAD_T ? std::max( m_minWidth, m_stubScale * StubWidth( static_cast<const PAD&>( aItem ) ) )
                                          : std::numeric_limits<int>::max();
     };
 
@@ -1034,8 +1167,9 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
             step += len * ( state == ROOM_CELL ? ROOM_COST : state == NECK_CELL ? NECK_COST : 0 );
             step += len * ( map.under[l][ny * map.w + nx] ? UNDER_COST : 0 );
             step += len * ( map.offCentre[ny * map.w + nx] >> l & 1 ? OFF_CENTRE_COST : 0 );
-            step += len * ( map.planeLevel[l][ny * map.w + nx] == 3   ? m_returnCost
-                            : map.planeLevel[l][ny * map.w + nx] == 2 ? PLANE_IC_COST
+            step += len * ( map.planeLevel[l][ny * map.w + nx] == 4   ? m_returnCost
+                            : map.planeLevel[l][ny * map.w + nx] == 3 ? PLANE_IC_COST
+                            : map.planeLevel[l][ny * map.w + nx] == 2 ? POUR_COST
                             : map.planeLevel[l][ny * map.w + nx] == 1 ? PLANE_COST
                                                                       : 0 );
 
@@ -1134,7 +1268,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     aCost = cost[found];
 
     for( int n : path )
-        aStrip |= map.planeLevel[n / plane][n % plane] == 3;
+        aStrip |= map.planeLevel[n / plane][n % plane] == 4;
 
     struct RUN
     {
@@ -1186,7 +1320,8 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
             if( !passable( aLayer, c ) )
                 return false;
 
-            aTight += ( map.track[aLayer][c] != FREE ) + map.under[aLayer][c] + ( map.offCentre[c] >> aLayer & 1 );
+            aTight += ( map.track[aLayer][c] != FREE ) + map.under[aLayer][c] + ( map.offCentre[c] >> aLayer & 1 )
+                      + ( map.planeLevel[aLayer][c] == 2 ) + ( map.planeLevel[aLayer][c] == 4 );
         }
 
         return true;
@@ -1268,7 +1403,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     for( PAD* pad : m_board.GetPads() )
     {
         if( pad->GetNetCode() == m_net.GetNetCode() )
-            netPads.emplace_back( pad->GetBoundingBox(), std::max( m_minWidth, StubWidth( *pad ) ), pad );
+            netPads.emplace_back( pad->GetBoundingBox(), std::max( m_minWidth, m_stubScale * StubWidth( *pad ) ), pad );
     }
 
     auto build = [&]( bool aSmooth )
@@ -1430,6 +1565,8 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         return built;
     };
 
+    wxString broken;    // the rule the last rejected path broke
+
     // Chamfered or rounded corners first; if they cost a clearance, plain corners
     for( bool smooth : { true, false } )
     {
@@ -1448,6 +1585,8 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         std::vector<UNCHECKED>   unchecked;
         bool                     tight = false;
 
+        broken.clear();
+
         for( auto& item : built.items )
             items.push_back( item.get() );
 
@@ -1465,8 +1604,10 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
             if( aCongestion && rippable != hit.items.end() )
                 victims.push_back( *rippable );
             else
+            {
                 tight = true;
-
+                broken = hit.kind;
+            }
         }
 
         if( !tight )
@@ -1477,6 +1618,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         }
     }
 
-    out.failure = "the path found would break another net's clearance; nothing was drawn";
+    out.failure = "the path found would break the board's " + broken.ToStdString() + " rule; nothing was drawn"
+                  + ( broken == wxS( "min_width" ) ? " (the net class track is narrower than the board minimum)" : "" );
     return out;
 }

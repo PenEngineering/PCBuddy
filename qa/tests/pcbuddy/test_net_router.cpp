@@ -22,9 +22,13 @@
 
 #include <pcbuddy/agent/tool_progress.h>
 #include <pcbuddy/pcb/board_router.h>
+#include <pcbuddy/pcb/net_roles.h>
 #include <widgets/progress_reporter_base.h>
+#include <connectivity/connectivity_data.h>
 
 #include <drc/drc_item.h>
+#include <geometry/shape_rect.h>
+#include <pcb_shape.h>
 #include <project/net_settings.h>
 
 
@@ -79,6 +83,54 @@ struct NET_ROUTER_FIXTURE : TOOLS_FIXTURE
     void pad( const wxString& aRef, NETINFO_ITEM* aNet, double aX, double aY )
     {
         addPart( aRef, wxS( "1k" ), VECTOR2I( mm( aX ), mm( aY ) ), { { "1", aNet, "passive", { 0, 0 } } } );
+    }
+
+    /// TidyTracks with every track and via movable.
+    void tidy( bool aExpired = false, std::optional<bool> aArcs = {} )
+    {
+        std::set<BOARD_ITEM*> off;
+        TIDY_EDITS            edits;
+
+        edits.arcCorners = aArcs;
+
+        edits.movable = []( BOARD_ITEM* ) { return true; };
+        edits.take = [&]( BOARD_ITEM* aItem ) { m_board->Remove( aItem ); off.insert( aItem ); };
+        edits.put = [&]( BOARD_ITEM* aItem ) { m_board->Add( aItem ); off.erase( aItem ); };
+        edits.add = [&]( std::unique_ptr<BOARD_CONNECTED_ITEM> aItem ) { m_board->Add( aItem.release() ); };
+        edits.expired = [&]() { return aExpired; };
+
+        TidyTracks( *m_board, edits );
+
+        for( BOARD_ITEM* item : off )
+            delete item;
+
+        m_board->BuildConnectivity();
+    }
+
+    /// TEST_N pads at OX and OX + 10, joined by a detour 3 mm to one side.
+    NETINFO_ITEM* detour()
+    {
+        blank();
+        NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+        pad( wxS( "R90" ), net, OX, OY );
+        pad( wxS( "R91" ), net, OX + 10, OY );
+        draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 0, -3 ), at( 10, -3 ), at( 10, 0 ) }, 0.25 );
+        return net;
+    }
+
+    static VECTOR2I at( double aX, double aY ) { return VECTOR2I( mm( OX + aX ), mm( OY + aY ) ); }
+
+    bool connected( const wxString& aNet ) { return call( "get_ratsnest", { { "net", aNet } } )["nets"].empty(); }
+
+    /// Whether any track of aNet comes within aBox.
+    bool tracksEnter( const wxString& aNet, const BOX2I& aBox )
+    {
+        SHAPE_RECT rect( aBox );
+
+        return std::any_of( m_board->Tracks().begin(), m_board->Tracks().end(),
+                            [&]( PCB_TRACK* t ) {
+                                return t->GetNetname() == aNet && rect.Collide( SEG( t->GetStart(), t->GetEnd() ) );
+                            } );
     }
 
     double netLength( const wxString& aNet )
@@ -144,6 +196,27 @@ BOOST_AUTO_TEST_CASE( RoutesAroundObstacle )
         BOOST_CHECK_MESSAGE( baseline.count( v ), "new DRC error code " << std::get<0>( v ) );
 
     BOOST_CHECK( call( "get_ratsnest", { { "net", "TEST_N" } } )["nets"].empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( RoutesAroundACrystal )
+{
+    blank();
+    NETINFO_ITEM* signal = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R90" ), signal, OX, OY );
+    pad( wxS( "R91" ), signal, OX + 10, OY );
+
+    // The straight line passes between the crystal's pads
+    addPart( wxS( "Y99" ), wxS( "32MHz" ), VECTOR2I( mm( OX + 5 ), mm( OY ) ),
+             { { "1", newNet( wxS( "TEST_XI" ) ), "passive", { 0, -mm( 1.5 ) } },
+               { "2", net( wxS( "GND" ) ), "passive", { 0, mm( 1.5 ) } } } );
+
+    SHAPE_RECT area( m_board->FindFootprintByReference( wxS( "Y99" ) )->GetBoundingBox( false ) );
+
+    BOOST_REQUIRE( call( "route_net", { { "net", "TEST_N" } } )["completed"].get<bool>() );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        BOOST_CHECK( !t->GetEffectiveShape()->Collide( &area, 0 ) );
 }
 
 
@@ -349,6 +422,23 @@ BOOST_AUTO_TEST_CASE( RouteBoardLeavesPouredNetsToTheirZone )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardLeavesGroundForAPourNotYetAdded )
+{
+    blank();
+    NETINFO_ITEM* g = newNet( wxS( "TEST_GND" ) );
+    pad( wxS( "R1" ), g, 0, 0 );
+    pad( wxS( "R2" ), g, 10, 0 );
+    m_board->BuildConnectivity();
+
+    nlohmann::json report = call( "route_board", { { "mode", "complete" }, { "time_s", 2 } } );
+
+    BOOST_CHECK_EQUAL( report["pour_needed"], nlohmann::json::array( { "TEST_GND" } ) );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        BOOST_CHECK_LT( t->GetLength(), mm( 2 ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteNetLeavesAPouredNetToItsZone )
 {
     blank();
@@ -383,6 +473,156 @@ BOOST_AUTO_TEST_CASE( RouteNetLeavesAPouredNetToItsZone )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteNetGoesRoundAnotherNetsLocalPour )
+{
+    // A small pour of TEST_P sits across the straight way from R1 to R2
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* p = newNet( wxS( "TEST_P" ) );
+    pad( wxS( "R1" ), a, 0, 0 );
+    pad( wxS( "R2" ), a, 10, 0 );
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( VECTOR2I( mm( -10 ), mm( -10 ) ) );
+    edge->SetEnd( VECTOR2I( mm( 20 ), mm( 10 ) ) );
+    m_board->Add( edge );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayer( F_Cu );
+    zone->SetNet( p );
+    zone->AppendCorner( VECTOR2I( mm( 4 ), mm( -3 ) ), -1 );
+    zone->AppendCorner( VECTOR2I( mm( 6 ), mm( -3 ) ), -1 );
+    zone->AppendCorner( VECTOR2I( mm( 6 ), mm( 3 ) ), -1 );
+    zone->AppendCorner( VECTOR2I( mm( 4 ), mm( 3 ) ), -1 );
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    BOOST_CHECK_EQUAL( call( "route_net", { { "net", "TEST_A" } } )["completed"], true );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T && t->GetLayer() == F_Cu )
+            BOOST_CHECK( !zone->Outline()->Collide( SEG( t->GetStart(), t->GetEnd() ) ) );
+    }
+
+    // TEST_P's own pads outside its pour are still routed to
+    pad( wxS( "R3" ), p, 5, 0 );
+    pad( wxS( "R4" ), p, 15, 5 );
+    m_board->BuildConnectivity();
+
+    call( "route_board", { { "mode", "complete" }, { "time_s", 2 } } );
+
+    BOOST_CHECK( call( "get_ratsnest", { { "net", "TEST_P" } } )["nets"].empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteNetNicksANarrowLocalPourRatherThanViaUnderIt )
+{
+    // A narrow pour of TEST_P reaches almost across the board between R1 and R2
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* p = newNet( wxS( "TEST_P" ) );
+    pad( wxS( "R1" ), a, 0, 0 );
+    pad( wxS( "R2" ), a, 10, 0 );
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( VECTOR2I( mm( -10 ), mm( -10 ) ) );
+    edge->SetEnd( VECTOR2I( mm( 20 ), mm( 10 ) ) );
+    m_board->Add( edge );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayer( F_Cu );
+    zone->SetNet( p );
+    zone->AppendCorner( VECTOR2I( mm( 4.75 ), mm( -9 ) ), -1 );
+    zone->AppendCorner( VECTOR2I( mm( 5.25 ), mm( -9 ) ), -1 );
+    zone->AppendCorner( VECTOR2I( mm( 5.25 ), mm( 9 ) ), -1 );
+    zone->AppendCorner( VECTOR2I( mm( 4.75 ), mm( 9 ) ), -1 );
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    BOOST_CHECK_EQUAL( call( "route_net", { { "net", "TEST_A" } } )["completed"], true );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        BOOST_CHECK( t->Type() != PCB_VIA_T );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteNetUsesTheTopPourWhenTheGroundPlaneIsInside )
+{
+    // Most parts are underneath, so the top is the far side; the ground there also has an inner plane
+    blank();
+    m_board->SetCopperLayerCount( 4 );
+    m_board->SetEnabledLayers( m_board->GetEnabledLayers() | LSET( { In1_Cu, In2_Cu } ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
+    pad( wxS( "R1" ), a, 0, 0 );
+    pad( wxS( "R2" ), a, 20, 0 );
+
+    for( int i = 0; i < 3; ++i )
+    {
+        FOOTPRINT* under = new FOOTPRINT( m_board.get() );
+        under->SetLayer( B_Cu );
+        m_board->Add( under );
+    }
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( VECTOR2I( mm( -5 ), mm( -5 ) ) );
+    edge->SetEnd( VECTOR2I( mm( 25 ), mm( 5 ) ) );
+    m_board->Add( edge );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { F_Cu, In1_Cu } ) );
+    zone->SetNet( g );
+
+    for( auto [x, y] : { std::pair( -5, -5 ), { 25, -5 }, { 25, 5 }, { -5, 5 } } )
+        zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    BOOST_CHECK_EQUAL( call( "route_net", { { "net", "TEST_A" } } )["completed"], true );
+
+    BOOST_CHECK( std::none_of( m_board->Tracks().begin(), m_board->Tracks().end(),
+                               []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardSpokesAStarvedPadDespiteASolidPourElsewhere )
+{
+    // TEST_G's pour hugs R3's pad on three sides, leaving one thermal spoke; another TEST_G pour,
+    // solid-connected, sits well away from it
+    blank();
+    NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
+    pad( wxS( "R3" ), g, 0, 0 );
+
+    auto pour = [&]( double aX0, double aY0, double aX1, double aY1, ZONE_CONNECTION aConnection )
+    {
+        ZONE* zone = new ZONE( m_board.get() );
+        zone->SetLayerSet( LSET( { F_Cu, B_Cu } ) );
+        zone->SetNet( g );
+        zone->SetPadConnection( aConnection );
+        zone->SetThermalReliefGap( mm( 0.5 ) );
+
+        for( auto [x, y] : { std::pair( aX0, aY0 ), { aX1, aY0 }, { aX1, aY1 }, { aX0, aY1 } } )
+            zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+        m_board->Add( zone );
+    };
+
+    pour( -0.6, -0.6, 8, 0.6, ZONE_CONNECTION::THERMAL );
+    pour( 20, 20, 25, 25, ZONE_CONNECTION::FULL );
+    m_board->BuildConnectivity();
+
+    call( "route_board", { { "mode", "complete" }, { "time_s", 2 } } );
+
+    BOOST_CHECK( std::any_of( m_board->Tracks().begin(), m_board->Tracks().end(),
+                              []( PCB_TRACK* t ) { return t->Type() != PCB_VIA_T; } ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardLeavesNamedPlaneNetsWithoutAZone )
 {
     // No zone yet: TEST_G is named as a net the caller will pour
@@ -401,6 +641,38 @@ BOOST_AUTO_TEST_CASE( RouteBoardLeavesNamedPlaneNetsWithoutAZone )
 
     for( PCB_TRACK* t : m_board->Tracks() )
         BOOST_CHECK( t->Type() == PCB_VIA_T || t->GetLength() < mm( 2 ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardPutsTwoViasAtAPowerLayerChange )
+{
+    // A long wall on the top layer: the supply has to dive under it and come back
+    blank();
+    NETINFO_ITEM* v = newNet( wxS( "+5V_TEST" ) );
+    newNet( wxS( "TEST_B" ) );
+    pad( wxS( "R1" ), v, 0, 0 );
+    pad( wxS( "R2" ), v, 10, 0 );
+    draw( wxS( "TEST_B" ), { { mm( 5 ), mm( -20 ) }, { mm( 5 ), mm( 20 ) } }, 0.25 );
+    m_board->BuildConnectivity();
+
+    call( "route_board", { { "mode", "complete" }, { "time_s", 2 } } );
+
+    BOOST_CHECK_EQUAL( std::count_if( m_board->Tracks().begin(), m_board->Tracks().end(),
+                                      []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } ),
+                       4 );
+}
+
+
+BOOST_AUTO_TEST_CASE( BridgePinsMakeANetSwitching )
+{
+    blank();
+    NETINFO_ITEM* n = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "U1" ), n, 0, 0 );
+    m_board->BuildConnectivity();
+    BOOST_CHECK( !IsSwitchingNet( *m_board, *n ) );
+
+    m_board->FindFootprintByReference( wxS( "U1" ) )->Pads().front()->SetPinFunction( wxS( "VS1_18" ) );
+    BOOST_CHECK( IsSwitchingNet( *m_board, *n ) );
 }
 
 
@@ -633,6 +905,212 @@ BOOST_AUTO_TEST_CASE( LengthMatchAddsMeanders )
 
     for( const auto& v : DrcViolations( DRC_CODES ) )
         BOOST_CHECK_MESSAGE( baseline.count( v ), "new DRC error code " << std::get<0>( v ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyStraightensADetour )
+{
+    detour();
+
+    tidy( true ); // out of time: nothing changes
+    BOOST_CHECK_CLOSE( netLength( wxS( "TEST_N" ) ), 16, 0.1 );
+
+    tidy();
+    BOOST_CHECK_CLOSE( netLength( wxS( "TEST_N" ) ), 10, 0.1 );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyKeepsABranchThatJoinsMidSegment )
+{
+    pad( wxS( "R92" ), detour(), OX + 5, OY - 6 );
+    draw( wxS( "TEST_N" ), { at( 5, -6 ), at( 5, -3 ) }, 0.25 );
+    BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+    tidy();
+
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyLeavesNoStubOfASecondPath )
+{
+    detour();
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 3, -3 ) }, 0.25 ); // a second way onto the detour
+    m_board->BuildConnectivity();
+
+    tidy();
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        BOOST_CHECK( !m_board->GetConnectivity()->TestTrackEndpointDangling( t, false ) );
+
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyRoundsItsCornersWhenArcsAreAsked )
+{
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 10, OY + 4 );
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 0, -3 ), at( 10, -3 ), at( 10, 4 ) }, 0.25 );
+
+    tidy( false, true );
+
+    BOOST_CHECK( std::any_of( m_board->Tracks().begin(), m_board->Tracks().end(),
+                              []( PCB_TRACK* t ) { return t->Type() == PCB_ARC_T; } ) );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyMakesNoSharpCornerWithTheTrackItJoins )
+{
+    // A wide track comes in from the left; straight down from its end would be shorter, at 90 degrees
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 5, OY + 6 );
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 5, 0 ) }, 0.4 );
+    draw( wxS( "TEST_N" ), { at( 5, 0 ), at( 8, 3 ), at( 8, 4 ), at( 6, 6 ), at( 5, 6 ) }, 0.25 );
+
+    tidy();
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->GetWidth() == mm( 0.25 ) && ( t->GetStart() == at( 5, 0 ) || t->GetEnd() == at( 5, 0 ) ) )
+            BOOST_CHECK_GT( std::max( t->GetStart().x, t->GetEnd().x ), at( 5, 0 ).x );
+    }
+
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyKeepsAHopWhoseRemovalWouldMakeASharpCorner )
+{
+    // Without the vias the shortest path runs straight down, at 90 degrees to both tracks it joins
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 2, OY + 6 );
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 5, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 5, 6 ), at( 2, 6 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 5, 0 ), at( 8, 3 ), at( 8, 4 ), at( 6, 6 ), at( 5, 6 ) }, 0.25, false, B_Cu );
+    drawVia( wxS( "TEST_N" ), at( 5, 0 ), 0.6, 0.3 );
+    drawVia( wxS( "TEST_N" ), at( 5, 6 ), 0.6, 0.3 );
+    BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+    tidy();
+
+    BOOST_CHECK_EQUAL( std::count_if( m_board->Tracks().begin(), m_board->Tracks().end(),
+                                      []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } ),
+                       2 );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyRemovesAViaHopOnlyWhenNothingElseHangsOnIt )
+{
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+
+    for( bool branch : { false, true } )
+    {
+        blank();
+        pad( wxS( "R90" ), net, OX, OY );
+        pad( wxS( "R91" ), net, OX + 10, OY );
+        draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 2, 0 ) }, 0.25 );
+        draw( wxS( "TEST_N" ), { at( 8, 0 ), at( 10, 0 ) }, 0.25 );
+        draw( wxS( "TEST_N" ), { at( 2, 0 ), at( 8, 0 ) }, 0.25, false, B_Cu );
+        drawVia( wxS( "TEST_N" ), at( 2, 0 ), 0.6, 0.3 );
+        drawVia( wxS( "TEST_N" ), at( 8, 0 ), 0.6, 0.3 );
+
+        if( branch ) // on the hop's own layer, from the second via on to another pad
+        {
+            pad( wxS( "R92" ), net, OX + 8, OY + 5 );
+            draw( wxS( "TEST_N" ), { at( 8, 0 ), at( 8, 3 ) }, 0.25, false, B_Cu );
+            drawVia( wxS( "TEST_N" ), at( 8, 3 ), 0.6, 0.3 );
+            draw( wxS( "TEST_N" ), { at( 8, 3 ), at( 8, 5 ) }, 0.25 );
+        }
+
+        BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+        tidy();
+
+        long vias = std::count_if( m_board->Tracks().begin(), m_board->Tracks().end(),
+                                   []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } );
+        BOOST_CHECK_EQUAL( vias, branch ? 3 : 0 );
+        BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyRemovesAHopWithPairedVias )
+{
+    // As the router draws a wider net's layer change: two vias each end, stubs on both layers
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 10, OY );
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 3, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 7, 0 ), at( 10, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 3, 0 ), at( 7, 0 ) }, 0.25, false, B_Cu );
+
+    for( double x : { 3.0, 6.3 } )
+    {
+        draw( wxS( "TEST_N" ), { at( x, 0 ), at( x + 0.7, 0 ) }, 0.25 );
+        draw( wxS( "TEST_N" ), { at( x, 0 ), at( x + 0.7, 0 ) }, 0.25, false, B_Cu );
+        drawVia( wxS( "TEST_N" ), at( x, 0 ), 0.6, 0.3 );
+        drawVia( wxS( "TEST_N" ), at( x + 0.7, 0 ), 0.6, 0.3 );
+    }
+
+    BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+    tidy();
+
+    BOOST_CHECK( std::none_of( m_board->Tracks().begin(), m_board->Tracks().end(),
+                               []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T || t->GetLayer() == B_Cu; } ) );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyStaysOutFromUnderACrystal )
+{
+    detour();
+    NETINFO_ITEM* clock = newNet( wxS( "TEST_B" ) );
+    FOOTPRINT*    crystal = addPart( wxS( "Y1" ), wxS( "8MHz" ), at( 5, 0 ),
+                                     { { "1", clock, "passive", { 0, mm( -1 ) } },
+                                       { "2", clock, "passive", { 0, mm( 1 ) } } } );
+
+    tidy();
+
+    BOOST_CHECK( !tracksEnter( wxS( "TEST_N" ), crystal->GetBoundingBox( false ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyLeavesAThermalPadItsSpokes )
+{
+    detour();
+    NETINFO_ITEM* ground = newNet( wxS( "TEST_G" ) );
+    pad( wxS( "R3" ), ground, OX + 5, OY + 0.9 );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { F_Cu } ) );
+    zone->SetNet( ground );
+    zone->SetPadConnection( ZONE_CONNECTION::THERMAL );
+    zone->SetThermalReliefGap( mm( 0.5 ) );
+    zone->SetMinThickness( mm( 0.25 ) );
+
+    for( VECTOR2I corner : { at( 3, 0.2 ), at( 7, 0.2 ), at( 7, 2.5 ), at( 3, 2.5 ) } )
+        zone->AppendCorner( corner, -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    tidy();
+
+    BOX2I spokes( at( 4.7, 0.6 ), VECTOR2I( mm( 0.6 ), mm( 0.6 ) ) ); // the pad
+    spokes.Inflate( mm( 0.75 ) );                                      // gap and the pour's width
+    BOOST_CHECK( !tracksEnter( wxS( "TEST_N" ), spokes ) );
 }
 
 

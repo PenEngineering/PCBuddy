@@ -101,6 +101,12 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
     if( const char* t = std::getenv( "PCBUDDY_LAB_TIME" ) )
         args["time_s"] = std::atoi( t );
 
+    if( const char* mode = std::getenv( "PCBUDDY_LAB_MODE" ) )
+        args["mode"] = mode;
+
+    if( std::getenv( "PCBUDDY_LAB_PLANE_LAYERS" ) )
+        args["use_plane_layers"] = true;
+
     if( const char* planes = std::getenv( "PCBUDDY_LAB_PLANES" ) )
     {
         args["plane_nets"] = nlohmann::json::array();

@@ -41,6 +41,12 @@ class PCB_TRACK;
  */
 std::optional<NET_ROLE> NetRole( const BOARD& aBoard, const NETINFO_ITEM& aNet );
 
+/// A net whose return current must not meet a cut plane: clock, RF, USB, SDIO, QSPI or SPI.
+bool IsFastNet( const BOARD& aBoard, const NETINFO_ITEM& aNet );
+
+/// A hard-switched node (FET gate, bridge phase, bootstrap, converter SW): it stays off plane layers.
+bool IsSwitchingNet( const BOARD& aBoard, const NETINFO_ITEM& aNet );
+
 /// True when aNet reaches the supply pins (pin function 3V3, or pad 2) of an ESP32-S3 module (PWR-013).
 bool IsEsp32S3SupplyNet( const BOARD& aBoard, const NETINFO_ITEM& aNet );
 

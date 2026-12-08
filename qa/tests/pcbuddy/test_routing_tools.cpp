@@ -353,6 +353,21 @@ BOOST_AUTO_TEST_CASE( PlanModeRefusesOnlyEditTools )
 }
 
 
+BOOST_AUTO_TEST_CASE( RoutingReportSumsLengthPerLayer )
+{
+    twoPads( newNet( wxS( "TEST_N" ) ) );
+    call( "draw_track", drawArgs( "TEST_N" ) );
+
+    nlohmann::json nets = call( "routing_report", { { "filter", "test_n" } } )["nets"];
+
+    BOOST_REQUIRE_EQUAL( nets.size(), 1u );
+    BOOST_CHECK_EQUAL( nets[0]["vias"], 0 );
+    BOOST_REQUIRE_EQUAL( nets[0]["mm_by_layer"].size(), 1u );
+    BOOST_CHECK_GT( nets[0]["mm_by_layer"].begin().value().get<double>(), 0.0 );
+    BOOST_CHECK_GT( nets[0]["min_width_mm"].get<double>(), 0.0 );
+}
+
+
 BOOST_AUTO_TEST_CASE( ReviewRoutingListsOpenAndAcked )
 {
     NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
@@ -427,11 +442,11 @@ BOOST_AUTO_TEST_CASE( GetCopperNearListsItems )
 }
 
 
-BOOST_AUTO_TEST_CASE( GetRoutingRulesLists22 )
+BOOST_AUTO_TEST_CASE( GetRoutingRulesLists23 )
 {
     nlohmann::json rules = call( "get_routing_rules", nlohmann::json::object() );
 
-    BOOST_CHECK_EQUAL( rules["rules"].size(), 22u );
+    BOOST_CHECK_EQUAL( rules["rules"].size(), 23u );
     BOOST_CHECK( std::any_of( rules["rules"].begin(), rules["rules"].end(),
                               []( const nlohmann::json& r ) { return r["id"] == "PWR-014"; } ) );
 }

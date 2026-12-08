@@ -428,7 +428,7 @@ json routeNet( ROUTING_SESSION& aS, const json& a )
 
         for( ZONE* zone : b.Zones() )
         {
-            if( !zone->GetIsRuleArea() && zone->GetNetCode() == net.GetNetCode() )
+            if( !zone->GetIsRuleArea() && !IsLocalPour( b, *zone ) && zone->GetNetCode() == net.GetNetCode() )
             {
                 json args = a;
                 args["only_plane_net"] = a["net"];
@@ -467,7 +467,7 @@ json routeNet( ROUTING_SESSION& aS, const json& a )
     for( const CONNECTION& c : todo )
     {
         if( !router )
-            router.emplace( b, *c.from->GetNet(), arcs );
+            router.emplace( b, *c.from->GetNet(), arcs, std::set<KIID>(), a.value( "use_plane_layers", false ) );
 
         NET_ROUTE route = router->Route( *c.from, c.at, *c.to, c.toAt );
 
@@ -577,6 +577,8 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
          "Autoroute: connect every unconnected pad of a net, of several nets, or one from -> to pad pair (REF.PIN). A grid "
          "search over the copper layers keeps every other net's clearance, the board edge and keepouts, adds "
          "vias to change layer and draws 45 degree tracks at the net's width; it never shorts. If a connection "
+         "On an inner plane layer fast nets (clock, SPI, USB, RF) take no track and other nets none under a "
+         "fast net (use_plane_layers lifts this). If a connection "
          "has no path, completed is false with the reason and nothing is drawn: move parts or clear room, "
          "then call again. A net with a copper zone is left to its pour: only plane vias and short stubs are "
          "added, returning completed, unreached and stitch_vias." + reportNote + " Plus completed and routed (connections made). With nets: completed "
@@ -587,6 +589,7 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "from":{"type":"string","description":"Start pad, e.g. U1.3; with to, instead of net"},
             "to":{"type":"string","description":"End pad of the same net"},
             "arc_corners":{"type":"boolean","description":"Round the corners with tangent arcs"},
+            "use_plane_layers":{"type":"boolean","description":"Lift the plane-layer limits; cuts planes under fast nets"},
             "target_length_mm":{"type":"number","description":"Add meanders until the net is this long"},
             "match_to":{"type":"string","description":"Add meanders until the net is as long as this net"},
             "tolerance_mm":{"type":"number","description":"For target_length_mm or match_to, default 0.1"}}})",
@@ -644,9 +647,10 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
          "Autoroute the whole board in one undoable step. mode from_scratch takes up every unlocked track and "
          "via first, complete (default) routes what is unconnected, improve also reroutes existing copper. "
          "Unlocked copper of nets not in keep may be ripped up and rerouted; differential pairs are skipped "
-         "(route them with route_diff_pair). Nets with a copper zone are left to the pour, never tracked "
+         "(route them with route_diff_pair). Inner plane layers stay whole under fast nets. Nets with a copper zone are left to the pour, never tracked "
          "(listed in plane_nets; fill zones after). A filled zone never blocks routing, so never delete a pour to "
-         "route; to route before a pour exists, name its nets in plane_nets. Power and short nets go first; congestion is negotiated, then nets "
+         "route; to route before a pour exists, name its nets in plane_nets. Ground nets are always left to a pour: "
+         "add_zone for the ones listed in pour_needed (route_ground=true tracks them instead). Power and short nets go first; congestion is negotiated, then nets "
          "are rerouted while that cuts unrouted connections, vias and length, for up to time_s (default 60). "
          "The best result is committed even when incomplete. Returns completion_pct, unrouted_count, unrouted "
          "(first 10, with reasons), vias, length_mm, time_s, skipped_pairs, plane_nets.",
@@ -654,8 +658,10 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "mode":{"type":"string","enum":["from_scratch","complete","improve"]},
             "keep":{"type":"array","items":{"type":"string"},"description":"Nets whose copper is never ripped up"},
             "plane_nets":{"type":"array","items":{"type":"string"},"description":"Nets left to a pour you will add, routed with no tracks"},
+            "route_ground":{"type":"boolean","description":"Track ground nets; only for a board that will have no ground pour"},
             "time_s":{"type":"number"},
-            "arc_corners":{"type":"boolean"}}})",
+            "arc_corners":{"type":"boolean"},
+            "use_plane_layers":{"type":"boolean","description":"Lift the plane-layer limits; cuts planes under fast nets"}}})",
          true, [&aS]( const json& a ) { return RouteBoard( aS, a ); } );
 
     add( aTools, "place_via", "Place one via." + reportNote,
@@ -940,7 +946,7 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                  {
                      int actual = 0;
 
-                     if( ( layer && !z->IsOnLayer( *layer ) ) || !z->Outline()->Collide( c, radius, &actual ) )
+                     if( ( layer && !z->IsOnLayer( *layer ) ) || !z->GetBoardOutline().Collide( c, radius, &actual ) )
                          continue;
 
                      found.push_back( { actual,
@@ -1014,6 +1020,68 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
              }
 
              return json( { { "items", items } } );
+         } );
+
+    add( aTools, "routing_report",
+         "Per routed net: track length on each layer, thinnest width and via count, longest first. Use it after "
+         "routing to find signals on plane layers, power or gate tracks that got thin, and nets with one via.",
+         R"({"type":"object","properties":{"filter":{"type":"string","description":"substring of the net name"}}})",
+         false,
+         [&aS]( const json& a )
+         {
+             struct NET_STATS
+             {
+                 std::map<std::string, double> mm;
+                 double                        total = 0;
+                 int                           thinnest = 0;
+                 int                           vias = 0;
+             };
+
+             wxString                      filter = wxString::FromUTF8( a.value( "filter", "" ) ).Lower();
+             std::map<wxString, NET_STATS> stats;
+
+             for( PCB_TRACK* t : aS.board->Tracks() )
+             {
+                 if( !t->GetNetname().Lower().Contains( filter ) )
+                     continue;
+
+                 NET_STATS& s = stats[t->GetNetname()];
+
+                 if( t->Type() == PCB_VIA_T )
+                 {
+                     s.vias++;
+                     continue;
+                 }
+
+                 double mm = pcbIUScale.IUTomm( t->GetLength() );
+                 s.mm[std::string( aS.board->GetLayerName( t->GetLayer() ).ToUTF8() )] += mm;
+                 s.total += mm;
+                 s.thinnest = s.thinnest ? std::min( s.thinnest, t->GetWidth() ) : t->GetWidth();
+             }
+
+             std::vector<std::pair<wxString, NET_STATS>> sorted( stats.begin(), stats.end() );
+             std::stable_sort( sorted.begin(), sorted.end(),
+                               []( const auto& l, const auto& r ) { return l.second.total > r.second.total; } );
+
+             auto round = []( double v ) { return std::round( v * 1000 ) / 1000; };
+             json nets = json::array();
+
+             for( const auto& [name, s] : sorted )
+             {
+                 if( nets.size() == 100 )
+                     break;
+
+                 json layers = json::object();
+
+                 for( const auto& [layer, mm] : s.mm )
+                     layers[layer] = round( mm );
+
+                 nets.push_back( { { "net", std::string( name.ToUTF8() ) }, { "mm_by_layer", layers },
+                                   { "min_width_mm", round( pcbIUScale.IUTomm( s.thinnest ) ) },
+                                   { "vias", s.vias } } );
+             }
+
+             return json{ { "nets", nets }, { "truncated", sorted.size() > nets.size() } };
          } );
 
     add( aTools, "get_pad", "One pad by REF.PIN: id, net, position, size, layers and the copper touching it.",

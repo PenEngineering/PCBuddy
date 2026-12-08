@@ -23,9 +23,12 @@
 #include <nlohmann/json.hpp>
 
 #include <functional>
+#include <memory>
+#include <optional>
 #include <vector>
 
 class BOARD;
+class BOARD_CONNECTED_ITEM;
 class BOARD_ITEM;
 class PCB_TRACK;
 struct ROUTING_SESSION;
@@ -44,6 +47,24 @@ struct ROUTING_SESSION;
  * Everything is staged in the session's commit and pushed once.
  */
 nlohmann::json RouteBoard( ROUTING_SESSION& aSession, const nlohmann::json& aArgs );
+
+/// How TidyTracks may change the board.  Items taken off must stay allocated until it returns.
+struct TIDY_EDITS
+{
+    std::function<bool( BOARD_ITEM* )>                              movable; ///< a track or via it may take
+    std::function<void( BOARD_ITEM* )>                              take;
+    std::function<void( BOARD_ITEM* )>                              put; ///< put a taken item back
+    std::function<void( std::unique_ptr<BOARD_CONNECTED_ITEM> )>    add;
+    std::function<bool()>                                           expired; ///< stop here
+    std::optional<bool>                                             arcCorners; ///< unset = the net's default
+};
+
+/**
+ * Replace corner chains by a shorter 45 degree path, and via hops by a path on the outer layer.
+ * A change is kept only if it clears, disconnects nothing, stays out from under other nets'
+ * crystals and leaves other nets' thermal pads their spokes.
+ */
+void TidyTracks( BOARD& aBoard, const TIDY_EDITS& aEdits );
 
 /**
  * Push and shove, limited: move each victim, a straight track or a via that aMovable allows,
