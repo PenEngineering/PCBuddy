@@ -485,6 +485,8 @@ void RegisterLessonTools( TOOL_REGISTRY& aTools, const fs::path& aProject, const
          R"({"type":"object","properties":{"lesson":{"type":"string"},)"
          R"("scope":{"type":"string","enum":["global","project"]}},"required":["lesson"]})",
          [aProject, aGlobalFile]( const json& a ) { return saveLesson( aProject, aGlobalFile, a ); } );
+
+    aTools.RequireConfirm( "save_lesson", true );
 }
 
 

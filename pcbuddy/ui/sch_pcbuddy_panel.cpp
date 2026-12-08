@@ -49,6 +49,8 @@
 #include <pcbuddy/sch/sch_structure_tools.h>
 #include <pcbuddy/sch/sch_library_tools.h>
 #include <pcbuddy/sch/sch_part_tools.h>
+#include <pcbuddy/sch/sch_view_tools.h>
+#include <pcbuddy/sch/sch_sim_tools.h>
 #include <pcbuddy/core/sourcing_tools.h>
 #include <pcbuddy/core/digikey_tools.h>
 #include <pcbuddy/core/web_tools.h>
@@ -179,6 +181,8 @@ public:
         RegisterSchStructureTools( m_session->Tools(), m_edit );
         RegisterSchLibraryTools( m_session->Tools(), m_edit );
         RegisterSchPartTools( m_session->Tools(), m_edit );
+        RegisterSchViewTools( m_session->Tools(), m_edit );
+        RegisterSchSimTools( m_session->Tools(), m_edit );
         RegisterSourcingTools( m_session->Tools() );
         RegisterWebTools( m_session->Tools() );
 
@@ -510,7 +514,7 @@ private:
         else if( type == "ask" )
         {
             wxString detail = wxString::FromUTF8( aEvent.value( "input", nlohmann::json::object() ).dump( -1, ' ', false, nlohmann::json::error_handler_t::replace ) );
-            m_log( PCBUDDY_CHAT_VIEW::ASK, wxString::FromUTF8( aEvent.value( "name", "" ) ) + wxS( "\n" ) + detail.Left( 300 ) );
+            m_log( PCBUDDY_CHAT_VIEW::ASK, wxString::FromUTF8( aEvent.value( "name", "" ) ) + wxS( "\n" ) + detail.Left( 600 ) );
         }
         else if( type == "done" )
         {
@@ -823,8 +827,11 @@ void SCH_PCBUDDY_PANEL::onAction( const wxString& aAction, const wxString& aArg 
     {
         long mode = 1;
 
-        if( aArg.ToLong( &mode ) && mode >= 0 && mode <= 2 )
+        if( aArg.ToLong( &mode ) && mode >= 0 && mode <= 3
+            && ( mode != 3 || m_mode == 3 || PCBuddyAllowYolo( this ) ) )
+        {
             m_mode = static_cast<int>( mode );
+        }
 
         updateButtons();
     }
@@ -876,8 +883,11 @@ void SCH_PCBUDDY_PANEL::onSend( const wxString& aText )
 
 bool SCH_PCBUDDY_PANEL::start( const wxString& aText, const std::vector<AGENT_IMAGE>& aImages )
 {
-    static const AGENT_MODE modes[] = { AGENT_MODE::PLAN, AGENT_MODE::MANUAL, AGENT_MODE::AUTO };
+    // YOLO (3) is Auto with scripts allowed
+    static const AGENT_MODE modes[] = { AGENT_MODE::PLAN, AGENT_MODE::MANUAL, AGENT_MODE::AUTO, AGENT_MODE::AUTO };
     wxString                why;
+
+    sessionOf( m_frame )->Tools().SetYolo( m_mode == 3 );
 
     if( !m_host->Start( std::string( aText.ToUTF8() ), modes[m_mode], why, aImages ) )
     {

@@ -117,7 +117,11 @@ public:
             return *m_commit;
         };
         m_edit.push = [this]() { push(); };
-        m_edit.modified = [this]() { m_frame->OnModify(); };
+        m_edit.modified = [this]()
+        {
+            m_frame->OnModify();
+            m_frame->UpdateUserInterface(); // the layer list follows a layer count change
+        };
         m_edit.zoom = [this]( const BOX2I& aBox )
         {
             m_frame->GetCanvas()->GetView()->SetViewport( BOX2D( aBox.GetOrigin(), aBox.GetSize() ) );
@@ -525,7 +529,7 @@ private:
         else if( type == "ask" )
         {
             wxString detail = wxString::FromUTF8( aEvent.value( "input", nlohmann::json::object() ).dump( -1, ' ', false, nlohmann::json::error_handler_t::replace ) );
-            m_log( PCBUDDY_CHAT_VIEW::ASK, wxString::FromUTF8( aEvent.value( "name", "" ) ) + wxS( "\n" ) + detail.Left( 300 ) );
+            m_log( PCBUDDY_CHAT_VIEW::ASK, wxString::FromUTF8( aEvent.value( "name", "" ) ) + wxS( "\n" ) + detail.Left( 600 ) );
         }
         else if( type == "done" )
         {
@@ -735,7 +739,7 @@ void PCBUDDY_PANEL::updateButtons()
 
     bool review = m_host && m_host->Review().Active();
 
-    m_log->SetState( running, review, m_host ? m_host->ChangeList() : std::vector<std::pair<std::string, std::string>>(), m_mode == 2, m_mode, PCBuddyModelLabel(), m_host && m_host->CanRestore(), queued() );
+    m_log->SetState( running, review, m_host ? m_host->ChangeList() : std::vector<std::pair<std::string, std::string>>(), m_mode >= 2, m_mode, PCBuddyModelLabel(), m_host && m_host->CanRestore(), queued() );
 }
 
 
@@ -830,8 +834,11 @@ void PCBUDDY_PANEL::onAction( const wxString& aAction, const wxString& aArg )
     {
         long mode = 1;
 
-        if( aArg.ToLong( &mode ) && mode >= 0 && mode <= 2 )
+        if( aArg.ToLong( &mode ) && mode >= 0 && mode <= 3
+            && ( mode != 3 || m_mode == 3 || PCBuddyAllowYolo( this ) ) )
+        {
             m_mode = static_cast<int>( mode );
+        }
 
         updateButtons();
     }
@@ -884,8 +891,11 @@ void PCBUDDY_PANEL::onSend( const wxString& aText )
 
 bool PCBUDDY_PANEL::start( const wxString& aText, const std::vector<AGENT_IMAGE>& aImages )
 {
-    static const AGENT_MODE modes[] = { AGENT_MODE::PLAN, AGENT_MODE::MANUAL, AGENT_MODE::AUTO };
+    // YOLO (3) is Auto with scripts allowed
+    static const AGENT_MODE modes[] = { AGENT_MODE::PLAN, AGENT_MODE::MANUAL, AGENT_MODE::AUTO, AGENT_MODE::AUTO };
     wxString                why;
+
+    sessionOf( m_frame )->Tools().SetYolo( m_mode == 3 );
 
     if( !m_host->Start( std::string( aText.ToUTF8() ), modes[m_mode], why, aImages ) )
     {

@@ -23,6 +23,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -68,6 +69,7 @@ struct PCBUDDY_TOOL
     std::function<nlohmann::json( const nlohmann::json& )> run;
 
     bool confirm = false; ///< the user is asked before each call in Plan and Manual (bulk or hard-to-review edits); Auto never asks
+    bool confirmInAuto = false; ///< asked in Auto too: what outlives the run, such as a saved lesson
 
     /// Runs on the agent's worker thread instead of the UI thread, so a slow network call does not
     /// freeze the editor.  Only for tools that never touch the design or wx state directly.
@@ -90,14 +92,21 @@ public:
         m_tools[aTool.name] = std::move( aTool );
     }
 
+    /// YOLO: the user typed their consent, and run_script may run.  Set by the editor at each run's start.
+    void SetYolo( bool aYolo ) { m_yolo = aYolo; }
+    bool Yolo() const { return m_yolo; }
+
     /// Ask the user before every call of the named tool.  Does nothing for an unknown name.
-    void RequireConfirm( const std::string& aName )
+    void RequireConfirm( const std::string& aName, bool aInAutoToo = false )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
         auto                        it = m_tools.find( aName );
 
         if( it != m_tools.end() )
+        {
             it->second.confirm = true;
+            it->second.confirmInAuto = aInAutoToo;
+        }
     }
 
     /// Make the named tool a finish check.  Does nothing for an unknown name.
@@ -183,6 +192,7 @@ public:
 private:
     mutable std::mutex                m_mutex;
     std::map<std::string, PCBUDDY_TOOL> m_tools;
+    std::atomic<bool>                   m_yolo{ false };
 };
 
 #endif

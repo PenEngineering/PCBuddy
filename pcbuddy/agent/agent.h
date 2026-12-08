@@ -104,6 +104,12 @@ private:
 
     nlohmann::json runTool( const nlohmann::json& aCall, AGENT_MODE aMode );
 
+    /// The "batch" tool: its calls in order through runTool, stopping at the first failure.
+    nlohmann::json runBatch( const nlohmann::json& aCall, AGENT_MODE aMode );
+
+    /// The "run_script" tool: YOLO only; its tool() calls go through runTool.
+    nlohmann::json runScript( const nlohmann::json& aCall, AGENT_MODE aMode );
+
     /// Run the finish checks of the domains edited since the last call; their findings as a message
     /// for the model, or empty when all are clean.
     std::string finishFindings();
@@ -118,6 +124,7 @@ private:
     std::atomic<bool>  m_cancel{ false };
     std::atomic<bool>  m_forceCompact{ false };
     std::atomic<long>  m_autoCompact{ 300000 }; ///< Tokens; 0: no automatic summary
+    std::atomic<long>  m_lastUsed{ 0 };         ///< The model's own count at the last reply; 0: unknown
     mutable std::mutex m_mutex;
     nlohmann::json     m_messages = nlohmann::json::array();
     std::string        m_summary;           ///< Sent instead of m_messages[0, m_summarized); empty: none

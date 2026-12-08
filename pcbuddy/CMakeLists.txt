@@ -110,6 +110,8 @@ add_library( pcbuddy_sch STATIC
     sch/sch_structure_tools.cpp
     sch/sch_library_tools.cpp
     sch/sch_part_tools.cpp
+    sch/sch_view_tools.cpp
+    sch/sch_sim_tools.cpp
     ui/sch_pcbuddy_panel.cpp
 )
 set_target_properties( pcbuddy_sch PROPERTIES POSITION_INDEPENDENT_CODE ON )
@@ -125,6 +127,7 @@ target_link_libraries( pcbuddy_sch PUBLIC pcbuddy_model kipcbuddy )
 
 add_library( kipcbuddy SHARED
     agent/agent.cpp
+    agent/script_runner.cpp
     llm/llm_client.cpp
     core/pcbuddy_session.cpp
     core/mcp_client.cpp

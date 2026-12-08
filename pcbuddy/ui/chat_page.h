@@ -150,7 +150,7 @@ inline const char* PCBUDDY_CHAT_PAGE_SCRIPT = R"HTML(<script>
 const box = document.getElementById('m'), $ = id => document.getElementById(id), inp = $('in');
 const IMG_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], MAX_BYTES = 5 * 1048576, MAX_SIDE = 1568, CHUNK = 32768;
 let live = '', imgs = [], sending = [], up = null, entries = [], open = false, expanded = new Set(), seq = 0, st = { running: false, review: false, changes: [], auto: false, restore: false, mode: 1, model: '' };
-const MODES = [['Plan', 'Reads and answers; changes nothing'], ['Manual', 'Edits wait for you to keep or undo'], ['Auto', 'Edits apply at once; revert the run if needed']];
+const MODES = [['Plan', 'Reads and answers; changes nothing'], ['Manual', 'Edits wait for you to keep or undo'], ['Auto', 'Edits apply at once; revert the run if needed'], ['YOLO', 'Auto, plus the model may run scripts on your computer']];
 const SEND = '<svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 10V2M2.5 5.5 6 2l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const STOP = '<svg width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10" rx="1.5" fill="currentColor"/></svg>';
 const LOGO = '<svg class="logo" width="64" height="64" viewBox="0 0 64 64"><rect x="6" y="6" width="52" height="52" rx="12" fill="none" stroke="currentColor" stroke-width="5"/><circle class="eye" cx="23" cy="26" r="5" fill="currentColor"/><circle class="eye" cx="41" cy="26" r="5" fill="currentColor"/><path d="M21 41l5 5h12l5-5" fill="none" stroke="var(--accent)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -196,7 +196,9 @@ function status() {
   }
   $('stat').hidden = !st.running; $('stat').lastChild.textContent = t + '\u2026'; document.body.classList.toggle('busy', st.running);
 }
+let held = false; // while a saved chat is replayed: it is drawn once, at the end
 function render(scroll) {
+  if (held) return;
   status();
   let h = '', lastUser = -1;
   entries.forEach((e, i) => { if (e.k === 'user') lastUser = i; });
@@ -212,7 +214,8 @@ function render(scroll) {
     } else {
       if (e.k === 'ask') {
         const nl = e.t.indexOf('\n'), nm = nl < 0 ? e.t : e.t.slice(0, nl), dt = nl < 0 ? '' : e.t.slice(nl + 1);
-        h += e.a === 0 ? '<div class="ask"><span>Allow <code>' + esc(nm) + '</code>?</span><button class="btn sm pri" data-ask="1" data-i="' + i + '">Allow once</button><button class="btn sm" data-ask="0" data-i="' + i + '">Skip</button><div class="d">' + esc(dt) + '</div></div>'
+        const les = nm === 'save_lesson';
+        h += e.a === 0 ? '<div class="ask"><span>' + (les ? 'Save this as a lesson for later chats?' : 'Allow <code>' + esc(nm) + '</code>?') + '</span><button class="btn sm pri" data-ask="1" data-i="' + i + '">' + (les ? 'Save' : 'Allow once') + '</button><button class="btn sm" data-ask="0" data-i="' + i + '">Skip</button><div class="d">' + esc(dt) + '</div></div>'
           : '<div class="note">' + (e.a === 1 ? 'Allowed ' : 'Skipped ') + esc(nm) + '</div>';
       } else {
         const rs = e.k === 'user' && i === lastUser && st.restore && !st.running ? '<span class="restore"><button class="link" data-retry="1" title="Rewind to before this message, undo its unreviewed changes and send it again">Retry</button> <button class="link" data-restore="1" title="Rewind the chat to before this message and undo its unreviewed changes">Restore</button></span>' : '';
@@ -474,7 +477,7 @@ const CMDS = [
   ['clear', 'Start a new chat', () => post('new')],
   ['history', 'Open saved chats', () => post('history')],
   ['model', 'Pick the model', () => post('model')],
-  ['mode', 'plan, manual or auto', a => { const i = ['plan', 'manual', 'auto'].indexOf(a.toLowerCase()); if (i < 0) $('mode').click(); else post('mode', i); }, 1],
+  ['mode', 'plan, manual, auto or yolo', a => { const i = ['plan', 'manual', 'auto', 'yolo'].indexOf(a.toLowerCase()); if (i < 0) $('mode').click(); else post('mode', i); }, 1],
   ['compact', 'Summarise older messages to free context', () => post('compact')],
   ['autocompact', 'Auto-summarise at <k tokens>, or off', a => post('autocompact', a), 1],
   ['context', 'How much of the context window is used', () => add('note', $('tok').hidden ? 'No context used yet.' : 'Context: ' + $('ring').title.slice(9))],

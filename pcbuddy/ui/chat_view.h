@@ -39,6 +39,10 @@ class wxWebView;
  * user's messages in a tinted block, the agent's reply as plain text, and each run of tool calls
  * folded into one "N steps" row that opens on click.  Colours follow the system theme.
  */
+/// Warn what YOLO mode allows; true only when the user types "I allow YOLO mode".
+bool PCBuddyAllowYolo( wxWindow* aParent );
+
+
 class PCBUDDY_CHAT_VIEW : public wxPanel
 {
 public:

@@ -22,10 +22,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
 #include <functional>
 #include <string>
 
 class TOOL_REGISTRY;
+
+
+/// <Documents>/PCBuddy/datasheets
+std::filesystem::path DefaultDatasheetLibrary();
 
 
 /// What the datasheet tools need from the editor and the network.
@@ -46,6 +51,10 @@ struct DATASHEET_HOOKS
     /// download does not freeze the editor; the part lookup and the converter process go through this.
     /// Without it aFn runs in place.
     std::function<nlohmann::json( std::function<nlohmann::json()> aFn )> onUi;
+
+    /// Folder shared by all projects: downloads and their Markdown live here, as does any file the user
+    /// drops in.  Empty keeps everything in the project.
+    std::filesystem::path library = DefaultDatasheetLibrary();
 };
 
 
@@ -60,7 +69,7 @@ std::string DoclingPython();
  *
  * ingest_datasheet converts a PDF, DOCX or HTML file (a path, a URL or a part's Datasheet field) to
  * Markdown with Docling, run as a background python process, and caches it in
- * <aProjectDir>/.pcbuddy/datasheets/<stem>.md.  The call returns at once while the conversion runs; calling
+ * <aProjectDir>/.pcbuddy/datasheets/<stem>.md (downloads and library files are also kept in the library).  The call returns at once while the conversion runs; calling
  * it again collects the result.
  */
 void RegisterDatasheetTools( TOOL_REGISTRY& aTools, const std::string& aProjectDir,

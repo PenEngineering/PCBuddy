@@ -91,6 +91,7 @@ struct DATASHEET_FIXTURE
     DATASHEET_HOOKS hooks()
     {
         DATASHEET_HOOKS h;
+        h.library = project / "library";
         h.fetch = [this]( const std::string& aUrl )
         {
             ++fetches;
@@ -211,6 +212,23 @@ BOOST_AUTO_TEST_CASE( LongSectionIsTruncated )
 }
 
 
+BOOST_AUTO_TEST_CASE( RatingsFlagHeatAndVoltage )
+{
+    // 10 V to 3.3 V at 0.12 A is 0.8 W: too much for SOT-89, fine for SOT-223
+    json r = run( "check_ratings",
+                  { { "heat", { { { "ref", "U1" }, { "vin_v", 10 }, { "vout_v", 3.3 }, { "current_a", 0.12 },
+                                  { "package", "Package_TO_SOT_SMD:SOT-89-3" } },
+                                { { "ref", "U2" }, { "vin_v", 10 }, { "vout_v", 3.3 }, { "current_a", 0.12 },
+                                  { "package", "Package_TO_SOT_SMD:SOT-223-3_TabPin2" } } } },
+                    { "voltage", { { { "ref", "U3" }, { "applied_v", 45 }, { "rating_v", 36 } } } } } );
+
+    BOOST_CHECK_EQUAL( r["heat"][0]["verdict"], "too_hot" );
+    BOOST_CHECK_EQUAL( r["heat"][1]["verdict"], "ok" );
+    BOOST_CHECK_EQUAL( r["voltage"][0]["verdict"], "over_rating" );
+    BOOST_CHECK( !r["ok"].get<bool>() );
+}
+
+
 BOOST_AUTO_TEST_CASE( ListShowsCachedDatasheets )
 {
     json r = run( "list_datasheets", json::object() );
@@ -226,7 +244,7 @@ BOOST_AUTO_TEST_CASE( UrlIsDownloadedOnce )
 
     // The download lands in the cache; the conversion cannot start without python
     BOOST_CHECK( error( "ingest_datasheet", { { "url", url } } ).find( "python not found" ) != std::string::npos );
-    BOOST_CHECK( fs::exists( project / ".pcbuddy" / "datasheets" / "tps62162.pdf" ) );
+    BOOST_CHECK( fs::exists( project / "library" / "tps62162.pdf" ) );
 
     error( "ingest_datasheet", { { "url", url } } );
     BOOST_CHECK_EQUAL( fetches, 1 );
@@ -243,7 +261,7 @@ BOOST_AUTO_TEST_CASE( RefUsesDatasheetField )
     error( "ingest_datasheet", { { "ref", "U1" } } );
     // U1's LCSC number has no datasheet at LCSC, so the field is used after the lookup
     BOOST_CHECK_EQUAL( fetches, 2 );
-    BOOST_CHECK( fs::exists( project / ".pcbuddy" / "datasheets" / "lm1117.pdf" ) );
+    BOOST_CHECK( fs::exists( project / "library" / "lm1117.pdf" ) );
 
     BOOST_CHECK( error( "ingest_datasheet", { { "ref", "U2" } } ).find( "no datasheet" ) != std::string::npos );
     BOOST_CHECK( error( "ingest_datasheet", { { "ref", "U9" } } ).find( "no symbol" ) != std::string::npos );
@@ -255,7 +273,7 @@ BOOST_AUTO_TEST_CASE( RefPrefersLcscDatasheet )
     // U3 has an LCSC number with a datasheet: its link is used, the Datasheet field is never asked
     error( "ingest_datasheet", { { "ref", "U3" } } );
     BOOST_CHECK_EQUAL( fetches, 2 );
-    BOOST_CHECK( fs::exists( project / ".pcbuddy" / "datasheets" / "ams1117.pdf" ) );
+    BOOST_CHECK( fs::exists( project / "library" / "ams1117.pdf" ) );
 }
 
 
@@ -296,7 +314,39 @@ BOOST_AUTO_TEST_CASE( IngestRunsOffUiWithUiHook )
 
     BOOST_CHECK_EQUAL( uiCalls, 3 );
     BOOST_CHECK_EQUAL( fetchesOnUi, 0 );
-    BOOST_CHECK( fs::exists( project / ".pcbuddy" / "datasheets" / "lm1117.pdf" ) );
+    BOOST_CHECK( fs::exists( project / "library" / "lm1117.pdf" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( LibraryServesOtherProjects )
+{
+    fs::create_directories( project / "library" );
+    std::ofstream( project / "library" / "tps62162.pdf" ) << "%PDF-1.4 fake";
+    std::ofstream( project / "library" / "tps62162.md" ) << FIXTURE;
+    std::ofstream( project / "library" / "dropped.pdf" ) << "%PDF-1.4 fake";
+    fs::last_write_time( project / "library" / "tps62162.md",
+                         fs::last_write_time( project / "library" / "tps62162.pdf" ) + std::chrono::seconds( 5 ) );
+
+    json r = run( "list_datasheets", json::object() );
+    BOOST_CHECK( r["library"] == json( { "dropped.pdf", "tps62162" } ) );
+
+    BOOST_CHECK( !run( "datasheet_search", { { "name", "tps62162" }, { "query", "capacitor" } } )["hits"].empty() );
+
+    // The same file from a project folder reuses that conversion
+    std::ofstream( project / "tps62162.pdf" ) << "%PDF-1.4 fake";
+    BOOST_CHECK_EQUAL( run( "ingest_datasheet", { { "path", "tps62162.pdf" } } )["status"], "ready" );
+    fs::remove( project / "tps62162.pdf" );
+
+    // A different file under that name is not taken for it
+    std::ofstream( project / "tps62162.pdf" ) << "%PDF-1.4 other";
+    fs::remove( project / ".pcbuddy" / "datasheets" / "tps62162.md" );
+    BOOST_CHECK( error( "ingest_datasheet", { { "path", "tps62162.pdf" } } ).find( "python not found" )
+                 != std::string::npos );
+    fs::remove( project / "tps62162.pdf" );
+
+    // Ingesting a library file uses the shared conversion and copies it into the project
+    BOOST_CHECK_EQUAL( run( "ingest_datasheet", { { "path", "tps62162.pdf" } } )["status"], "ready" );
+    BOOST_CHECK( fs::exists( project / ".pcbuddy" / "datasheets" / "tps62162.md" ) );
 }
 
 
@@ -311,8 +361,10 @@ BOOST_AUTO_TEST_CASE( LiveDownload )
         return;
     }
 
-    TOOL_REGISTRY live;
-    RegisterDatasheetTools( live, project.string() );
+    TOOL_REGISTRY   live;
+    DATASHEET_HOOKS own;
+    own.library.clear();
+    RegisterDatasheetTools( live, project.string(), own );
 
     try
     {

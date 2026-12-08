@@ -24,6 +24,7 @@
 #include <kicad_curl/kicad_curl_easy.h>
 
 #include <wx/process.h>
+#include <wx/stdpaths.h>
 #include <wx/utils.h>
 
 #include <algorithm>
@@ -78,9 +79,22 @@ except Exception as e:
     fail(type(e).__name__ + ': ' + str(e), 1)
 )";
 
-const char* INSTALL_HINT = "Install Docling in its own environment:  python3 -m venv ~/.local/share/pcbuddy/docling-venv && "
-                           "~/.local/share/pcbuddy/docling-venv/bin/pip install docling  (or point PCBUDDY_DOCLING_PYTHON "
-                           "at a python that has it).";
+/// The default torch runs on an NVIDIA GPU or Apple's, and falls back to the CPU.  On Linux without an
+/// NVIDIA card the CPU build is asked for, which saves gigabytes.
+std::string installHint()
+{
+    // python -m pip, not bin/pip: the shortcut breaks when the environment folder is moved
+    const std::string pip = "~/.local/share/pcbuddy/docling-venv/bin/python -m pip install ";
+    std::string       install = pip + "docling";
+
+#ifdef __linux__
+    if( !std::filesystem::exists( "/proc/driver/nvidia/version" ) )
+        install = pip + "torch torchvision --index-url https://download.pytorch.org/whl/cpu && " + install;
+#endif
+
+    return "Install Docling in its own environment:  python3 -m venv ~/.local/share/pcbuddy/docling-venv && " + install
+           + "  (or point PCBUDDY_DOCLING_PYTHON at a python that has it).";
+}
 
 
 /// A conversion running in the background, keyed by its Markdown path.
@@ -280,7 +294,7 @@ void startConversion( const fs::path& aSource, const fs::path& aMd, const fs::pa
     std::vector<char*>       argv;
 
     if( fs::path( python ).is_absolute() && !fs::exists( python ) )
-        throw TOOL_ERROR( "python not found at " + python + ".  " + INSTALL_HINT );
+        throw TOOL_ERROR( "python not found at " + python + ".  " + installHint() );
 
     for( std::string& a : args )
         argv.push_back( a.data() );
@@ -291,7 +305,7 @@ void startConversion( const fs::path& aSource, const fs::path& aMd, const fs::pa
     long pid = wxExecute( argv.data(), wxEXEC_ASYNC | wxEXEC_HIDE_CONSOLE );
 
     if( pid <= 0 )
-        throw TOOL_ERROR( "could not run " + python + ".  " + INSTALL_HINT );
+        throw TOOL_ERROR( "could not run " + python + ".  " + installHint() );
 
     jobs()[aMd.string()] = { pid, std::chrono::steady_clock::now() };
 }
@@ -304,8 +318,10 @@ json ingest( const fs::path& aProject, const json& aArgs, const DATASHEET_HOOKS&
     if( aProject.empty() )
         throw TOOL_ERROR( "save the project first; datasheets are cached in its folder" );
 
-    fs::path dir = aProject / ".pcbuddy" / "datasheets";
-    fs::create_directories( dir );
+    fs::path own = aProject / ".pcbuddy" / "datasheets";
+    fs::path shared = aHooks.library.empty() ? own : aHooks.library;
+    fs::create_directories( own );
+    fs::create_directories( shared );
 
     std::string source = aArgs.value( "path", "" );
 
@@ -355,10 +371,10 @@ json ingest( const fs::path& aProject, const json& aArgs, const DATASHEET_HOOKS&
     if( source.empty() )
         throw TOOL_ERROR( "give one of path, url or ref" );
 
-    fs::path src = isUrl( source ) ? download( dir, source, aHooks ) : fs::path( source );
+    fs::path src = isUrl( source ) ? download( shared, source, aHooks ) : fs::path( source );
 
     if( src.is_relative() )
-        src = aProject / src;
+        src = fs::exists( aProject / src ) || !fs::exists( shared / src ) ? aProject / src : shared / src;
 
     if( !fs::exists( src ) )
         throw TOOL_ERROR( "no file " + src.string() );
@@ -367,6 +383,28 @@ json ingest( const fs::path& aProject, const json& aArgs, const DATASHEET_HOOKS&
 
     if( ext != ".pdf" && ext != ".docx" && ext != ".html" && ext != ".htm" )
         throw TOOL_ERROR( "unsupported file type " + ext + "; give a PDF, DOCX or HTML file" );
+
+    // A local file goes into the library too, so another project with the same one reuses its
+    // conversion.  A different file of the same name gets its own, by content.
+    if( src.parent_path() != shared && shared != own && !fresh( own / ( src.stem().string() + ".md" ), src ) )
+    {
+        std::string body = readFile( src );
+        fs::path    copy = shared / src.filename();
+
+        if( fs::exists( copy ) && readFile( copy ) != body )
+        {
+            std::ostringstream hash;
+            hash << std::hex << ( std::hash<std::string>()( body ) & 0xffffff );
+            copy = shared / ( src.stem().string() + "-" + hash.str() + src.extension().string() );
+        }
+
+        if( !fs::exists( copy ) )
+            fs::copy_file( src, copy );
+
+        src = copy;
+    }
+
+    fs::path dir = src.parent_path() == shared ? shared : own;
 
     // The job table and wxExecute belong to the UI thread
     return onUi( [&]() -> json
@@ -379,6 +417,9 @@ json ingest( const fs::path& aProject, const json& aArgs, const DATASHEET_HOOKS&
         {
             if( job != jobs().end() )
                 jobs().erase( job );
+
+            if( dir != own ) // @mentions and the project's list read the project folder
+                fs::copy_file( md, own / md.filename(), fs::copy_options::overwrite_existing );
 
             return summary( md, src );
         }
@@ -395,7 +436,7 @@ json ingest( const fs::path& aProject, const json& aArgs, const DATASHEET_HOOKS&
                 fs::remove( err );
 
                 if( msg.find( "not installed" ) != std::string::npos )
-                    msg += ".  " + std::string( INSTALL_HINT );
+                    msg += ".  " + installHint();
 
                 throw TOOL_ERROR( "conversion failed: " + msg );
             }
@@ -410,7 +451,7 @@ json ingest( const fs::path& aProject, const json& aArgs, const DATASHEET_HOOKS&
             if( !wxProcess::Exists( pid ) )
             {
                 jobs().erase( job );
-                throw TOOL_ERROR( "the converter exited without output; is python working?  " + std::string( INSTALL_HINT ) );
+                throw TOOL_ERROR( "the converter exited without output; is python working?  " + installHint() );
             }
 
             return { { "status", "converting" },
@@ -431,8 +472,8 @@ json ingest( const fs::path& aProject, const json& aArgs, const DATASHEET_HOOKS&
 }
 
 
-/// The cached Markdown for a datasheet name (with or without .md).
-fs::path cached( const fs::path& aProject, std::string aName )
+/// The cached Markdown for a datasheet name (with or without .md): the project's, else the library's.
+fs::path cached( const fs::path& aProject, const fs::path& aLibrary, std::string aName )
 {
     if( aName.size() > 3 && aName.substr( aName.size() - 3 ) == ".md" )
         aName.resize( aName.size() - 3 );
@@ -441,6 +482,9 @@ fs::path cached( const fs::path& aProject, std::string aName )
         throw TOOL_ERROR( "bad datasheet name '" + aName + "'" );
 
     fs::path md = aProject / ".pcbuddy" / "datasheets" / ( aName + ".md" );
+
+    if( !fs::exists( md ) && !aLibrary.empty() )
+        md = aLibrary / ( aName + ".md" );
 
     if( !fs::exists( md ) )
         throw TOOL_ERROR( "no ingested datasheet named " + aName + "; see list_datasheets" );
@@ -482,9 +526,9 @@ std::string numbered( const std::vector<std::string>& aLines, size_t aFrom, size
 }
 
 
-json search( const fs::path& aProject, const json& aArgs )
+json search( const fs::path& aProject, const fs::path& aLibrary, const json& aArgs )
 {
-    fs::path                 md = cached( aProject, aArgs.at( "name" ).get<std::string>() );
+    fs::path                 md = cached( aProject, aLibrary, aArgs.at( "name" ).get<std::string>() );
     std::vector<std::string> lines = readLines( md );
     std::vector<std::string> words;
     std::istringstream       query( lower( aArgs.at( "query" ).get<std::string>() ) );
@@ -541,9 +585,9 @@ json search( const fs::path& aProject, const json& aArgs )
 }
 
 
-json section( const fs::path& aProject, const json& aArgs )
+json section( const fs::path& aProject, const fs::path& aLibrary, const json& aArgs )
 {
-    fs::path                 md = cached( aProject, aArgs.at( "name" ).get<std::string>() );
+    fs::path                 md = cached( aProject, aLibrary, aArgs.at( "name" ).get<std::string>() );
     std::vector<std::string> lines = readLines( md );
     size_t                   from = 0, to = 0;
 
@@ -617,7 +661,7 @@ json section( const fs::path& aProject, const json& aArgs )
 }
 
 
-json list( const fs::path& aProject )
+json list( const fs::path& aProject, const fs::path& aLibrary )
 {
     fs::path dir = aProject / ".pcbuddy" / "datasheets";
     json     out = json::array();
@@ -637,11 +681,106 @@ json list( const fs::path& aProject )
 
     for( const auto& [md, job] : jobs() )
     {
-        if( fs::path( md ).parent_path() == dir )
+        if( fs::path( md ).parent_path() == dir || fs::path( md ).parent_path() == aLibrary )
             converting.push_back( fs::path( md ).stem().string() );
     }
 
-    return { { "datasheets", out }, { "converting", converting } };
+    // Shared ones: converted by name, files still to convert with their extension
+    json library = json::array();
+
+    if( !aLibrary.empty() && fs::is_directory( aLibrary ) )
+    {
+        for( const fs::directory_entry& e : fs::directory_iterator( aLibrary ) )
+        {
+            std::string ext = lower( e.path().extension().string() );
+
+            if( ext == ".md" )
+                library.push_back( e.path().stem().string() );
+            else if( ( ext == ".pdf" || ext == ".docx" || ext == ".html" || ext == ".htm" )
+                     && !fs::exists( aLibrary / ( e.path().stem().string() + ".md" ) ) )
+                library.push_back( e.path().filename().string() );
+        }
+    }
+
+    std::sort( library.begin(), library.end() );
+
+    return { { "datasheets", out }, { "converting", converting }, { "library", library } };
+}
+
+
+json ratings( const json& aArgs )
+{
+    // Typical junction-to-ambient figures from the MCP1754 datasheet; the part's own figure is better
+    static const std::vector<std::pair<std::string, double>> PACKAGES = {
+        { "SOT-223", 62 }, { "SOT-89", 153 }, { "SOT-23-5", 256 }, { "SOT-23", 336 }
+    };
+
+    double ambient = aArgs.value( "ambient_c", 50.0 );
+    json   out = { { "ambient_c", ambient }, { "heat", json::array() }, { "voltage", json::array() } };
+    bool   ok = true;
+
+    for( const json& h : aArgs.value( "heat", json::array() ) )
+    {
+        std::string ref = h.at( "ref" ).get<std::string>();
+        double      power = h.value( "power_w", -1.0 );
+        double      theta = h.value( "theta_ja", 0.0 );
+        double      tjMax = h.value( "tj_max_c", 125.0 );
+        std::string source = "given";
+
+        if( power < 0 )
+        {
+            if( !h.contains( "vin_v" ) || !h.contains( "vout_v" ) || !h.contains( "current_a" ) )
+                throw TOOL_ERROR( ref + ": give power_w, or vin_v, vout_v and current_a" );
+
+            power = ( h["vin_v"].get<double>() - h["vout_v"].get<double>() ) * h["current_a"].get<double>();
+        }
+
+        if( theta <= 0 )
+        {
+            std::string package = h.value( "package", "" );
+
+            for( const auto& [name, typical] : PACKAGES )
+            {
+                if( package.find( name ) != std::string::npos )
+                {
+                    theta = typical;
+                    source = "typical for " + name + "; check the datasheet";
+                    break;
+                }
+            }
+        }
+
+        if( theta <= 0 )
+            throw TOOL_ERROR( ref + ": give theta_ja from its datasheet" );
+
+        double      tj = ambient + power * theta;
+        std::string verdict = tj > tjMax ? "too_hot" : tj > tjMax - 20 ? "marginal" : "ok";
+        ok = ok && verdict == "ok";
+
+        out["heat"].push_back( { { "ref", ref },
+                                 { "power_w", std::round( power * 100 ) / 100 },
+                                 { "theta_ja", theta },
+                                 { "theta_ja_source", source },
+                                 { "junction_c", std::round( tj ) },
+                                 { "max_c", tjMax },
+                                 { "verdict", verdict } } );
+    }
+
+    for( const json& v : aArgs.value( "voltage", json::array() ) )
+    {
+        double      applied = v.at( "applied_v" ).get<double>();
+        double      rating = v.at( "rating_v" ).get<double>();
+        std::string verdict = applied > rating ? "over_rating" : applied > 0.8 * rating ? "marginal" : "ok";
+        ok = ok && verdict == "ok";
+
+        out["voltage"].push_back( { { "ref", v.at( "ref" ) },
+                                    { "applied_v", applied },
+                                    { "rating_v", rating },
+                                    { "verdict", verdict } } );
+    }
+
+    out["ok"] = ok;
+    return out;
 }
 
 
@@ -687,6 +826,12 @@ std::string DoclingPython()
 }
 
 
+fs::path DefaultDatasheetLibrary()
+{
+    return fs::path( std::string( wxStandardPaths::Get().GetDocumentsDir().utf8_string() ) ) / "PCBuddy" / "datasheets";
+}
+
+
 void RegisterDatasheetTools( TOOL_REGISTRY& aTools, const std::string& aProjectDir, DATASHEET_HOOKS aHooks )
 {
     fs::path project( aProjectDir );
@@ -726,7 +871,7 @@ void RegisterDatasheetTools( TOOL_REGISTRY& aTools, const std::string& aProjectD
              "name":{"type":"string","description":"Datasheet name from ingest_datasheet or list_datasheets"},
              "query":{"type":"string","description":"Keywords, e.g. 'pin configuration' or 'typical application'"},
              "max_hits":{"type":"integer","description":"1-10, default 5"}},"required":["name","query"]})",
-         [project]( const json& a ) { return search( project, a ); } );
+         [project, library = aHooks.library]( const json& a ) { return search( project, library, a ); } );
 
     add( aTools, "datasheet_section",
          "Read part of an ingested datasheet: a whole section by heading (up to the next heading of the same "
@@ -737,8 +882,31 @@ void RegisterDatasheetTools( TOOL_REGISTRY& aTools, const std::string& aProjectD
              "line":{"type":"integer","description":"1-based start line, when no heading is given"},
              "count":{"type":"integer","description":"Lines to read from line, default 80, max 400"}},
              "required":["name"]})",
-         [project]( const json& a ) { return section( project, a ); } );
+         [project, library = aHooks.library]( const json& a ) { return section( project, library, a ); } );
 
-    add( aTools, "list_datasheets", "List the datasheets ingested for this project and those still converting.",
-         R"({"type":"object","properties":{}})", [project]( const json& ) { return list( project ); } );
+    add( aTools, "list_datasheets",
+         "List the datasheets ingested for this project, those still converting, and the library shared by all "
+         "projects.  A library name works in datasheet_search and datasheet_section; one with an extension is "
+         "not converted yet: give it as ingest_datasheet's path.",
+         R"({"type":"object","properties":{}})",
+         [project, library = aHooks.library]( const json& ) { return list( project, library ); } );
+
+    add( aTools, "check_ratings",
+         "Check parts for heat and voltage rating; run it for every linear regulator, and for every part fed from "
+         "the input rail (give the worst-case voltage: the TVS clamp voltage when one protects the rail).  Take the "
+         "numbers from the datasheets and the design, not from memory.",
+         R"({"type":"object","properties":{
+             "heat":{"type":"array","items":{"type":"object","properties":{
+                 "ref":{"type":"string"},
+                 "vin_v":{"type":"number"},"vout_v":{"type":"number"},"current_a":{"type":"number"},
+                 "power_w":{"type":"number","description":"Instead of vin_v, vout_v, current_a for other parts"},
+                 "theta_ja":{"type":"number","description":"C/W from the datasheet"},
+                 "package":{"type":"string","description":"Footprint name; a typical theta_ja when none is given"},
+                 "tj_max_c":{"type":"number","description":"default 125"}},"required":["ref"]}},
+             "voltage":{"type":"array","items":{"type":"object","properties":{
+                 "ref":{"type":"string"},"applied_v":{"type":"number"},
+                 "rating_v":{"type":"number","description":"Absolute maximum"}},
+                 "required":["ref","applied_v","rating_v"]}},
+             "ambient_c":{"type":"number","description":"default 50"}}})",
+         []( const json& a ) { return ratings( a ); } );
 }

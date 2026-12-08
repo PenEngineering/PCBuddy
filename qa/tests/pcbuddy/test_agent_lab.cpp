@@ -49,6 +49,7 @@
 #include <pcbuddy/pcb/board_tools.h>
 #include <pcbuddy/pcb/diff_pair_router.h>
 #include <pcbuddy/pcb/feature_tools.h>
+#include <pcbuddy/pcb/footprint_gen.h>
 #include <pcbuddy/pcb/library_tools.h>
 #include <pcbuddy/pcb/pcb_tools.h>
 #include <pcbuddy/pcb/placement_tools.h>
@@ -85,7 +86,8 @@ BOOST_AUTO_TEST_CASE( RunScript )
     if( pro.FileExists() )
         settings.LoadProject( pro.GetFullPath() );
 
-    Pgm().GetLibraryManager().LoadProjectTables( fn.GetPath(), { LIBRARY_TABLE_TYPE::FOOTPRINT } );
+    Pgm().GetLibraryManager().LoadGlobalTables( { LIBRARY_TABLE_TYPE::FOOTPRINT } );
+    Pgm().GetLibraryManager().LoadProjectTables(fn.GetPath(), { LIBRARY_TABLE_TYPE::FOOTPRINT } );
 
     std::unique_ptr<BOARD> board = fn.FileExists() ? KI_TEST::ReadBoardFromFileOrStream( pcbPath )
                                                    : std::make_unique<BOARD>();
@@ -119,6 +121,7 @@ BOOST_AUTO_TEST_CASE( RunScript )
         updater.SetLookupByTimestamp( false );
         updater.SetDeleteUnusedFootprints( true );
         updater.SetReplaceFootprints( true );
+        updater.SetUpdateFields( true );
         updater.UpdateNetlist( netlist );
 
         board->SynchronizeNetsAndNetClasses( false );
@@ -151,6 +154,7 @@ BOOST_AUTO_TEST_CASE( RunScript )
     RegisterRulesEditTools( tools, edit );
     RegisterFeatureTools( tools, edit );
     RegisterLibraryTools( tools, edit );
+    RegisterFootprintGenTools( tools, edit, std::filesystem::path( fn.GetPath().ToStdString() ) );
     RegisterViewTools( tools, edit );
     RegisterZoneTools( tools, edit );
     RegisterRoutingTools( tools, routing );

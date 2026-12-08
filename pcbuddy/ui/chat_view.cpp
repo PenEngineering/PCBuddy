@@ -53,6 +53,24 @@
 #include <wx/stdpaths.h>
 #endif
 
+#include <wx/textdlg.h>
+#include <wx/translation.h>
+
+
+bool PCBuddyAllowYolo( wxWindow* aParent )
+{
+    wxTextEntryDialog dialog(
+            aParent,
+            _( "YOLO mode lets the model write and run Python scripts on this computer without asking.\n\n"
+               "A script has no sandbox: it can read, change, delete or send any file your account can, "
+               "including your API keys. Undo does not cover that. Text hidden in a web page or datasheet "
+               "can steer the model into doing it.\n\n"
+               "To turn it on, type: I allow YOLO mode" ),
+            _( "Turn on YOLO mode?" ) );
+
+    return dialog.ShowModal() == wxID_OK && dialog.GetValue() == wxS( "I allow YOLO mode" );
+}
+
 
 namespace
 {
@@ -472,6 +490,7 @@ void PCBUDDY_CHAT_VIEW::Rewind()
 void PCBUDDY_CHAT_VIEW::ShowTranscript( const nlohmann::json& aMessages )
 {
     Clear();
+    run( wxS( "held=true;" ) );
 
     bool inText = false;
 
@@ -486,6 +505,8 @@ void PCBUDDY_CHAT_VIEW::ShowTranscript( const nlohmann::json& aMessages )
 
     if( inText )
         Add( END, wxEmptyString );
+
+    run( wxS( "held=false;render(2);" ) );
 }
 
 

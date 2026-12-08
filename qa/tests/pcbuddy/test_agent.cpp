@@ -86,9 +86,12 @@ public:
 
     long ContextWindow() override { return window; }
 
+    bool SupportsToolImages() override { return vision; }
+
     std::deque<REPLY> script;
     std::vector<json> requests;
     long              window = 0;
+    bool              vision = true;
 };
 
 
@@ -422,6 +425,90 @@ BOOST_AUTO_TEST_CASE( PlanModeRejectsEditCall )
 }
 
 
+BOOST_AUTO_TEST_CASE( BatchRunsCallsInOrderAndStopsAtTheFirstError )
+{
+    json calls = json::array( { { { "tool", "move_footprint" } },
+                                { { "tool", "get_board_summary" } },
+                                { { "tool", "nope" } },
+                                { { "tool", "move_footprint" } } } );
+
+    backend.script = { { toolUseMessage( "batch", { { "calls", calls } } ) }, { textMessage( "done" ) } };
+
+    agent.Run( "go", AGENT_MODE::AUTO );
+
+    BOOST_CHECK_EQUAL( moveRuns, 1 );
+    BOOST_CHECK_EQUAL( summaryRuns, 1 );
+
+    const json& result = backend.requests[1]["messages"][2]["content"][0];
+    BOOST_CHECK( result["is_error"] == true );
+
+    json out = json::parse( result["content"].get<std::string>() );
+    BOOST_CHECK_EQUAL( out["results"].size(), 3u );
+    BOOST_CHECK_EQUAL( out["not_run"], 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( BatchKeepsPlanModeRules )
+{
+    json calls = json::array( { { { "tool", "move_footprint" } } } );
+
+    backend.script = { { toolUseMessage( "batch", { { "calls", calls } } ) }, { textMessage( "sorry" ) } };
+
+    agent.Run( "plan", AGENT_MODE::PLAN );
+
+    BOOST_CHECK_EQUAL( moveRuns, 0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( ScriptNeedsYolo )
+{
+    backend.script = { { toolUseMessage( "run_script", { { "code", "tool('move_footprint')" } } ) },
+                       { textMessage( "sorry" ) } };
+
+    agent.Run( "go", AGENT_MODE::AUTO );
+
+    BOOST_CHECK_EQUAL( moveRuns, 0 );
+    BOOST_CHECK( backend.requests[1]["messages"][2]["content"][0]["is_error"] == true );
+}
+
+
+#ifndef _WIN32
+BOOST_AUTO_TEST_CASE( YoloScriptCallsToolsAndPrints )
+{
+    tools.SetYolo( true );
+
+    std::string code = "for i in range(3):\n    tool('move_footprint')\n"
+                       "print('seen', tool('get_board_summary')['footprints'])";
+
+    backend.script = { { toolUseMessage( "run_script", { { "code", code } } ) },
+                       { textMessage( "done" ) } };
+
+    agent.Run( "go", AGENT_MODE::AUTO );
+
+    BOOST_CHECK_EQUAL( moveRuns, 3 );
+
+    const json& result = backend.requests[1]["messages"][2]["content"][0];
+    BOOST_CHECK( !result.contains( "is_error" ) );
+    BOOST_CHECK_EQUAL( result["content"], "seen 3\n" );
+}
+
+
+BOOST_AUTO_TEST_CASE( YoloScriptReportsItsFailure )
+{
+    tools.SetYolo( true );
+
+    backend.script = { { toolUseMessage( "run_script", { { "code", "tool('nope')" } } ) },
+                       { textMessage( "done" ) } };
+
+    agent.Run( "go", AGENT_MODE::AUTO );
+
+    const json& result = backend.requests[1]["messages"][2]["content"][0];
+    BOOST_CHECK( result["is_error"] == true );
+    BOOST_CHECK( result["content"].get<std::string>().find( "RuntimeError" ) != std::string::npos );
+}
+#endif
+
+
 BOOST_AUTO_TEST_CASE( MaxTokensEmitsError )
 {
     // Two cut-off replies are continued; the third ends the run
@@ -635,6 +722,14 @@ BOOST_AUTO_TEST_CASE( AutoModeNeverAsks )
 
     BOOST_CHECK( asked.empty() );
     BOOST_CHECK_EQUAL( moveRuns, 1 );
+
+    // Unless the tool asks in Auto too
+    tools.RequireConfirm( "move_footprint", true );
+    backend.script = { { toolUseMessage( "move_footprint", json::object() ) }, { textMessage( "ok" ) } };
+    agent.Run( "move it", AGENT_MODE::AUTO );
+
+    BOOST_CHECK_EQUAL( asked.size(), 1u );
+    BOOST_CHECK_EQUAL( moveRuns, 1 );
 }
 
 
@@ -663,6 +758,32 @@ BOOST_AUTO_TEST_CASE( ApprovalAnswerAndCancel )
     approval.Cancel();
     waiter.join();
     BOOST_CHECK( !second );
+}
+
+
+BOOST_AUTO_TEST_CASE( NoImagesSentWithoutVision )
+{
+    tools.Register( { "view_board", "View", json::object(), false, TOOL_DOMAIN::PCB,
+                      []( const json& ) { return json{ { "ok", true }, { "_image", { { "media_type", "image/png" }, { "data", "QUJD" } } } }; } } );
+
+    // A tool picture enters the history while the model can see, then the user switches model and pastes one
+    backend.script = { { toolUseMessage( "view_board", json::object() ) }, { textMessage( "seen" ) },
+                       { textMessage( "blind" ) } };
+
+    agent.Run( "look", AGENT_MODE::PLAN );
+    backend.vision = false;
+    agent.Run( "and this", AGENT_MODE::PLAN, { { "image/png", "UEFTVEVE" } } );
+
+    std::string sent = backend.requests.back()["messages"].dump();
+    BOOST_CHECK( sent.find( "\"image\"" ) == std::string::npos );
+    BOOST_CHECK( sent.find( "QUJD" ) == std::string::npos );
+    BOOST_CHECK( sent.find( "UEFTVEVE" ) == std::string::npos );
+    BOOST_CHECK( sent.find( "this model cannot read pictures" ) != std::string::npos );
+
+    // The history keeps them, for a switch back
+    std::string kept = agent.Messages().dump();
+    BOOST_CHECK( kept.find( "QUJD" ) != std::string::npos );
+    BOOST_CHECK( kept.find( "UEFTVEVE" ) != std::string::npos );
 }
 
 
@@ -709,7 +830,7 @@ BOOST_AUTO_TEST_CASE( OnlyLastTwoImagesSent )
 
 BOOST_AUTO_TEST_CASE( LongHistoryIsSummarized )
 {
-    backend.window = 2000;
+    backend.window = 3000;
     agent.SetMessages( longHistory( 6, 3000 ) );
 
     backend.script = { { textMessage( "Board has 3 footprints; user wants 0.2 mm tracks." ) },
@@ -859,7 +980,7 @@ BOOST_AUTO_TEST_CASE( HistoryOverTheWindowIsNeverSent )
 
 BOOST_AUTO_TEST_CASE( SummaryRestoresAfterReload )
 {
-    backend.window = 2000;
+    backend.window = 3000;
     agent.SetMessages( longHistory( 6, 3000 ) );
     backend.script = { { textMessage( "Summary of the board." ) }, { textMessage( "ok" ) } };
     agent.Run( "next", AGENT_MODE::PLAN );
@@ -953,6 +1074,23 @@ BOOST_AUTO_TEST_CASE( AutoCompactFollowsTheSetting )
     backend.script = { { textMessage( "Summary of the board." ) }, { textMessage( "ok" ) } };
     agent.Run( "again", AGENT_MODE::PLAN );
     BOOST_CHECK_EQUAL( backend.requests.size(), 2u );
+    BOOST_CHECK( agent.Summary().is_object() );
+}
+
+
+BOOST_AUTO_TEST_CASE( AutoCompactTrustsTheModelsCount )
+{
+    // The estimate stays far under the setting; the model says the request was over it
+    backend.window = 1000000;
+    agent.SetMessages( longHistory( 6, 6000 ) );
+    agent.SetAutoCompact( 100000 );
+
+    backend.script = { { textMessage( "ok", "end_turn", 120000 ) } };
+    agent.Run( "next", AGENT_MODE::PLAN );
+    BOOST_CHECK( agent.Summary().is_null() );
+
+    backend.script = { { textMessage( "Summary of the board." ) }, { textMessage( "ok" ) } };
+    agent.Run( "again", AGENT_MODE::PLAN );
     BOOST_CHECK( agent.Summary().is_object() );
 }
 

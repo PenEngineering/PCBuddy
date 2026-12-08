@@ -47,7 +47,7 @@ public:
     /// The model's context window in tokens as the provider reports it, or 0 when unknown.
     virtual long ContextWindow() { return 0; }
 
-    /// Whether a tool result may carry an image block.  Anthropic does; DeepSeek's endpoint does not.
+    /// Whether a request may carry image blocks.  Anthropic does; DeepSeek's endpoint does not.
     virtual bool SupportsToolImages() { return true; }
 };
 
