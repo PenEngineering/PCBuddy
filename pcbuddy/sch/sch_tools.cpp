@@ -157,10 +157,26 @@ SCH_PIN* findPin( SCH_EDIT_SESSION& aS, const json& aEnd, SCH_SCREEN*& aScreen )
 }
 
 
-void addLabel( SCH_EDIT_SESSION& aS, const wxString& aName, const SCH_PIN& aPin, SCH_SCREEN* aScreen, bool aGlobal )
+/// A net label on aPin; a power net gets its power symbol instead, and then that is what is returned.
+std::optional<json> addLabel( SCH_EDIT_SESSION& aS, const wxString& aName, SCH_PIN& aPin, SCH_SCREEN* aScreen,
+                              bool aGlobal )
 {
     if( aName.IsEmpty() )
         throw TOOL_ERROR( "empty net name" );
+
+    for( const SCH_SHEET_PATH& sheet : aS.schematic->Hierarchy() )
+    {
+        if( sheet.LastScreen() != aScreen )
+            continue;
+
+        if( std::optional<json> power = PCBuddyPowerAtPin( aS, aName, aPin, sheet ) )
+            return power;
+
+        break;
+    }
+
+    if( PCBuddyPinNamed( aScreen, aPin.GetPosition(), aName, aGlobal ) )
+        return std::nullopt;
 
     SCH_LABEL_BASE* label = aGlobal ? static_cast<SCH_LABEL_BASE*>( new SCH_GLOBALLABEL( aPin.GetPosition(), aName ) )
                                     : new SCH_LABEL( aPin.GetPosition(), aName );
@@ -171,6 +187,7 @@ void addLabel( SCH_EDIT_SESSION& aS, const wxString& aName, const SCH_PIN& aPin,
         PCBuddyAddWires( aS, aScreen, stub );
 
     place( aS, label, aScreen );
+    return std::nullopt;
 }
 
 
@@ -286,6 +303,7 @@ json checkLayout( SCH_EDIT_SESSION& aS )
     const int        shrink = -schIUScale.mmToIU( 0.1 ); // touching is fine, overlapping is not
 
     json                 bodies = json::array(), texts = json::array(), dangling = json::array();
+    json                 offPage = json::array();
     bool                 truncated = false;
     std::set<SCH_SCREEN*> seen;
 
@@ -378,6 +396,14 @@ json checkLayout( SCH_EDIT_SESSION& aS )
                 i.box.Normalize().Inflate( shrink );
         }
 
+        BOX2I page( { 0, 0 }, screen->GetPageSettings().GetSizeIU( schIUScale.IU_PER_MILS ) );
+
+        for( const LAYOUT_ITEM& b : body )
+        {
+            if( !page.Contains( b.box ) && offPage.size() < LAYOUT_CAP )
+                offPage.push_back( b.name );
+        }
+
         for( size_t i = 0; i < body.size(); ++i )
         {
             for( size_t j = i + 1; j < body.size(); ++j )
@@ -418,11 +444,154 @@ json checkLayout( SCH_EDIT_SESSION& aS )
         }
     }
 
-    return json{ { "clean", bodies.empty() && texts.empty() && dangling.empty() },
+    return json{ { "clean", bodies.empty() && texts.empty() && dangling.empty() && offPage.empty() },
+                 { "off_page", offPage },
                  { "overlapping_symbols", bodies },
                  { "text_collisions", texts },
                  { "dangling_labels", dangling },
                  { "truncated", truncated } };
+}
+
+
+/**
+ * Move symbol text that check_layout would flag to a free spot beside its symbol.  Parts, wires and labels
+ * stay where they are, so no connection can change.
+ */
+json tidyFields( SCH_EDIT_SESSION& aS )
+{
+    const int             step = schIUScale.MilsToIU( 50 );
+    const int             shrink = -schIUScale.mmToIU( 0.1 );
+    int                   moved = 0;
+    json                  left = json::array();
+    std::set<SCH_SCREEN*> seen;
+
+    for( const SCH_SHEET_PATH& path : aS.schematic->Hierarchy() )
+    {
+        SCH_SCREEN* screen = path.LastScreen();
+
+        if( !seen.insert( screen ).second )
+            continue;
+
+        std::vector<SCH_ITEM*> items( screen->Items().begin(), screen->Items().end() );
+
+        for( SCH_ITEM* item : items )
+        {
+            if( item->Type() != SCH_SYMBOL_T )
+                continue;
+
+            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
+
+            for( SCH_FIELD& field : symbol->GetFields() )
+            {
+                if( !field.IsVisible() || field.GetText().IsEmpty() )
+                    continue;
+
+                // Whether the field's text, in aBox, lies on anything; its own symbol only counts for a new spot
+                auto hits = [&]( BOX2I aBox, bool aOwnToo )
+                {
+                    aBox.Normalize().Inflate( shrink );
+
+                    for( SCH_ITEM* other : items )
+                    {
+                        if( other->Type() == SCH_LINE_T )
+                        {
+                            SCH_LINE* wire = static_cast<SCH_LINE*>( other );
+
+                            if( wire->IsWire() && aBox.Intersects( wire->GetStartPoint(), wire->GetEndPoint() ) )
+                                return true;
+                        }
+                        else if( other->Type() == SCH_SYMBOL_T )
+                        {
+                            SCH_SYMBOL* s = static_cast<SCH_SYMBOL*>( other );
+                            bool        own = s == symbol;
+
+                            if( ( !own || aOwnToo ) && aBox.Intersects( s->GetBodyBoundingBox() ) )
+                                return true;
+
+                            for( SCH_PIN* pin : s->GetPins( &path ) )
+                            {
+                                if( ( !own || aOwnToo ) && pin->GetLength() > 0
+                                    && aBox.Intersects( pin->GetPinRoot(), pin->GetPosition() ) )
+                                    return true;
+                            }
+
+                            for( const SCH_FIELD& f : s->GetFields() )
+                            {
+                                if( &f != &field && f.IsVisible() && !f.GetText().IsEmpty()
+                                    && aBox.Intersects( f.GetBoundingBox() ) )
+                                    return true;
+                            }
+                        }
+                        else if( other->IsType( { SCH_LABEL_T, SCH_GLOBAL_LABEL_T, SCH_HIER_LABEL_T, SCH_SHEET_T } )
+                                 && aBox.Intersects( other->GetBoundingBox() ) )
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                };
+
+                BOX2I box = field.GetBoundingBox();
+                box.Normalize();
+
+                if( !hits( box, false ) )
+                    continue;
+
+                BOX2I    body = symbol->GetBodyBoundingBox();
+                VECTOR2I centre = body.Centre();
+                int      w = box.GetWidth(), h = box.GetHeight();
+                bool     placed = false;
+
+                for( int k = 1; k <= 6 && !placed; ++k )
+                {
+                    int gap = k * step;
+
+                    for( int row : { 0, -1, 1, -2, 2 } )
+                    {
+                        int      y = centre.y + row * ( h + step / 4 );
+                        VECTOR2I spots[] = { { body.GetRight() + gap + w / 2, y },
+                                             { body.GetLeft() - gap - w / 2, y },
+                                             { centre.x + row * step * 2, body.GetTop() - gap - h / 2 },
+                                             { centre.x + row * step * 2, body.GetBottom() + gap + h / 2 } };
+
+                        for( const VECTOR2I& spot : spots )
+                        {
+                            VECTOR2I shift = spot - box.Centre();
+                            BOX2I    there = box;
+                            there.Move( shift );
+
+                            if( hits( there, true ) )
+                                continue;
+
+                            if( aS.proposal )
+                                aS.proposal->Record( symbol, CHT_MODIFY, symbol->GetRef( &path, false ) );
+
+                            auto apply = [&]() { field.SetPosition( field.GetPosition() + shift ); };
+
+                            if( aS.modifyItem )
+                                aS.modifyItem( symbol, screen, apply );
+                            else
+                                apply();
+
+                            aS.dirty = true;
+                            ++moved;
+                            placed = true;
+                            break;
+                        }
+
+                        if( placed )
+                            break;
+                    }
+                }
+
+                if( !placed )
+                    left.push_back( utf8( symbol->GetRef( &path, false ) + wxS( " " ) + field.GetName() ) );
+            }
+        }
+    }
+
+    return json{ { "moved", moved }, { "no_free_spot", left } };
 }
 
 } // namespace
@@ -442,8 +611,8 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
          } );
 
     add( aTools, "list_symbols",
-         "Symbols with reference, value, footprint and library id, optionally filtered by a substring of the "
-         "reference or value. At most 200 are returned; \"truncated\" says if more matched.",
+         "Symbols with reference, value, footprint, library id and position on their sheet in mm, optionally "
+         "filtered by a substring of the reference or value. At most 200 are returned; \"truncated\" says if more matched.",
          R"({"type":"object","properties":{"filter":{"type":"string"}}})", false,
          [&aS]( const json& a )
          {
@@ -470,7 +639,9 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
                  out.push_back( { { "ref", utf8( name ) },
                                   { "value", utf8( value ) },
                                   { "footprint", utf8( ref.GetFootprint() ) },
-                                  { "lib_id", utf8( ref.GetSymbol()->GetLibId().Format() ) } } );
+                                  { "lib_id", utf8( ref.GetSymbol()->GetLibId().Format() ) },
+                                  { "x_mm", schIUScale.IUTomm( ref.GetSymbol()->GetPosition().x ) },
+                                  { "y_mm", schIUScale.IUTomm( ref.GetSymbol()->GetPosition().y ) } } );
              }
 
              return json{ { "symbols", out }, { "truncated", truncated } };
@@ -519,8 +690,8 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
     add( aTools, "add_symbol",
          "Place a library symbol on sheet (a path or name from list_sheets; default the root) at a position in mm "
          "(snapped to the 50 mil grid) and give it the next free reference. Returns the reference. A spot that runs "
-         "into other symbols, fields or labels is moved to the nearest free one (\"moved_to\" says where); fields "
-         "are placed clear of the wiring. A multi-unit part (a dual op amp) places unit 1; place each further "
+         "into other symbols, fields or labels, or would put a pin on existing wiring, is moved to the nearest free "
+         "one (\"moved_to\" says where; connect it with connect or add_label); fields are placed clear of the wiring. A multi-unit part (a dual op amp) places unit 1; place each further "
          "unit with unit and the part's ref. Fails if lib_id is not in the schematic or the libraries.",
          R"({"type":"object","properties":{"lib_id":{"type":"string"},"value":{"type":"string"},)"
          R"("footprint":{"type":"string"},"x_mm":{"type":"number"},"y_mm":{"type":"number"},)"
@@ -551,7 +722,7 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              if( unit > 1 && !a.contains( "ref" ) )
                  throw TOOL_ERROR( "add_symbol: a further unit needs the ref of the part it belongs to" );
 
-             auto symbol = std::make_unique<SCH_SYMBOL>( *lib, id, &sheet, unit, 0, at );
+             auto symbol = std::make_unique<SCH_SYMBOL>( *lib, id, &sheet, unit, BODY_STYLE::BASE, at );
 
              wxString prefix = lib->GetReferenceField().GetText();
 
@@ -587,8 +758,8 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
          } );
 
     add( aTools, "add_label",
-         "Put a net label on a pin. A local label joins nets only on its own sheet; global=true also joins power "
-         "nets such as GND and +3.3V by name.",
+         "Put a net label on a pin. A local label joins nets only on its own sheet. A power net (GND, +3V3 ...) "
+         "gets its power symbol instead of a label.",
          R"({"type":"object","properties":{"name":{"type":"string"},"ref":{"type":"string"},)"
          R"("pin":{"type":"string"},"global":{"type":"boolean"}},"required":["name","ref","pin"]})",
          true,
@@ -597,9 +768,9 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              SCH_SCREEN* screen = nullptr;
              SCH_PIN*    pin = findPin( aS, a, screen );
 
-             addLabel( aS, wxString::FromUTF8( a.at( "name" ).get<std::string>() ), *pin, screen,
-                       a.value( "global", false ) );
-             return json{ { "labelled", true } };
+             return addLabel( aS, wxString::FromUTF8( a.at( "name" ).get<std::string>() ), *pin, screen,
+                              a.value( "global", false ) )
+                     .value_or( json{ { "labelled", true } } );
          } );
 
     add( aTools, "connect",
@@ -617,9 +788,9 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
 
              if( to.contains( "net" ) )
              {
-                 addLabel( aS, wxString::FromUTF8( to["net"].get<std::string>() ), *from, fromScreen,
-                           to.value( "global", false ) );
-                 return json{ { "connected", "net" } };
+                 return addLabel( aS, wxString::FromUTF8( to["net"].get<std::string>() ), *from, fromScreen,
+                                  to.value( "global", false ) )
+                         .value_or( json{ { "connected", "net" } } );
              }
 
              SCH_SCREEN* toScreen = nullptr;
@@ -629,7 +800,7 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              if( toScreen != fromScreen )
                  throw TOOL_ERROR( "connect: a wire cannot cross sheets; connect to a net instead" );
 
-             PCBuddyAddWires( aS, fromScreen, { p1, VECTOR2I( p2.x, p1.y ), p2 } );
+             PCBuddyAddWires( aS, fromScreen, PCBuddyElbow( fromScreen, p1, p2 ) );
              return json{ { "connected", "wire" } };
          } );
 
@@ -714,8 +885,8 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
 
     add( aTools, "check_layout",
          "Check how the schematic reads: overlapping symbol bodies, colliding text (visible reference, value "
-         "and other fields, and labels, with each other, or lying on another symbol's body, a pin or a wire) and "
-         "dangling labels (anchor touching no pin or wire). Each finding names both items (ref, \"ref Field\", "
+         "and other fields, and labels, with each other, or lying on another symbol's body, a pin or a wire), "
+         "dangling labels (anchor touching no pin or wire) and symbols off the page (set_page_size).Each finding names both items (ref, \"ref Field\", "
          "\"ref.pin\", {wire} or {label,id}) and where they meet as [x_mm, y_mm]; \"clean\" is true when there are "
          "none. Run it after placing and connecting, and fix everything it reports with move_symbol, edit_label "
          "or delete_label. A power symbol sits on its pin, so to clear its text delete it and call "
@@ -725,6 +896,13 @@ void RegisterSchTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
          [&aS]( const json& ) { return checkLayout( aS ); } );
 
     aTools.SetFinishCheck( "check_layout" );
+
+    add( aTools, "tidy_fields",
+         "Move every reference, value or other symbol text that lies on a wire, pin, label, part or other text to "
+         "a free spot beside its symbol, on all sheets. Changes no connections. Use it for check_layout's text "
+         "findings before moving any part. Returns how many moved and those with no free spot.",
+         R"({"type":"object","properties":{}})", true,
+         [&aS]( const json& ) { return tidyFields( aS ); } );
 
     aTools.RequireConfirm( "update_pcb_from_schematic" );
     RegisterGuidelineTool( aTools );

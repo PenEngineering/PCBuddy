@@ -22,6 +22,7 @@
 
 #include <sch_io/sch_io.h>
 #include <sch_io/sch_io_mgr.h>
+#include <connection_graph.h>
 #include <sch_connection.h>
 #include <sch_junction.h>
 #include <sch_label.h>
@@ -34,6 +35,7 @@
 #include <sch_sheet_pin.h>
 #include <sch_symbol.h>
 #include <schematic.h>
+#include <trigo.h>
 #include <project/net_settings.h>
 #include <wildcards_and_files_ext.h>
 
@@ -44,6 +46,7 @@
 
 #include <deque>
 #include <map>
+#include <set>
 
 using json = nlohmann::json;
 
@@ -368,6 +371,76 @@ json addSheetPin( SCH_EDIT_SESSION& aS, const json& aArgs )
 }
 
 
+/// Throw when a wire through aPath would touch two differently named nets, which shorts them.
+void rejectShort( SCH_EDIT_SESSION& aS, const SCH_SHEET_PATH& aSheet, const std::vector<VECTOR2I>& aPath,
+                  const char* aTool )
+{
+    if( aS.dirty )
+    {
+        aS.schematic->ConnectionGraph()->Recalculate( aS.schematic->Hierarchy(), true );
+        aS.dirty = false;
+    }
+
+    std::set<wxString> nets;
+
+    auto take = [&]( SCH_ITEM* aItem )
+    {
+        SCH_CONNECTION* conn = aItem->Connection( &aSheet );
+        wxString        name = conn ? conn->Name() : wxString();
+
+        if( !name.IsEmpty() && !name.StartsWith( wxS( "Net-(" ) ) && !name.StartsWith( wxS( "unconnected-" ) ) )
+            nets.insert( name );
+    };
+
+    auto onPath = [&]( const VECTOR2I& aAt )
+    {
+        for( size_t i = 1; i < aPath.size(); ++i )
+        {
+            if( TestSegmentHit( aAt, aPath[i - 1], aPath[i], 0 ) )
+                return true;
+        }
+
+        return false;
+    };
+
+    for( SCH_ITEM* item : aSheet.LastScreen()->Items() )
+    {
+        if( item->Type() == SCH_SYMBOL_T )
+        {
+            for( SCH_PIN* pin : static_cast<SCH_SYMBOL*>( item )->GetPins( &aSheet ) )
+            {
+                if( onPath( pin->GetPosition() ) )
+                    take( pin );
+            }
+
+            continue;
+        }
+
+        std::vector<VECTOR2I> points = item->GetConnectionPoints();
+        bool                  touches = std::any_of( points.begin(), points.end(), onPath );
+
+        // A corner or end of the new wire landing along an old one joins it too
+        if( !touches && item->Type() == SCH_LINE_T && static_cast<SCH_LINE*>( item )->IsWire() )
+        {
+            SCH_LINE* line = static_cast<SCH_LINE*>( item );
+
+            for( const VECTOR2I& at : aPath )
+                touches |= TestSegmentHit( at, line->GetStartPoint(), line->GetEndPoint(), 0 );
+        }
+
+        if( touches )
+            take( item );
+    }
+
+    if( nets.size() > 1 )
+    {
+        throw TOOL_ERROR( std::string( aTool ) + ": the wire would join " + utf8( *nets.begin() ) + " and "
+                          + utf8( *std::next( nets.begin() ) ) + ", shorting them; route it around, or delete the "
+                          "label or power symbol you meant to replace" );
+    }
+}
+
+
 json connectPins( SCH_EDIT_SESSION& aS, const json& aArgs )
 {
     auto [a, aSheet] = findPin( *aS.schematic, wx( aArgs, "a" ) );
@@ -383,7 +456,10 @@ json connectPins( SCH_EDIT_SESSION& aS, const json& aArgs )
         VECTOR2I p1 = a->GetPosition();
         VECTOR2I p2 = b->GetPosition();
 
-        json ids = PCBuddyAddWires( aS, aSheet.LastScreen(), { p1, VECTOR2I( p2.x, p1.y ), p2 } );
+        std::vector<VECTOR2I> path = PCBuddyElbow( aSheet.LastScreen(), p1, p2 );
+        rejectShort( aS, aSheet, path, "connect_pins" );
+
+        json ids = PCBuddyAddWires( aS, aSheet.LastScreen(), path );
         return json{ { "connected", "wire" }, { "wires", ids } };
     }
 
@@ -396,14 +472,25 @@ json connectPins( SCH_EDIT_SESSION& aS, const json& aArgs )
         throw TOOL_ERROR( "connect_pins: give net, the label name both pins get" );
 
     // A local label only joins its own sheet; pins on different sheets need a global one
+    bool power = false;
+
     for( auto& [pin, sheet] : { std::pair( a, aSheet ), std::pair( b, bSheet ) } )
     {
+        if( PCBuddyPowerAtPin( aS, net, *pin, sheet ) )
+        {
+            power = true;
+            continue;
+        }
+
         SCH_LABEL_BASE* label = sameSheet ? static_cast<SCH_LABEL_BASE*>( new SCH_LABEL( pin->GetPosition(), net ) )
                                           : new SCH_GLOBALLABEL( pin->GetPosition(), net );
 
         PCBuddyOrientLabel( *label, *pin );
         place( aS, label, sheet.LastScreen(), net );
     }
+
+    if( power )
+        return json{ { "connected", "power_symbol" }, { "net", utf8( net ) } };
 
     return json{ { "connected", sameSheet ? "local_label" : "global_label" }, { "net", utf8( net ) } };
 }
@@ -535,6 +622,85 @@ json PCBuddyAddWires( SCH_EDIT_SESSION& aS, SCH_SCREEN* aScreen, const std::vect
 }
 
 
+bool PCBuddyWouldJoin( SCH_SCREEN* aScreen, const std::vector<VECTOR2I>& aPath, std::vector<VECTOR2I> aOwn,
+                       const SCH_ITEM* aSkip )
+{
+    auto on = []( const VECTOR2I& aAt, const SCH_LINE* aLine )
+    {
+        return TestSegmentHit( aAt, aLine->GetStartPoint(), aLine->GetEndPoint(), 0 );
+    };
+
+    std::set<const SCH_ITEM*> mine; // wires of the nets meant to join
+
+    for( size_t i = 0; i < aOwn.size(); ++i )
+    {
+        for( SCH_ITEM* item : aScreen->Items().OfType( SCH_LINE_T ) )
+        {
+            SCH_LINE* line = static_cast<SCH_LINE*>( item );
+
+            if( line->IsWire() && on( aOwn[i], line ) && mine.insert( line ).second )
+                aOwn.insert( aOwn.end(), { line->GetStartPoint(), line->GetEndPoint() } );
+        }
+    }
+
+    auto own = [&]( const VECTOR2I& aAt )
+    {
+        return std::find( aOwn.begin(), aOwn.end(), aAt ) != aOwn.end()
+               || std::any_of( mine.begin(), mine.end(),
+                               [&]( const SCH_ITEM* w ) { return on( aAt, static_cast<const SCH_LINE*>( w ) ); } );
+    };
+
+    auto onPath = [&]( const VECTOR2I& aAt )
+    {
+        for( size_t i = 0; i < aPath.size(); ++i )
+        {
+            if( TestSegmentHit( aAt, aPath[i ? i - 1 : 0], aPath[i], 0 ) )
+                return true;
+        }
+
+        return false;
+    };
+
+    for( SCH_ITEM* item : aScreen->Items() )
+    {
+        if( item == aSkip || mine.count( item ) )
+            continue;
+
+        for( const VECTOR2I& p : item->GetConnectionPoints() )
+        {
+            if( !own( p ) && onPath( p ) )
+                return true;
+        }
+
+        if( item->Type() == SCH_LINE_T && static_cast<SCH_LINE*>( item )->IsWire() )
+        {
+            for( const VECTOR2I& at : aPath )
+            {
+                if( !own( at ) && on( at, static_cast<SCH_LINE*>( item ) ) )
+                    return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+
+std::vector<VECTOR2I> PCBuddyElbow( SCH_SCREEN* aScreen, const VECTOR2I& aFrom, const VECTOR2I& aTo )
+{
+    for( const VECTOR2I& corner : { VECTOR2I( aTo.x, aFrom.y ), VECTOR2I( aFrom.x, aTo.y ) } )
+    {
+        std::vector<VECTOR2I> path = { aFrom, corner, aTo };
+
+        if( !PCBuddyWouldJoin( aScreen, path, { aFrom, aTo } ) )
+            return path;
+    }
+
+    throw TOOL_ERROR( "a wire between these pins would run onto another net; connect them with labels, or move "
+                      "the parts" );
+}
+
+
 bool PCBuddyAreaFree( SCH_SCREEN* aScreen, const BOX2I& aBox, const SCH_ITEM* aSkip )
 {
     BOX2I box = aBox;
@@ -584,7 +750,19 @@ bool PCBuddySettleSymbol( SCH_SYMBOL& aSymbol, SCH_SCREEN* aScreen, bool aMayMov
         return PCBuddyAreaFree( aScreen, box.Merge( aSymbol.GetBoundingBox() ), &aSymbol );
     };
 
-    if( aMayMove && !isFree() )
+    auto connects = [&]()
+    {
+        for( const VECTOR2I& p : aSymbol.GetConnectionPoints() )
+        {
+            if( PCBuddyWouldJoin( aScreen, { p }, {}, &aSymbol ) )
+                return true;
+        }
+
+        return false;
+    };
+
+    // A part that lands on wiring is an accidental short; a power symbol put there was meant to connect
+    if( aMayMove && ( aSymbol.IsPower() ? !connects() && !isFree() : connects() || !isFree() ) )
     {
         for( int r = 1; r <= 30 && !moved; ++r )
         {
@@ -607,7 +785,7 @@ bool PCBuddySettleSymbol( SCH_SYMBOL& aSymbol, SCH_SCREEN* aScreen, bool aMayMov
             {
                 aSymbol.SetPosition( start + d * step );
 
-                if( isFree() )
+                if( isFree() && !connects() )
                 {
                     moved = true;
                     break;
@@ -624,6 +802,48 @@ bool PCBuddySettleSymbol( SCH_SYMBOL& aSymbol, SCH_SCREEN* aScreen, bool aMayMov
 }
 
 
+bool PCBuddyPinNamed( SCH_SCREEN* aScreen, const VECTOR2I& aAt, const wxString& aName, bool aGlobalOnly )
+{
+    std::vector<VECTOR2I> points = { aAt };
+    std::set<SCH_ITEM*>   walked;
+
+    for( size_t i = 0; i < points.size(); ++i )
+    {
+        for( SCH_ITEM* item : aScreen->Items() )
+        {
+            if( item->Type() == SCH_LINE_T )
+            {
+                SCH_LINE* wire = static_cast<SCH_LINE*>( item );
+
+                if( wire->IsWire() && wire->IsEndPoint( points[i] ) && walked.insert( item ).second )
+                {
+                    points.push_back( wire->GetStartPoint() == points[i] ? wire->GetEndPoint()
+                                                                         : wire->GetStartPoint() );
+                }
+            }
+            else if( item->GetPosition() == points[i] )
+            {
+                if( item->Type() == SCH_SYMBOL_T )
+                {
+                    SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
+
+                    if( symbol->IsPower() && symbol->GetField( FIELD_T::VALUE )->GetText() == aName )
+                        return true;
+                }
+                else if( item->Type() == SCH_GLOBAL_LABEL_T
+                         || ( !aGlobalOnly && item->IsType( { SCH_LABEL_T, SCH_HIER_LABEL_T } ) ) )
+                {
+                    if( static_cast<SCH_LABEL_BASE*>( item )->GetText() == aName )
+                        return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+
 std::vector<VECTOR2I> PCBuddyLabelStub( SCH_LABEL_BASE& aLabel, const SCH_PIN& aPin, SCH_SCREEN* aScreen )
 {
     const int step = schIUScale.MilsToIU( 100 );
@@ -633,6 +853,24 @@ std::vector<VECTOR2I> PCBuddyLabelStub( SCH_LABEL_BASE& aLabel, const SCH_PIN& a
     for( int k = 0; k <= 12; ++k ) // up to 30 mm out: past a long label running the same way
     {
         aLabel.SetPosition( at + out * ( step * k ) );
+
+        if( k )
+        {
+            // Never run the stub across or into other wiring: better a crowded label at its pin
+            bool crosses = PCBuddyWouldJoin( aScreen, { at, aLabel.GetPosition() }, { at } );
+
+            for( SCH_ITEM* item : aScreen->Items().OfType( SCH_LINE_T ) )
+            {
+                SCH_LINE* wire = static_cast<SCH_LINE*>( item );
+
+                crosses |= wire->IsWire() && !TestSegmentHit( at, wire->GetStartPoint(), wire->GetEndPoint(), 0 )
+                           && SEG( at, aLabel.GetPosition() )
+                                      .Intersects( SEG( wire->GetStartPoint(), wire->GetEndPoint() ) );
+            }
+
+            if( crosses )
+                break;
+        }
 
         if( PCBuddyAreaFree( aScreen, aLabel.GetBoundingBox(), aPin.GetParentSymbol() ) )
             return k ? std::vector<VECTOR2I>{ at, aLabel.GetPosition() } : std::vector<VECTOR2I>();
@@ -682,8 +920,26 @@ void RegisterSchStructureTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              return json{ { "sheets", out } };
          } );
 
+    add( aTools, "set_page_size",
+         "Set the paper size of sheet (default the root): A4 (297x210 mm), A3 (420x297), A2 (594x420), landscape. "
+         "Use it before placing a design too big for the page, or when check_layout reports off_page.",
+         R"({"type":"object","properties":{"size":{"type":"string","enum":["A4","A3","A2","A1"]},)"
+         R"("sheet":{"type":"string"}},"required":["size"]})",
+         [&aS]( const json& a )
+         {
+             SCH_SCREEN* screen = sheetArg( aS, a, "sheet" ).LastScreen();
+             PAGE_INFO   page = screen->GetPageSettings();
+
+             if( !page.SetType( wx( a, "size" ) ) )
+                 throw TOOL_ERROR( "set_page_size: unknown size" );
+
+             screen->SetPageSettings( page );
+             screen->SetContentModified();
+             return json{ { "size", utf8( page.GetTypeAsString() ) } };
+         } );
+
     add( aTools, "add_sheet",
-         "Create a hierarchical sheet: a sheet symbol named name at x_mm,y_mm (top-left, snapped to the 50 mil "
+         "Create a hierarchical sheet:a sheet symbol named name at x_mm,y_mm (top-left, snapped to the 50 mil "
          "grid) of w_mm by h_mm (default 50.8) on parent_sheet (default the root), and a new empty file_name "
          "(.kicad_sch) next to the parent's file. Use one sheet per functional block. Place parts in it with "
          "add_symbol sheet=name and bring nets out with add_sheet_pin.",
@@ -721,13 +977,15 @@ void RegisterSchStructureTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              if( points.size() < 2 )
                  throw TOOL_ERROR( "add_wire: give at least two points" );
 
+             rejectShort( aS, sheet, points, "add_wire" );
+
              return json{ { "wires", PCBuddyAddWires( aS, sheet.LastScreen(), points ) } };
          } );
 
     add( aTools, "connect_pins",
          "Connect pin a to pin b, each REF.PIN (U3.7), on any sheet. mode wire: an L-shaped wire, horizontal then "
-         "vertical, for pins near each other on one sheet (the clearest drawing; place the parts so the path does "
-         "not cross other pins, since a wire joins whatever it touches). mode label (default): a net label named "
+         "vertical (or the other way round), for pins near each other on one sheet (the clearest drawing; refused "
+         "when it would run onto another net). mode label (default): a net label named "
          "net on both pins, text turned away from the symbol, global when the pins are on different sheets; use "
          "it for long or cross-block nets.",
          R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"},"net":{"type":"string"},)"

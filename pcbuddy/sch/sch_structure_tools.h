@@ -29,6 +29,7 @@
 
 #include <pcbuddy/sch/sch_tools.h>
 
+#include <optional>
 #include <vector>
 
 class SCH_ITEM;
@@ -38,6 +39,14 @@ class SCH_SCREEN;
 class SCH_SYMBOL;
 class SCH_SHEET_PATH;
 class TOOL_REGISTRY;
+
+
+/**
+ * When aName is a symbol of the power library (GND, +3V3 ...) put that symbol on aPin and return what
+ * add_power_symbol returns; a net label must not stand in for it.  Empty otherwise, with nothing placed.
+ */
+std::optional<nlohmann::json> PCBuddyPowerAtPin( SCH_EDIT_SESSION& aSession, const wxString& aName, SCH_PIN& aPin,
+                                                 const SCH_SHEET_PATH& aSheet );
 
 
 /**
@@ -59,6 +68,28 @@ nlohmann::json PCBuddyAddWires( SCH_EDIT_SESSION& aSession, SCH_SCREEN* aScreen,
 
 
 /**
+ * True when wires through aPath (or, for a single point, a pin put there) would join a pin, label or wire
+ * on aScreen other than aSkip.  What is already wired to the points of aOwn is meant to join.
+ */
+bool PCBuddyWouldJoin( SCH_SCREEN* aScreen, const std::vector<VECTOR2I>& aPath, std::vector<VECTOR2I> aOwn,
+                       const SCH_ITEM* aSkip = nullptr );
+
+
+/**
+ * True when a label or power symbol called aName already sits on aAt or on wiring from it, as on the pins a
+ * connector stacks on one point.  With aGlobalOnly, local and hierarchical labels do not count.
+ */
+bool PCBuddyPinNamed( SCH_SCREEN* aScreen, const VECTOR2I& aAt, const wxString& aName, bool aGlobalOnly );
+
+
+/**
+ * The L-shaped path from aFrom to aTo, horizontal first when that joins nothing else.  Throws TOOL_ERROR
+ * when both ways round would.
+ */
+std::vector<VECTOR2I> PCBuddyElbow( SCH_SCREEN* aScreen, const VECTOR2I& aFrom, const VECTOR2I& aTo );
+
+
+/**
  * True when aBox (less 0.1 mm, so touching is fine) clears every symbol body and pin, visible symbol
  * field and label on aScreen, other than aSkip and its own fields.
  */
@@ -68,7 +99,9 @@ bool PCBuddyAreaFree( SCH_SCREEN* aScreen, const BOX2I& aBox, const SCH_ITEM* aS
 /**
  * Settle a placed or moved symbol so it reads: when aMayMove and its body and pins, with 100 mil to
  * spare, run into anything on aScreen, move it to the nearest free spot on a 100 mil grid (up to 3 inch
- * away); then autoplace its fields clear of the wiring around it.  Returns true when it moved.
+ * away); then autoplace its fields clear of the wiring around it.  A part with a pin on a pin, wire or
+ * label moves off it, since placing never connects; a power symbol there was put to connect, so it stays.
+ * Returns true when it moved.
  */
 bool PCBuddySettleSymbol( SCH_SYMBOL& aSymbol, SCH_SCREEN* aScreen, bool aMayMove );
 

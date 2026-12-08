@@ -20,6 +20,7 @@
 
 #include <pcbuddy/sch/sch_edit_tools.h>
 
+#include <connection_graph.h>
 #include <lib_symbol.h>
 #include <sch_label.h>
 #include <sch_line.h>
@@ -28,8 +29,11 @@
 #include <sch_reference_list.h>
 #include <sch_screen.h>
 #include <sch_sheet_path.h>
+#include <sch_sheet_pin.h>
 #include <sch_symbol.h>
 #include <schematic.h>
+#include <set>
+#include <trigo.h>
 
 #include <pcbuddy/agent/tool_registry.h>
 #include <pcbuddy/core/proposal.h>
@@ -372,30 +376,6 @@ bool mandatoryField( const wxString& aName, FIELD_T& aOut )
 
 
 /**
- * True when the straight wire aFrom..aTo touches a pin of aPin's part placed anywhere but aFrom.
- */
-bool crossesPin( const SCH_PIN& aPin, const VECTOR2I& aFrom, const VECTOR2I& aTo )
-{
-    const SCH_SYMBOL* symbol = dynamic_cast<const SCH_SYMBOL*>( aPin.GetParentSymbol() );
-
-    if( !symbol )
-        return false;
-
-    BOX2I span = BOX2I( aFrom, aTo - aFrom ).Normalize();
-
-    for( const SCH_PIN* pin : symbol->GetPins( nullptr ) )
-    {
-        VECTOR2I p = pin->GetPosition();
-
-        if( p != aFrom && span.Contains( p ) )
-            return true;
-    }
-
-    return false;
-}
-
-
-/**
  * The wire from aPin to where aPower (still at the pin, unrotated) should sit so it points its own way,
  * down for ground and up for a supply, and moves aPower there.  Empty when it fits right on the pin.  A
  * pin facing sideways or the symbol's own way gets a stub of 100 mil steps (up to 1200, outward or, for an
@@ -422,6 +402,23 @@ std::vector<VECTOR2I> powerStub( const SCH_PIN& aPin, SCH_SYMBOL& aPower, SCH_SC
         std::vector<VECTOR2I> path = { at, at + out * step };
         path.push_back( VECTOR2I( (int) std::floor( (double) left / grid ) * grid, path.back().y ) );
         aPower.SetPosition( path.back() );
+
+        // A second symbol on the same pin (PWR_FLAG) goes further along, not on top of the first
+        auto taken = [&]()
+        {
+            for( SCH_ITEM* item : aScreen->Items().OfType( SCH_SYMBOL_T ) )
+            {
+                if( item->GetPosition() == path.back() )
+                    return true;
+            }
+
+            return false;
+        };
+
+        while( taken() )
+            path.back().x -= step * 4;
+
+        aPower.SetPosition( path.back() );
         return path;
     }
 
@@ -443,11 +440,8 @@ std::vector<VECTOR2I> powerStub( const SCH_PIN& aPin, SCH_SYMBOL& aPower, SCH_SC
             aPower.SetPosition( at + dir * ( step * k ) );
             aPower.AutoplaceFields( aScreen, AUTOPLACE_MANUAL );
 
-            // A sideways stub must not run onto another pin of the same part: that would short the nets
-            if( dir != out && crossesPin( aPin, at, aPower.GetPosition() ) )
-                continue;
-
-            if( PCBuddyAreaFree( aScreen, aPower.GetBoundingBox(), aPin.GetParentSymbol() ) )
+            if( !PCBuddyWouldJoin( aScreen, { at, aPower.GetPosition() }, { at } )
+                && PCBuddyAreaFree( aScreen, aPower.GetBoundingBox(), aPin.GetParentSymbol() ) )
                 return k ? std::vector<VECTOR2I>{ at, aPower.GetPosition() } : std::vector<VECTOR2I>();
         }
     }
@@ -457,17 +451,103 @@ std::vector<VECTOR2I> powerStub( const SCH_PIN& aPin, SCH_SYMBOL& aPower, SCH_SC
 }
 
 
+/**
+ * What would be left dangling without aSymbol: labels, no-connect flags and power symbols on its pins, and
+ * the unbranched wire stubs from them that reach nothing but such items.  Wires to other parts stay.
+ */
+std::set<SCH_ITEM*> pinStubs( SCH_SYMBOL& aSymbol, const SCH_SHEET_PATH& aSheet )
+{
+    SCH_SCREEN*         screen = aSheet.LastScreen();
+    std::set<SCH_ITEM*> found;
+
+    for( SCH_PIN* pin : aSymbol.GetPins( &aSheet ) )
+    {
+        VECTOR2I            at = pin->GetPosition();
+        std::set<SCH_ITEM*> chain;
+
+        while( true )
+        {
+            std::vector<SCH_LINE*> wires;
+            bool                   anchored = false;
+
+            for( SCH_ITEM* item : screen->Items() )
+            {
+                if( item == &aSymbol || chain.count( item ) )
+                    continue;
+
+                if( isWire( item ) )
+                {
+                    SCH_LINE* line = static_cast<SCH_LINE*>( item );
+
+                    if( line->IsEndPoint( at ) )
+                        wires.push_back( line );
+                    else if( TestSegmentHit( at, line->GetStartPoint(), line->GetEndPoint(), 0 ) )
+                        anchored = true;
+
+                    continue;
+                }
+
+                std::vector<VECTOR2I> points = item->GetConnectionPoints();
+
+                if( std::find( points.begin(), points.end(), at ) == points.end() )
+                    continue;
+
+                bool power = item->Type() == SCH_SYMBOL_T && static_cast<SCH_SYMBOL*>( item )->IsPower();
+
+                if( power || item->IsType( { SCH_LABEL_T, SCH_GLOBAL_LABEL_T, SCH_HIER_LABEL_T, SCH_NO_CONNECT_T,
+                                             SCH_JUNCTION_T } ) )
+                {
+                    chain.insert( item );
+                }
+                else
+                {
+                    anchored = true;
+                }
+            }
+
+            // Another part or a branch here: what leads to it is in use
+            if( anchored || wires.size() > 1 )
+            {
+                chain.clear();
+                break;
+            }
+
+            if( wires.empty() )
+                break;
+
+            chain.insert( wires[0] );
+            at = wires[0]->GetStartPoint() == at ? wires[0]->GetEndPoint() : wires[0]->GetStartPoint();
+        }
+
+        found.insert( chain.begin(), chain.end() );
+    }
+
+    return found;
+}
+
+
 void deleteSymbol( SCH_EDIT_SESSION& aS, const json& aArgs )
 {
-    FOUND_SYMBOL f = findOne( *aS.schematic, aArgs );
+    FOUND_SYMBOL        f = findOne( *aS.schematic, aArgs );
+    wxString            ref = f.symbol->GetRef( &f.sheet, false );
+    std::set<SCH_ITEM*> stubs;
 
-    erase( aS, f.symbol, f.sheet.LastScreen(), f.symbol->GetRef( &f.sheet, false ) );
+    if( !f.symbol->IsPower() )
+        stubs = pinStubs( *f.symbol, f.sheet );
+
+    for( SCH_ITEM* item : stubs )
+        erase( aS, item, f.sheet.LastScreen(), ref );
+
+    erase( aS, f.symbol, f.sheet.LastScreen(), ref );
 }
 
 
 void setFlags( SCH_EDIT_SESSION& aS, const json& aArgs )
 {
-    std::optional<bool> dnp, noBom, noBoard;
+    std::optional<bool> dnp, noBom, noBoard, noSim;
+
+    if( aArgs.contains( "exclude_from_sim" ) )
+        noSim = aArgs["exclude_from_sim"].get<bool>();
 
     if( aArgs.contains( "dnp" ) )
         dnp = aArgs["dnp"].get<bool>();
@@ -486,7 +566,7 @@ void setFlags( SCH_EDIT_SESSION& aS, const json& aArgs )
         noBom = !aArgs["in_bom"].get<bool>();
     }
 
-    if( !dnp && !noBom && !noBoard )
+    if( !dnp && !noBom && !noBoard && !noSim )
         throw TOOL_ERROR( "set_symbol_flags: give at least one flag" );
 
     for( FOUND_SYMBOL& f : findSymbols( *aS.schematic, wx( aArgs, "ref" ) ) )
@@ -502,18 +582,355 @@ void setFlags( SCH_EDIT_SESSION& aS, const json& aArgs )
 
                   if( noBoard )
                       f.symbol->SetExcludedFromBoard( *noBoard );
+
+                  if( noSim )
+                      f.symbol->SetExcludedFromSim( *noSim );
               } );
     }
 }
 
+/// Rename the net aFrom (as get_symbol reports it, or without its leading slash) to aTo.
+json renameNet( SCH_EDIT_SESSION& aS, const wxString& aFrom, const wxString& aTo )
+{
+    if( aTo.IsEmpty() )
+        throw TOOL_ERROR( "rename_net: empty name" );
+
+    CONNECTION_GRAPH* graph = aS.schematic->ConnectionGraph();
+    graph->Recalculate( aS.schematic->Hierarchy(), true );
+
+    const std::vector<CONNECTION_SUBGRAPH*>* net = nullptr;
+
+    for( const auto& [key, subgraphs] : graph->GetNetMap() )
+    {
+        // Two nets of one name would merge, so a name used on any sheet counts as taken
+        if( key.Name == aTo || key.Name.EndsWith( wxS( "/" ) + aTo ) )
+            throw TOOL_ERROR( "rename_net: " + utf8( key.Name ) + " already exists" );
+
+        if( key.Name == aFrom || key.Name == wxS( "/" ) + aFrom )
+            net = &subgraphs;
+    }
+
+    if( !net )
+        throw TOOL_ERROR( "rename_net: no net " + utf8( aFrom ) );
+
+    std::map<SCH_ITEM*, SCH_SCREEN*> names; // labels and sheet pins carrying the net's name
+    SCH_PIN*                         first = nullptr;
+    SCH_SCREEN*                      firstScreen = nullptr;
+
+    for( const CONNECTION_SUBGRAPH* subgraph : *net )
+    {
+        SCH_SCREEN* screen = subgraph->GetSheet().LastScreen();
+
+        if( !subgraph->GetBusParents().empty() )
+            throw TOOL_ERROR( "rename_net: " + utf8( aFrom ) + " is a bus member; rename it with the bus" );
+
+        for( SCH_ITEM* item : subgraph->GetItems() )
+        {
+            if( item->Type() == SCH_PIN_T )
+            {
+                SCH_PIN* pin = static_cast<SCH_PIN*>( item );
+
+                if( pin->IsPower() )
+                    throw TOOL_ERROR( "rename_net: " + utf8( aFrom ) + " is named by a power symbol; replace the "
+                                      "symbol with add_power_symbol" );
+
+                if( !first )
+                {
+                    first = pin;
+                    firstScreen = screen;
+                }
+            }
+            else if( item->IsType( { SCH_LABEL_T, SCH_GLOBAL_LABEL_T, SCH_HIER_LABEL_T, SCH_SHEET_PIN_T } ) )
+            {
+                if( screen->GetRefCount() > 1 )
+                    throw TOOL_ERROR( "rename_net: the net runs through a sheet used more than once" );
+
+                names[item] = screen;
+            }
+        }
+    }
+
+    for( auto [item, screen] : names )
+    {
+        SCH_TEXT* text = static_cast<SCH_LABEL_BASE*>( item );
+        SCH_ITEM* owner = item->Type() == SCH_SHEET_PIN_T ? static_cast<SCH_ITEM*>( item->GetParent() ) : item;
+
+        edit( aS, owner, screen, text->GetText(), [&]() { text->SetText( aTo ); } );
+    }
+
+    if( names.empty() )
+    {
+        if( !first )
+            throw TOOL_ERROR( "rename_net: nothing on " + utf8( aFrom ) + " to label" );
+
+        auto* label = new SCH_LABEL( first->GetPosition(), aTo );
+
+        PCBuddyOrientLabel( *label, *first );
+
+        if( std::vector<VECTOR2I> stub = PCBuddyLabelStub( *label, *first, firstScreen ); !stub.empty() )
+            PCBuddyAddWires( aS, firstScreen, stub );
+
+        place( aS, label, firstScreen, aTo );
+    }
+
+    graph->Recalculate( aS.schematic->Hierarchy(), true );
+    aS.dirty = false;
+
+    for( const auto& [key, subgraphs] : graph->GetNetMap() )
+    {
+        if( key.Name == aTo || key.Name.EndsWith( wxS( "/" ) + aTo ) )
+            return json{ { "net", utf8( key.Name ) }, { "renamed", names.size() }, { "added_label", names.empty() } };
+    }
+
+    return json{ { "renamed", names.size() }, { "added_label", names.empty() } };
+}
+
+/// Repeat everything inside a rectangle of a sheet at each offset, with new references and renamed labels.
+json copyBlock( SCH_EDIT_SESSION& aS, const json& a )
+{
+    SCH_SHEET_PATH sheet = PCBuddyFindSheet( *aS.schematic, wxString::FromUTF8( a.value( "sheet", "" ) ) );
+    SCH_SCREEN*    screen = sheet.LastScreen();
+    const json&    r = a.at( "area" );
+
+    auto iu = []( const json& aMm ) { return schIUScale.mmToIU( aMm.get<double>() ); };
+
+    BOX2I area( VECTOR2I( iu( r.at( "x1_mm" ) ), iu( r.at( "y1_mm" ) ) ), VECTOR2I( 0, 0 ) );
+    area.SetEnd( VECTOR2I( iu( r.at( "x2_mm" ) ), iu( r.at( "y2_mm" ) ) ) );
+    area.Normalize();
+
+    std::vector<SCH_ITEM*> block;
+    bool                   hasSymbol = false;
+
+    for( SCH_ITEM* item : screen->Items() )
+    {
+        bool inside = area.Contains( item->GetPosition() );
+
+        if( item->Type() == SCH_LINE_T )
+            inside = inside && area.Contains( static_cast<SCH_LINE*>( item )->GetEndPoint() );
+
+        if( !inside )
+            continue;
+
+        if( item->Type() == SCH_SHEET_T )
+            throw TOOL_ERROR( "copy_schematic_block: the area holds a sub-sheet; copy symbols and wiring only" );
+
+        hasSymbol = hasSymbol || item->Type() == SCH_SYMBOL_T;
+        block.push_back( item );
+    }
+
+    if( !hasSymbol )
+        throw TOOL_ERROR( "copy_schematic_block: no symbol inside the area; list_symbols gives positions in mm" );
+
+    // New numbers follow the old ones (R1, R2, R10 stay in that order), which copy_layout's lists rely on
+    auto refOf = [&]( SCH_ITEM* aItem )
+    {
+        return aItem->Type() == SCH_SYMBOL_T ? static_cast<SCH_SYMBOL*>( aItem )->GetRef( &sheet ) : wxString();
+    };
+
+    std::stable_sort( block.begin(), block.end(),
+                      [&]( SCH_ITEM* l, SCH_ITEM* r ) { return StrNumCmp( refOf( l ), refOf( r ) ) < 0; } );
+
+    // Offsets snap to the 50 mil grid so copied pins stay connectable.  Every destination is checked first.
+    const int             grid = schIUScale.MilsToIU( 50 );
+    std::vector<VECTOR2I> offsets;
+    std::vector<BOX2I>    taken{ area };
+
+    for( const json& copy : a.at( "copies" ) )
+    {
+        VECTOR2I by( KiROUND( (double) iu( copy.at( "dx_mm" ) ) / grid ) * grid,
+                     KiROUND( (double) iu( copy.at( "dy_mm" ) ) / grid ) * grid );
+        BOX2I    dest( area.GetPosition() + by, area.GetSize() );
+        bool     free = PCBuddyAreaFree( screen, dest, nullptr );
+
+        for( SCH_ITEM* wire : screen->Items().OfType( SCH_LINE_T ) )
+            free = free && !dest.Intersects( wire->GetBoundingBox() );
+
+        for( const BOX2I& other : taken )
+            free = free && !dest.Intersects( other );
+
+        if( !free )
+        {
+            throw TOOL_ERROR( "copy_schematic_block: copy " + std::to_string( offsets.size() + 1 )
+                              + " lands on existing items or another copy; use a larger offset" );
+        }
+
+        offsets.push_back( by );
+        taken.push_back( dest );
+    }
+
+    std::map<wxString, int> highest = highestNumbers( *aS.schematic );
+    json                    copies = json::array();
+
+    for( size_t n = 0; n < offsets.size(); ++n )
+    {
+        json                                 rename = a["copies"][n].value( "rename", json::object() );
+        std::map<wxString, wxString>         refs; // old to new, so the units of a part stay one part
+        std::set<wxString>                   shared;
+        json                                 added = json::object();
+
+        for( SCH_ITEM* item : block )
+        {
+            SCH_ITEM* copy = item->Duplicate( false );
+            copy->Move( offsets[n] );
+
+            if( auto* label = dynamic_cast<SCH_LABEL_BASE*>( copy ) )
+            {
+                wxString text = label->GetText();
+
+                for( const auto& [from, to] : rename.items() )
+                    text.Replace( wxString::FromUTF8( from ), wxString::FromUTF8( to.get<std::string>() ) );
+
+                if( text == label->GetText() )
+                    shared.insert( text );
+
+                label->SetText( text );
+            }
+
+            if( copy->Type() == SCH_SYMBOL_T )
+            {
+                // A sheet used more than once gives each of its instances its own reference
+                for( const SCH_SHEET_PATH& path : aS.schematic->Hierarchy() )
+                {
+                    if( path.LastScreen() != screen )
+                        continue;
+
+                    wxString old = static_cast<SCH_SYMBOL*>( item )->GetRef( &path );
+                    size_t   end = old.length();
+
+                    while( end > 0 && wxIsdigit( old[end - 1] ) )
+                        --end;
+
+                    wxString prefix = old.Left( end );
+                    wxString key = path.PathAsString() + old;
+
+                    if( !refs.count( key ) )
+                    {
+                        refs[key] = end == old.length() ? old
+                                                        : prefix + wxString::Format( wxS( "%d" ), ++highest[prefix] );
+                    }
+
+                    static_cast<SCH_SYMBOL*>( copy )->SetRef( &path, refs[key] );
+
+                    if( path.Path() == sheet.Path() && !old.StartsWith( wxS( "#" ) ) )
+                        added[utf8( old )] = utf8( refs[key] );
+                }
+            }
+
+            place( aS, copy, screen, wxS( "block copy" ) );
+        }
+
+        json names = json::array();
+
+        for( const wxString& name : shared )
+            names.push_back( utf8( name ) );
+
+        copies.push_back( { { "refs", added }, { "labels_left_on_the_same_net", names } } );
+    }
+
+    return json{ { "copies", copies } };
+}
+
+/// A power symbol named aName at aPin, or at aAt when there is no pin; a global label when the library has none.
+json placePower( SCH_EDIT_SESSION& aS, const wxString& name, SCH_PIN* pin, const SCH_SHEET_PATH& sheet,
+                 const VECTOR2I& at )
+{
+    if( pin && PCBuddyPinNamed( sheet.LastScreen(), at, name, true ) )
+        return json{ { "kind", "already_connected" } };
+
+    LIB_ID id( wxS( "power" ), name );
+    const LIB_SYMBOL* lib = findLibSymbol( aS, id );
+
+    if( !lib || !lib->IsPower() )
+    {
+        SCH_GLOBALLABEL* label = new SCH_GLOBALLABEL( at, name );
+
+        if( pin )
+            PCBuddyOrientLabel( *label, *pin );
+
+        place( aS, label, sheet.LastScreen(), name );
+        return json{ { "kind", "global_label" }, { "id", label->m_Uuid.AsStdString() } };
+    }
+
+    SCH_SYMBOL* symbol = new SCH_SYMBOL( *lib, id, &sheet, 1, BODY_STYLE::BASE, at );
+    std::vector<VECTOR2I> path = pin ? powerStub( *pin, *symbol, sheet.LastScreen() )
+                                              : std::vector<VECTOR2I>();
+    json                  wires = json::array();
+
+    if( !path.empty() && PCBuddyWouldJoin( sheet.LastScreen(), path, { at } ) )
+    {
+        delete symbol;
+        throw TOOL_ERROR( "add_power_symbol: every stub from that pin would run onto another net; move the "
+                          "part or what is next to it" );
+    }
+
+    if( !path.empty() )
+    {
+        wires = PCBuddyAddWires( aS, sheet.LastScreen(), path );
+        symbol->SetPosition( path.back() );
+    }
+
+    // At a pin it must stay put to connect
+    bool moved = PCBuddySettleSymbol( *symbol, sheet.LastScreen(), !pin );
+
+    wxString    ref = wxString::Format( wxS( "#PWR%02d" ),
+                                        highestNumbers( *aS.schematic )[wxS( "#PWR" )] + 1 );
+
+    symbol->SetRef( &sheet, ref );
+    place( aS, symbol, sheet.LastScreen(), ref );
+
+    json out = { { "kind", "power_symbol" }, { "ref", utf8( ref ) } };
+
+    if( !wires.empty() )
+        out["wires"] = wires;
+
+    if( moved )
+        out["at"] = pointJson( symbol->GetPosition() );
+
+    return out;
+}
+
+
 } // namespace
+
+
+std::optional<json> PCBuddyPowerAtPin( SCH_EDIT_SESSION& aSession, const wxString& aName, SCH_PIN& aPin,
+                                       const SCH_SHEET_PATH& aSheet )
+{
+    const LIB_SYMBOL* lib = findLibSymbol( aSession, LIB_ID( wxS( "power" ), aName ) );
+
+    if( !lib || !lib->IsPower() )
+        return std::nullopt;
+
+    return placePower( aSession, aName, &aPin, aSheet, aPin.GetPosition() );
+}
 
 
 void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
 {
+    add( aTools, "copy_schematic_block",
+         "Repeat a finished block (one motor channel, one identical stage): every symbol, wire, label, junction and "
+         "no-connect inside area is copied at each offset, symbols take the next free references, and rename "
+         "replaces text in label names (e.g. {\"M1_\":\"M2_\"}). Returns old to new references per copy and the "
+         "labels whose names did not change, which stay connected to the original's net.",
+         R"({"type":"object","properties":{"sheet":{"type":"string"},)"
+         R"("area":{"type":"object","properties":{"x1_mm":{"type":"number"},"y1_mm":{"type":"number"},)"
+         R"("x2_mm":{"type":"number"},"y2_mm":{"type":"number"}},"required":["x1_mm","y1_mm","x2_mm","y2_mm"]},)"
+         R"("copies":{"type":"array","items":{"type":"object","properties":{"dx_mm":{"type":"number"},)"
+         R"("dy_mm":{"type":"number"},"rename":{"type":"object"}},"required":["dx_mm","dy_mm"]}}},)"
+         R"("required":["area","copies"]})",
+         [&aS]( const json& a ) { return copyBlock( aS, a ); } );
+
+    add( aTools, "rename_net",
+         "Rename a net (name as get_symbol reports it): renames all its labels and sheet pins, or adds a label to an "
+         "unnamed net such as Net-(R1-Pad1). Refuses power nets, bus members and a name already in use. Run "
+         "update_pcb_from_schematic afterwards to carry the name to the board.",
+         R"({"type":"object","properties":{"net":{"type":"string"},"name":{"type":"string"}},)"
+         R"("required":["net","name"]})",
+         [&aS]( const json& a ) { return renameNet( aS, wx( a, "net" ), wx( a, "name" ) ); } );
+
     add( aTools, "delete_symbol",
-         "Delete a symbol (power symbols too) by reference. Wires and labels on its pins stay. For a multi-unit "
-         "part give \"unit\" to delete one unit. Returns the reference deleted.",
+         "Delete a symbol (power symbols too) by reference. Labels, no-connect flags, power symbols and wire "
+         "stubs on its pins go with it; wires to other parts stay. For a multi-unit part give \"unit\" to delete one unit. Returns the reference deleted.",
          R"({"type":"object","properties":{"ref":{"type":"string"},"unit":{"type":"integer"}},"required":["ref"]})",
          [&aS]( const json& a )
          {
@@ -525,7 +942,9 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
          "Move and/or reorient a symbol; its fields move with it. Give x_mm and y_mm together for the new "
          "position of the symbol origin (snapped to the 50 mil grid), rotation_deg (0, 90, 180 or 270, absolute, "
          "counterclockwise) and/or mirror (none, x = mirrored about the horizontal axis, y = about the vertical "
-         "axis). Anything omitted is kept. Wires do not follow the symbol. For a multi-unit part give \"unit\".",
+         "axis). Anything omitted is kept. Labels, no-connect flags and power symbols sitting on its pins move with "
+         "their pins; wires do not follow. The part goes exactly there, even over text (check_layout reports it); a "
+         "move whose pins would connect to something is refused. For a multi-unit part give \"unit\".",
          R"({"type":"object","properties":{"ref":{"type":"string"},"unit":{"type":"integer"},"x_mm":{"type":"number"},)"
          R"("y_mm":{"type":"number"},"rotation_deg":{"type":"number"},)"
          R"("mirror":{"type":"string","enum":["none","x","y"]}},"required":["ref"]})",
@@ -568,13 +987,96 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              VECTOR2I at = a.contains( "x_mm" ) ? pointArg( a, "x_mm", "y_mm" ) : f.symbol->GetPosition();
              bool     moved = false;
 
-             edit( aS, f.symbol, f.sheet.LastScreen(), f.symbol->GetRef( &f.sheet, false ),
+             SCH_SCREEN*           screen = f.sheet.LastScreen();
+             std::vector<SCH_PIN*> pins = f.symbol->GetPins( &f.sheet );
+
+             // What sits on a pin with no wire there belongs to that pin and goes where it goes
+             std::vector<std::pair<SCH_ITEM*, SCH_PIN*>> riders;
+
+             for( SCH_PIN* pin : pins )
+             {
+                 VECTOR2I               p = pin->GetPosition();
+                 std::vector<SCH_ITEM*> here;
+                 bool                   wired = false;
+
+                 for( SCH_ITEM* item : screen->Items() )
+                 {
+                     if( isWire( item ) )
+                     {
+                         wired |= static_cast<SCH_LINE*>( item )->IsEndPoint( p );
+                         continue;
+                     }
+
+                     bool power = item != f.symbol && item->Type() == SCH_SYMBOL_T
+                                  && static_cast<SCH_SYMBOL*>( item )->IsPower();
+
+                     if( item->GetPosition() == p
+                         && ( power || item->IsType( { SCH_LABEL_T, SCH_GLOBAL_LABEL_T, SCH_HIER_LABEL_T,
+                                                       SCH_NO_CONNECT_T } ) ) )
+                     {
+                         here.push_back( item );
+                     }
+                 }
+
+                 for( SCH_ITEM* item : here )
+                 {
+                     if( !wired )
+                         riders.emplace_back( item, pin );
+                 }
+             }
+
+             // A part goes exactly where asked, unless a pin would join something there.  A power
+             // symbol is placed to join, so it is only nudged off other drawing.
+             if( a.contains( "x_mm" ) && !f.symbol->IsPower() )
+             {
+                 std::vector<VECTOR2I> before = f.symbol->GetConnectionPoints();
+                 VECTOR2I              was = f.symbol->GetPosition();
+                 bool                  joins = false;
+
+                 for( auto& [item, pin] : riders )
+                     screen->Remove( item );
+
+                 f.symbol->SetOrientation( angle | mirror );
+                 f.symbol->SetPosition( at );
+
+                 for( const VECTOR2I& p : f.symbol->GetConnectionPoints() )
+                 {
+                     if( std::find( before.begin(), before.end(), p ) == before.end() )
+                         joins |= PCBuddyWouldJoin( screen, { p }, {}, f.symbol );
+                 }
+
+                 f.symbol->SetOrientation( orientation );
+                 f.symbol->SetPosition( was );
+
+                 for( auto& [item, pin] : riders )
+                     screen->Append( item );
+
+                 if( joins )
+                 {
+                     throw TOOL_ERROR( "move_symbol: a pin would land on other wiring or a pin there and connect to "
+                                       "it; pick a spot clear of both" );
+                 }
+             }
+
+             edit( aS, f.symbol, screen, f.symbol->GetRef( &f.sheet, false ),
                    [&]()
                    {
                        f.symbol->SetOrientation( angle | mirror );
                        f.symbol->SetPosition( at );
-                       moved = PCBuddySettleSymbol( *f.symbol, f.sheet.LastScreen(), true );
+                       moved = PCBuddySettleSymbol( *f.symbol, screen, a.contains( "x_mm" ) && f.symbol->IsPower() );
                    } );
+
+             for( auto [item, pin] : riders )
+             {
+                 edit( aS, item, screen, wxS( "moved with its pin" ),
+                       [&, item = item, pin = pin]()
+                       {
+                           item->SetPosition( pin->GetPosition() );
+
+                           if( SCH_LABEL_BASE* label = dynamic_cast<SCH_LABEL_BASE*>( item ) )
+                               PCBuddyOrientLabel( *label, *pin );
+                       } );
+             }
 
              json out = { { "ref", a["ref"] }, { "at", pointJson( f.symbol->GetPosition() ) } };
 
@@ -636,12 +1138,12 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
          } );
 
     add( aTools, "set_symbol_flags",
-         "Set flags of a symbol by reference: dnp (do not populate), exclude_from_bom, exclude_from_board and "
-         "in_bom (the inverse of exclude_from_bom). Give at least one; omitted flags are kept. Applies to every "
+         "Set flags of a symbol by reference: dnp (do not populate), exclude_from_bom, exclude_from_board, "
+         "exclude_from_sim and in_bom (the inverse of exclude_from_bom). Give at least one; omitted flags are kept. Applies to every "
          "unit of a multi-unit part.",
          R"({"type":"object","properties":{"ref":{"type":"string"},"dnp":{"type":"boolean"},)"
          R"("exclude_from_bom":{"type":"boolean"},"exclude_from_board":{"type":"boolean"},)"
-         R"("in_bom":{"type":"boolean"}},"required":["ref"]})",
+         R"("in_bom":{"type":"boolean"},"exclude_from_sim":{"type":"boolean"}},"required":["ref"]})",
          [&aS]( const json& a )
          {
              setFlags( aS, a );
@@ -824,49 +1326,7 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              else
                  throw TOOL_ERROR( "add_power_symbol: give ref and pin, or x_mm and y_mm" );
 
-             LIB_ID id( wxS( "power" ), name );
-             const LIB_SYMBOL* lib = findLibSymbol( aS, id );
-
-             if( !lib || !lib->IsPower() )
-             {
-                 SCH_GLOBALLABEL* label = new SCH_GLOBALLABEL( at, name );
-
-                 if( pin )
-                     PCBuddyOrientLabel( *label, *pin );
-
-                 place( aS, label, sheet.LastScreen(), name );
-                 return json{ { "kind", "global_label" }, { "id", label->m_Uuid.AsStdString() } };
-             }
-
-             SCH_SYMBOL* symbol = new SCH_SYMBOL( *lib, id, &sheet, 1, 0, at );
-             std::vector<VECTOR2I> path = pin ? powerStub( *pin, *symbol, sheet.LastScreen() )
-                                                       : std::vector<VECTOR2I>();
-             json                  wires = json::array();
-
-             if( !path.empty() )
-             {
-                 wires = PCBuddyAddWires( aS, sheet.LastScreen(), path );
-                 symbol->SetPosition( path.back() );
-             }
-
-             // At a pin it must stay put to connect
-             bool moved = PCBuddySettleSymbol( *symbol, sheet.LastScreen(), !pin );
-
-             wxString    ref = wxString::Format( wxS( "#PWR%02d" ),
-                                                 highestNumbers( *aS.schematic )[wxS( "#PWR" )] + 1 );
-
-             symbol->SetRef( &sheet, ref );
-             place( aS, symbol, sheet.LastScreen(), ref );
-
-             json out = { { "kind", "power_symbol" }, { "ref", utf8( ref ) } };
-
-             if( !wires.empty() )
-                 out["wires"] = wires;
-
-             if( moved )
-                 out["at"] = pointJson( symbol->GetPosition() );
-
-             return out;
+             return placePower( aS, name, pin, sheet, at );
          } );
 
     add( aTools, "add_no_connect",
@@ -953,11 +1413,109 @@ void RegisterSchEditTools( TOOL_REGISTRY& aTools, SCH_EDIT_SESSION& aS )
              return wireJson( *line );
          } );
 
-    add( aTools, "delete_wire", "Delete a wire by id (from list_wires).",
+    add( aTools, "delete_no_connect", "Delete the no-connect flag on a pin, by reference and pin number.",
+         R"({"type":"object","properties":{"ref":{"type":"string"},"pin":{"type":"string"},"unit":{"type":"integer"}},)"
+         R"("required":["ref","pin"]})",
+         [&aS]( const json& a )
+         {
+             SCH_SHEET_PATH sheet;
+             VECTOR2I       at = findPin( *aS.schematic, a, &sheet )->GetPosition();
+
+             for( SCH_ITEM* item : sheet.LastScreen()->Items().OfType( SCH_NO_CONNECT_T ) )
+             {
+                 if( item->GetPosition() == at )
+                 {
+                     erase( aS, item, sheet.LastScreen(), wx( a, "ref" ) + wxS( " pin " ) + wx( a, "pin" ) );
+                     return json{ { "deleted", true } };
+                 }
+             }
+
+             throw TOOL_ERROR( "delete_no_connect: that pin has no no-connect flag" );
+         } );
+
+    add( aTools, "delete_sheet_pin",
+         "Delete a sheet pin from a sub-sheet's symbol, with the hierarchical labels of that name inside the sheet "
+         "(they stay when several sheets share the file). Wires on the parent sheet stay.",
+         R"({"type":"object","properties":{"sheet":{"type":"string"},"name":{"type":"string"}},)"
+         R"("required":["sheet","name"]})",
+         [&aS]( const json& a )
+         {
+             SCH_SHEET_PATH path = PCBuddyFindSheet( *aS.schematic, wx( a, "sheet" ) );
+             wxString       name = wx( a, "name" );
+             SCH_SHEET_PIN* found = nullptr;
+
+             if( path.size() >= 2 )
+             {
+                 for( SCH_SHEET_PIN* pin : path.Last()->GetPins() )
+                 {
+                     if( pin->GetText() == name )
+                         found = pin;
+                 }
+             }
+
+             if( !found )
+                 throw TOOL_ERROR( "delete_sheet_pin: no pin " + utf8( name ) + " on that sheet" );
+
+             SCH_SHEET*     sheet = path.Last();
+             SCH_SCREEN*    inner = path.LastScreen();
+             SCH_SHEET_PATH parent = path;
+             parent.pop_back();
+
+             // The removed pin is not deleted: the connection graph points at it until it is rebuilt
+             edit( aS, sheet, parent.LastScreen(), name, [&]() { sheet->RemovePin( found ); } );
+
+             std::vector<SCH_ITEM*> labels;
+
+             for( SCH_ITEM* item : inner->Items().OfType( SCH_HIER_LABEL_T ) )
+             {
+                 if( inner->GetRefCount() == 1 && static_cast<SCH_TEXT*>( item )->GetText() == name )
+                     labels.push_back( item );
+             }
+
+             for( SCH_ITEM* label : labels )
+                 erase( aS, label, inner, name );
+
+             return json{ { "deleted", utf8( name ) }, { "labels_deleted", labels.size() } };
+         } );
+
+    add( aTools, "delete_sheet",
+         "Delete a sub-sheet's symbol, and with it everything on that sheet, from the schematic. Its file stays on "
+         "disk, so add_sheet cannot reuse that file_name. Wires and labels on the parent sheet stay.",
+         R"({"type":"object","properties":{"sheet":{"type":"string"}},"required":["sheet"]})",
+         [&aS]( const json& a )
+         {
+             SCH_SHEET_PATH path = PCBuddyFindSheet( *aS.schematic, wx( a, "sheet" ) );
+
+             if( path.size() < 2 )
+                 throw TOOL_ERROR( "delete_sheet: the root sheet cannot be deleted" );
+
+             SCH_SHEET*            sheet = path.Last();
+             const SCH_SHEET_PATH& open = aS.schematic->CurrentSheet();
+
+             for( size_t i = 0; i < open.size(); ++i )
+             {
+                 if( open.at( i ) == sheet )
+                     throw TOOL_ERROR( "delete_sheet: that sheet is open in the editor; go up to its parent first" );
+             }
+
+             SCH_SHEET_PATH parent = path;
+             parent.pop_back();
+
+             wxString name = sheet->GetName();
+
+             erase( aS, sheet, parent.LastScreen(), name );
+             aS.schematic->RefreshHierarchy();
+             return json{ { "deleted", utf8( name ) } };
+         } );
+
+    add( aTools, "delete_wire", "Delete a wire by id (from list_wires), or a bus by an id add_bus returned.",
          R"({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})",
          [&aS]( const json& a )
          {
-             auto [item, screen] = requireItem( *aS.schematic, a, true );
+             auto [item, screen] = findItem( *aS.schematic, a.at( "id" ).get<std::string>(), { SCH_LINE_T } );
+
+             if( !item || !( isWire( item ) || static_cast<SCH_LINE*>( item )->IsBus() ) )
+                 throw TOOL_ERROR( "no wire or bus with id " + a["id"].get<std::string>() );
 
              erase( aS, item, screen, wxS( "wire" ) );
              return json{ { "deleted", a["id"] } };

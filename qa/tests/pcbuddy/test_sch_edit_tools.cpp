@@ -37,6 +37,10 @@
 #include <pcbuddy/sch/sch_edit_tools.h>
 #include <pcbuddy/sch/sch_structure_tools.h>
 #include <pcbuddy/sch/sch_tools.h>
+#include <pcbuddy/sch/sch_view_tools.h>
+#include <pcbuddy/sch/sch_sim_tools.h>
+
+#include <wx/base64.h>
 
 #include "test_data_dir.h"
 
@@ -89,6 +93,8 @@ struct SCH_EDIT_FIXTURE : public KI_TEST::SCHEMATIC_TEST_FIXTURE
         RegisterSchTools( m_tools, m_session );
         RegisterSchEditTools( m_tools, m_session );
         RegisterSchStructureTools( m_tools, m_session );
+        RegisterSchViewTools( m_tools, m_session );
+        RegisterSchSimTools( m_tools, m_session );
     }
 
     json call( const std::string& aName, const json& aArgs = json::object() )
@@ -163,6 +169,63 @@ struct SCH_EDIT_FIXTURE : public KI_TEST::SCHEMATIC_TEST_FIXTURE
 
 
 BOOST_FIXTURE_TEST_SUITE( SchEditTools, SCH_EDIT_FIXTURE )
+
+
+BOOST_AUTO_TEST_CASE( SimulateSchematicRcLowPass )
+{
+    SCH_REFERENCE_LIST refs;
+    m_schematic->Hierarchy().GetSymbols( refs, SYMBOL_FILTER_ALL );
+
+    for( size_t i = 0; i < refs.GetCount(); ++i )
+        refs[i].GetSymbol()->SetExcludedFromSim( true );
+
+    // Clear of the fixture's wiring: a pin landing on it would be taken as meant to connect
+    std::string src = newCap( 600, 600 );
+    std::string res = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 620 }, { "y_mm", 600 } } )["ref"];
+    std::string cap = newCap( 640, 600 );
+
+    auto field = [&]( const std::string& aRef, const char* aName, const char* aValue )
+    {
+        call( "set_symbol_field", { { "ref", aRef }, { "field", aName }, { "value", aValue } } );
+    };
+
+    auto net = [&]( const char* aName, const std::string& aRef, const char* aPin, bool aGlobal = false )
+    {
+        call( "add_label", { { "name", aName }, { "ref", aRef }, { "pin", aPin }, { "global", aGlobal } } );
+    };
+
+    field( src, "Sim.Device", "V" );
+    field( src, "Sim.Type", "SIN" );
+    field( src, "Sim.Params", "dc=2 ampl=1 f=1k ac=1" );
+    field( src, "Sim.Pins", "1=+ 2=-" );
+    field( res, "Value", "1k" );
+    field( cap, "Value", "159.155n" ); // 1 kHz corner with 1k
+
+    net( "SIM_IN", src, "1" );
+    net( "SIM_IN", res, "1" );
+    net( "SIM_OUT", res, "2" );
+    net( "SIM_OUT", cap, "1" );
+    net( "GND", src, "2", true );
+    net( "GND", cap, "2", true );
+
+    json op = call( "simulate_schematic", { { "command", ".op" }, { "signals", { "SIM_OUT" } } } );
+    BOOST_REQUIRE_EQUAL( op["signals"].size(), 1u );
+    BOOST_CHECK_CLOSE( op["signals"][0]["value"].get<double>(), 2.0, 0.1 );
+
+    json ac = call( "simulate_schematic",
+                    { { "command", ".ac lin 1 1000 1000" }, { "signals", { "V(/SIM_OUT)" } } } );
+    BOOST_CHECK_CLOSE( ac["signals"][0]["gain_db"][0].get<double>(), -3.0103, 0.5 );
+    BOOST_CHECK_CLOSE( ac["signals"][0]["phase_deg"][0].get<double>(), -45.0, 0.5 );
+
+    json tran = call( "simulate_schematic", { { "command", ".tran 10u 5m" } } );
+    BOOST_CHECK_EQUAL( tran["x"].size(), 21u );
+    BOOST_CHECK_EQUAL( tran["signals"].size(), 2u );
+
+    BOOST_CHECK_THROW( call( "simulate_schematic", { { "command", ".control" } } ), TOOL_ERROR );
+    field( src, "Sim.Device", "D" ); // a diode with source parameters cannot run
+    field( src, "Sim.Type", "nonsense" );
+    BOOST_CHECK_THROW( call( "simulate_schematic", { { "command", ".op" } } ), TOOL_ERROR );
+}
 
 
 BOOST_AUTO_TEST_CASE( DeleteSymbolRemovesIt )
@@ -362,6 +425,38 @@ BOOST_AUTO_TEST_CASE( SetFlagsBadArgumentsError )
 }
 
 
+BOOST_AUTO_TEST_CASE( CopySchematicBlockRenumbersAndRenames )
+{
+    std::string cap = newCap( 300, 300 );
+    SCH_SYMBOL* symbol = live( wxString::FromUTF8( cap ) );
+    SCH_SHEET_PATH root = m_schematic->Hierarchy().at( 0 );
+    VECTOR2I       pin = symbol->GetPins( &root ).front()->GetPosition();
+    rootScreen()->Append( new SCH_LABEL( pin, wxS( "M1_OUT" ) ) );
+
+    int  before = symbolCount();
+    auto mm = []( int aIU ) { return schIUScale.IUTomm( aIU ); };
+    json area = { { "x1_mm", mm( symbol->GetPosition().x ) - 5 }, { "y1_mm", mm( symbol->GetPosition().y ) - 5 },
+                  { "x2_mm", mm( symbol->GetPosition().x ) + 5 }, { "y2_mm", mm( symbol->GetPosition().y ) + 5 } };
+
+    json r = call( "copy_schematic_block",
+                   { { "area", area },
+                     { "copies", { { { "dx_mm", 50.8 }, { "dy_mm", 0 }, { "rename", { { "M1_", "M2_" } } } } } } } );
+
+    std::string copy = r["copies"][0]["refs"][cap];
+
+    BOOST_CHECK_NE( copy, cap );
+    BOOST_CHECK_EQUAL( symbolCount(), before + 1 );
+    BOOST_REQUIRE( live( wxString::FromUTF8( copy ) ) );
+    BOOST_CHECK( r["copies"][0]["labels_left_on_the_same_net"].empty() );
+
+    // Onto the original: refused, nothing added
+    BOOST_CHECK_THROW( call( "copy_schematic_block",
+                             { { "area", area }, { "copies", { { { "dx_mm", 0 }, { "dy_mm", 0 } } } } } ),
+                       TOOL_ERROR );
+    BOOST_CHECK_EQUAL( symbolCount(), before + 1 );
+}
+
+
 BOOST_AUTO_TEST_CASE( AnnotateNumbersUnannotatedInReadingOrder )
 {
     std::string a = newCap( 300, 320 );
@@ -485,6 +580,107 @@ BOOST_AUTO_TEST_CASE( LabelBadArgumentsError )
 }
 
 
+BOOST_AUTO_TEST_CASE( RenameNetRenamesEveryLabel )
+{
+    std::string a = newCap( 100, 100 ), b = newCap( 130, 100 );
+
+    call( "add_label", { { "name", "OLDSIG" }, { "ref", a }, { "pin", "1" } } );
+    call( "add_label", { { "name", "OLDSIG" }, { "ref", b }, { "pin", "1" } } );
+    call( "add_label", { { "name", "TAKEN" }, { "ref", a }, { "pin", "2" } } );
+
+    BOOST_CHECK_THROW( call( "rename_net", { { "net", "OLDSIG" }, { "name", "TAKEN" } } ), TOOL_ERROR );
+    BOOST_CHECK_THROW( call( "rename_net", { { "net", "NOSUCH" }, { "name", "X" } } ), TOOL_ERROR );
+    BOOST_CHECK_THROW( call( "rename_net", { { "net", "OLDSIG" }, { "name", "" } } ), TOOL_ERROR );
+
+    json r = call( "rename_net", { { "net", "OLDSIG" }, { "name", "NEWSIG" } } );
+
+    BOOST_CHECK_EQUAL( r["net"].get<std::string>(), "/NEWSIG" );
+    BOOST_CHECK_EQUAL( symbol( a )["pins"][0]["net"].get<std::string>(), "/NEWSIG" );
+    BOOST_CHECK_EQUAL( symbol( b )["pins"][0]["net"].get<std::string>(), "/NEWSIG" );
+    BOOST_CHECK( call( "list_labels", { { "filter", "OLDSIG" } } )["labels"].empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( RenameNetLabelsAnUnnamedNet )
+{
+    std::string a = newCap( 100, 100 ), b = newCap( 130, 100 );
+
+    call( "connect", { { "from", { { "ref", a }, { "pin", "1" } } }, { "to", { { "ref", b }, { "pin", "1" } } } } );
+
+    std::string old = symbol( a )["pins"][0]["net"];
+    call( "rename_net", { { "net", old }, { "name", "NAMED" } } );
+
+    BOOST_CHECK_EQUAL( symbol( b )["pins"][0]["net"].get<std::string>(), "/NAMED" );
+}
+
+
+BOOST_AUTO_TEST_CASE( DeleteSheetPinSheetNoConnectAndBus )
+{
+    size_t sheets = call( "list_sheets" )["sheets"].size();
+
+    call( "add_sheet", { { "name", "TMPDEL" }, { "file_name", "tmp_delete_me" }, { "x_mm", 330 }, { "y_mm", 30 } } );
+    wxString file = wxFileName( m_schematic->Hierarchy().back().LastScreen()->GetFileName() ).GetFullPath();
+
+    call( "add_sheet_pin", { { "sheet", "TMPDEL" }, { "name", "SIG" }, { "x_mm", 50.8 }, { "y_mm", 50.8 } } );
+    json r = call( "delete_sheet_pin", { { "sheet", "TMPDEL" }, { "name", "SIG" } } );
+    BOOST_CHECK_EQUAL( r["labels_deleted"], 1 );
+    BOOST_CHECK_THROW( call( "delete_sheet_pin", { { "sheet", "TMPDEL" }, { "name", "SIG" } } ), TOOL_ERROR );
+
+    call( "delete_sheet", { { "sheet", "TMPDEL" } } );
+    BOOST_CHECK_EQUAL( call( "list_sheets" )["sheets"].size(), sheets );
+    wxRemoveFile( file );
+
+    SCH_SYMBOL* r1 = live( wxS( "R1" ) );
+    BOOST_REQUIRE( r1 );
+    int flags = noConnects();
+    call( "add_no_connect", { { "ref", "R1" }, { "pin", "1" } } );
+    call( "delete_no_connect", { { "ref", "R1" }, { "pin", "1" } } );
+    BOOST_CHECK_EQUAL( noConnects(), flags );
+
+    json bus = call( "add_bus", { { "points", { { { "x_mm", 330 }, { "y_mm", 150 } },
+                                                { { "x_mm", 350 }, { "y_mm", 150 } } } } } );
+    call( "delete_wire", { { "id", bus["buses"][0] } } );
+    BOOST_CHECK_THROW( call( "delete_wire", { { "id", bus["buses"][0] } } ), TOOL_ERROR );
+}
+
+
+BOOST_AUTO_TEST_CASE( ViewSchematicReturnsPicture )
+{
+    json r = call( "view_schematic", { { "width_px", 800 } } );
+
+    BOOST_REQUIRE( r.contains( "_image" ) );
+    BOOST_CHECK_EQUAL( r["width_px"], 800 );
+
+    wxMemoryBuffer png = wxBase64Decode( wxString::FromUTF8( r["_image"]["data"].get<std::string>() ) );
+    BOOST_REQUIRE_GT( png.GetDataLen(), 8u );
+    BOOST_CHECK( std::string( static_cast<char*>( png.GetData() ) + 1, 3 ) == "PNG" );
+
+    json zoom = call( "view_schematic",
+                      { { "region", { { "x_mm", 50 }, { "y_mm", 50 }, { "width_mm", 40 }, { "height_mm", 20 } } } } );
+    BOOST_CHECK_EQUAL( zoom["height_px"].get<int>(), zoom["width_px"].get<int>() / 2 );
+
+    BOOST_CHECK_THROW( call( "view_schematic", { { "width_px", 5000 } } ), TOOL_ERROR );
+    BOOST_CHECK_THROW( call( "view_schematic", { { "sheet", "nope" } } ), TOOL_ERROR );
+}
+
+
+BOOST_AUTO_TEST_CASE( RenameNetRefusesPowerAndManualRejectRestores )
+{
+    std::string a = newCap( 100, 100 );
+
+    call( "add_power_symbol", { { "name", "GND" }, { "ref", a }, { "pin", "2" } } );
+    BOOST_CHECK_THROW( call( "rename_net", { { "net", "GND" }, { "name", "AGND" } } ), TOOL_ERROR );
+
+    call( "add_label", { { "name", "KEEPNET" }, { "ref", a }, { "pin", "1" } } );
+
+    m_session.proposal = &m_proposal;
+    call( "rename_net", { { "net", "KEEPNET" }, { "name", "OTHERNET" } } );
+    rejectAll( rootScreen() );
+
+    BOOST_CHECK_EQUAL( call( "list_labels", { { "filter", "KEEPNET" } } )["labels"].size(), 1u );
+}
+
+
 BOOST_AUTO_TEST_CASE( PowerSymbolFallsBackToGlobalLabel )
 {
     std::string ref = newCap( 100, 100 );
@@ -510,6 +706,17 @@ BOOST_AUTO_TEST_CASE( PowerSymbolPlacesLibrarySymbolOnPin )
 
     BOOST_REQUIRE_EQUAL( r["kind"].get<std::string>(), "power_symbol" );
     BOOST_CHECK( r["ref"].get<std::string>().starts_with( "#PWR" ) );
+    BOOST_CHECK_EQUAL( symbol( ref )["pins"][1]["net"].get<std::string>(), "GND" );
+}
+
+
+BOOST_AUTO_TEST_CASE( PowerNameLabelBecomesPowerSymbol )
+{
+    std::string ref = newCap( 100, 100 );
+
+    json r = call( "add_label", { { "name", "GND" }, { "ref", ref }, { "pin", "2" } } );
+
+    BOOST_CHECK_EQUAL( r.value( "kind", "" ), "power_symbol" );
     BOOST_CHECK_EQUAL( symbol( ref )["pins"][1]["net"].get<std::string>(), "GND" );
 }
 
@@ -657,8 +864,9 @@ BOOST_AUTO_TEST_CASE( ReadToolsDoNotEditEditToolsDo )
 
 
 /// check_layout says nothing about any of aRefs or their fields.
-static bool layoutClean( const json& aLayout, const std::vector<std::string>& aRefs )
+static bool layoutClean( json aLayout, const std::vector<std::string>& aRefs )
 {
+    aLayout.erase( "off_page" ); // these tests place off the page on purpose
     std::string text = aLayout.dump();
 
     for( const std::string& ref : aRefs )
@@ -853,11 +1061,12 @@ BOOST_AUTO_TEST_CASE( PlacementKeepsPartsAndLabelsApart )
     BOOST_CHECK( !live( wxString::FromUTF8( a ) )->GetBodyAndPinsBoundingBox().Intersects(
             live( wxString::FromUTF8( b ) )->GetBodyAndPinsBoundingBox() ) );
 
-    // So does a move onto another part
-    json m = call( "move_symbol", { { "ref", b }, { "x_mm", 400 }, { "y_mm", 400 } } );
-    BOOST_CHECK( m.contains( "note" ) );
-    BOOST_CHECK( !live( wxString::FromUTF8( a ) )->GetBodyAndPinsBoundingBox().Intersects(
-            live( wxString::FromUTF8( b ) )->GetBodyAndPinsBoundingBox() ) );
+    // A move goes exactly where asked, so one that would join pins is refused
+    VECTOR2I was = live( wxString::FromUTF8( b ) )->GetPosition();
+    BOOST_CHECK_THROW( call( "move_symbol", { { "ref", b }, { "x_mm", 400 }, { "y_mm", 400 } } ), TOOL_ERROR );
+    BOOST_CHECK( live( wxString::FromUTF8( b ) )->GetPosition() == was );
+    // add_symbol may leave the second part's text against the first; tidy_fields is the agent's fix
+    call( "tidy_fields", json::object() );
 
     // A second label on a pin goes out on a stub instead of over the first
     size_t wires = wireCount();
@@ -954,6 +1163,180 @@ BOOST_AUTO_TEST_CASE( ErcNamesItemsAndPowerSymbolsResolve )
     }
 
     BOOST_CHECK_MESSAGE( named, "no ERC finding names " << pwr );
+}
+
+
+BOOST_AUTO_TEST_CASE( WireBetweenTwoNamedNetsIsRefused )
+{
+    std::string a = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 400 }, { "y_mm", 500 } } )["ref"];
+    std::string b = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 430 }, { "y_mm", 500 } } )["ref"];
+
+    call( "add_label", { { "name", "NETA" }, { "ref", a }, { "pin", "1" } } );
+    call( "add_label", { { "name", "NETB" }, { "ref", b }, { "pin", "1" } } );
+
+    size_t wires = wireCount();
+
+    BOOST_CHECK_THROW( call( "connect_pins", { { "a", a + ".1" }, { "b", b + ".1" }, { "mode", "wire" } } ),
+                       TOOL_ERROR );
+    BOOST_CHECK_EQUAL( wireCount(), wires );
+
+    // Pins on unnamed nets still wire up
+    call( "connect_pins", { { "a", a + ".2" }, { "b", b + ".2" }, { "mode", "wire" } } );
+    BOOST_CHECK_GT( wireCount(), wires );
+}
+
+
+BOOST_AUTO_TEST_CASE( MirrorCarriesLabels )
+{
+    std::string r = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 400 }, { "y_mm", 400 } } )["ref"];
+
+    call( "add_label", { { "name", "TOP" }, { "ref", r }, { "pin", "1" } } );
+    call( "add_label", { { "name", "BOT" }, { "ref", r }, { "pin", "2" } } );
+
+    VECTOR2I at = live( wxString( r ) )->GetPosition();
+
+    // Mirrored in place the two pins swap spots; each keeps its own net
+    call( "move_symbol", { { "ref", r }, { "mirror", "x" } } );
+
+    BOOST_CHECK( live( wxString( r ) )->GetPosition() == at );
+    BOOST_CHECK_EQUAL( symbol( r )["pins"][0]["net"], "/TOP" );
+    BOOST_CHECK_EQUAL( symbol( r )["pins"][1]["net"], "/BOT" );
+
+    call( "move_symbol", { { "ref", r }, { "x_mm", 450 }, { "y_mm", 400 }, { "rotation_deg", 90 } } );
+
+    BOOST_CHECK_EQUAL( symbol( r )["pins"][0]["net"], "/TOP" );
+    BOOST_CHECK_EQUAL( symbol( r )["pins"][1]["net"], "/BOT" );
+}
+
+
+BOOST_AUTO_TEST_CASE( DeleteTakesStubs )
+{
+    auto count = [&]()
+    {
+        int items = 0;
+
+        for( [[maybe_unused]] SCH_ITEM* item : m_schematic->Hierarchy()[0].LastScreen()->Items() )
+            ++items;
+
+        return items;
+    };
+
+    int         before = count();
+    std::string a = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 635 }, { "y_mm", 635 } } )["ref"];
+
+    call( "add_label", { { "name", "SIG" }, { "ref", a }, { "pin", "1" } } );
+    call( "add_wire", { { "points", { { { "x_mm", 635 }, { "y_mm", 638.81 } },
+                                      { { "x_mm", 635 }, { "y_mm", 643.89 } },
+                                      { { "x_mm", 642.62 }, { "y_mm", 643.89 } } } } } );
+    call( "delete_symbol", { { "ref", a } } );
+
+    BOOST_CHECK_EQUAL( count(), before );
+}
+
+
+BOOST_AUTO_TEST_CASE( TidyFieldsClearsWires )
+{
+    std::string r = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 762 }, { "y_mm", 762 } } )["ref"];
+    SCH_SYMBOL* s = live( wxString( r ) );
+    VECTOR2I    at = s->GetField( FIELD_T::VALUE )->GetBoundingBox().Centre();
+    double      x = schIUScale.IUTomm( at.x ), y = schIUScale.IUTomm( at.y );
+
+    call( "add_wire", { { "points", { { { "x_mm", x }, { "y_mm", y - 7.62 } },
+                                      { { "x_mm", x }, { "y_mm", y + 7.62 } } } } } );
+
+    auto flagged = [&]()
+    {
+        return call( "check_layout" )["text_collisions"].dump().find( r + " Value" ) != std::string::npos;
+    };
+
+    BOOST_REQUIRE( flagged() );
+    BOOST_CHECK( call( "tidy_fields" )["moved"].get<int>() > 0 );
+    BOOST_CHECK( !flagged() );
+}
+
+
+BOOST_AUTO_TEST_CASE( SameNameIsAddedOnce )
+{
+    // A second call on the same point, as for a connector's stacked pins, adds nothing
+    std::string r = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 889 }, { "y_mm", 889 } } )["ref"];
+
+    call( "add_label", { { "name", "SIG" }, { "ref", r }, { "pin", "1" } } );
+    call( "add_power_symbol", { { "name", "GND" }, { "ref", r }, { "pin", "2" } } );
+
+    auto count = [&]()
+    {
+        int items = 0;
+
+        for( [[maybe_unused]] SCH_ITEM* item : m_schematic->Hierarchy()[0].LastScreen()->Items() )
+            ++items;
+
+        return items;
+    };
+
+    int before = count();
+
+    call( "add_label", { { "name", "SIG" }, { "ref", r }, { "pin", "1" } } );
+    call( "add_power_symbol", { { "name", "GND" }, { "ref", r }, { "pin", "2" } } );
+
+    BOOST_CHECK_EQUAL( count(), before );
+}
+
+
+BOOST_AUTO_TEST_CASE( ElbowDoesNotShortAResistor )
+{
+    // From a bottom pin to the neighbour's top pin: either L runs over a resistor's other pin
+    std::string a = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 939.8 }, { "y_mm", 939.8 } } )["ref"];
+    std::string b = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 952.5 }, { "y_mm", 939.8 } } )["ref"];
+
+    call( "add_label", { { "name", "SNS" }, { "ref", b }, { "pin", "1" } } );
+    call( "add_power_symbol", { { "name", "GND" }, { "ref", b }, { "pin", "2" } } );
+    BOOST_CHECK_THROW( call( "connect_pins", { { "a", a + ".2" }, { "b", b + ".1" }, { "mode", "wire" } } ),
+                       TOOL_ERROR );
+
+    json pins = call( "get_symbol", { { "ref", b } } )["pins"];
+
+    BOOST_CHECK_MESSAGE( pins[0]["net"] != pins[1]["net"], pins.dump() );
+}
+
+
+BOOST_AUTO_TEST_CASE( NewPartMovesOffWiring )
+{
+    call( "add_wire", { { "points", { { { "x_mm", 698.5 }, { "y_mm", 703.81 } },
+                                      { { "x_mm", 711.2 }, { "y_mm", 703.81 } } } } } );
+
+    // Pin 2 would land in the middle of that wire
+    json r = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 703.58 }, { "y_mm", 700 } } );
+
+    BOOST_CHECK( r.contains( "moved_to" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( NewWiresDoNotShortNets )
+{
+    std::string a = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 381 }, { "y_mm", 381 } } )["ref"];
+
+    // A foreign rail right below pin 2, where the GND symbol would otherwise sit
+    double x = 381, y = 381 + 3.81 + 2.54;
+
+    std::string e = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", x + 7.62 }, { "y_mm", y + 3.81 } } )["ref"];
+    double      ex = schIUScale.IUTomm( live( wxString( e ) )->GetPosition().x );
+
+    call( "add_wire", { { "points", { { { "x_mm", x - 5.08 }, { "y_mm", y } },
+                                      { { "x_mm", ex }, { "y_mm", y } } } } } );
+    call( "add_power_symbol", { { "name", "GND" }, { "ref", a }, { "pin", "2" } } );
+
+    BOOST_CHECK_EQUAL( symbol( a )["pins"][1]["net"], "GND" );
+    BOOST_CHECK( symbol( e )["pins"][0]["net"] != "GND" );
+
+    // A resistor in the way of the first L: the wire goes the other way round
+    std::string b = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 508 }, { "y_mm", 508 } } )["ref"];
+    std::string c = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 533.4 }, { "y_mm", 533.4 } } )["ref"];
+    std::string d = call( "add_symbol", { { "lib_id", "Device:R" }, { "x_mm", 520.7 }, { "y_mm", 508 } } )["ref"];
+
+    call( "connect_pins", { { "a", b + ".2" }, { "b", c + ".1" }, { "mode", "wire" } } );
+
+    BOOST_CHECK_EQUAL( symbol( b )["pins"][1]["net"], symbol( c )["pins"][0]["net"] );
+    BOOST_CHECK( symbol( d )["pins"][1]["net"] != symbol( b )["pins"][1]["net"] );
 }
 
 

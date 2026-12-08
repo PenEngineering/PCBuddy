@@ -59,7 +59,8 @@ BOOST_AUTO_TEST_CASE( RunScript )
 
     wxFileName fn( wxString::FromUTF8( schPath ) );
     LoadSchematic( fn );
-    Pgm().GetLibraryManager().LoadProjectTables( fn.GetPath(), { LIBRARY_TABLE_TYPE::SYMBOL } );
+    Pgm().GetLibraryManager().LoadGlobalTables( { LIBRARY_TABLE_TYPE::SYMBOL } );
+    Pgm().GetLibraryManager().LoadProjectTables(fn.GetPath(), { LIBRARY_TABLE_TYPE::SYMBOL } );
 
     SCH_EDIT_SESSION session;
     TOOL_REGISTRY    tools;
@@ -106,7 +107,11 @@ BOOST_AUTO_TEST_CASE( RunScript )
     }
 
     std::unique_ptr<SCH_IO> io( SCH_IO_MGR::FindPlugin( SCH_IO_MGR::SCH_KICAD ) );
-    io->SaveSchematicFile( fn.GetFullPath(), m_schematic->GetTopLevelSheet( 0 ), m_schematic.get() );
+
+    for( const SCH_SHEET_PATH& path : m_schematic->Hierarchy() )
+    {
+        io->SaveSchematicFile( path.LastScreen()->GetFileName(), path.Last(), m_schematic.get() );
+    }
 }
 
 
