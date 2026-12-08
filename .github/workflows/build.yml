@@ -183,3 +183,27 @@ jobs:
           name: linux
           path: PCBuddy-*.AppImage
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/pcbuddy-v')
+    needs: [version, windows, macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # The GPL source of exactly what was built; the scripts in it pin the libraries
+          git archive --prefix="PCBuddy-$VERSION/" -o "dist/PCBuddy-$VERSION-source.tar.gz" "$GITHUB_SHA"
+          (cd dist && sha256sum PCBuddy-* > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "PCBuddy $VERSION" --generate-notes
