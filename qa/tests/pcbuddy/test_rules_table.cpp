@@ -41,14 +41,14 @@ int mm( double aMm )
 BOOST_FIXTURE_TEST_SUITE( RulesTable, AKIRA_BOARD )
 
 
-BOOST_AUTO_TEST_CASE( FirstSetHas22Rules )
+BOOST_AUTO_TEST_CASE( FirstSetHas23Rules )
 {
     const char* expected[] = { "MFG-001", "MFG-002", "PWR-014", "PWR-013", "MFG-015", "HS-028",
                                "MFG-004", "MFG-006", "MFG-008", "MFG-009", "PWR-020", "PWR-021",
                                "GND-002", "GND-001", "HS-008",  "GND-008", "PWR-012", "HS-030",
-                               "HS-032",  "RF-007",  "RF-001",  "GND-016" };
+                               "HS-032",  "RF-007",  "RF-001",  "GND-016", "RF-017" };
 
-    BOOST_CHECK_EQUAL( FirstEngineSet().size(), 22u );
+    BOOST_CHECK_EQUAL( FirstEngineSet().size(), 23u );
 
     for( const char* id : expected )
         BOOST_CHECK_MESSAGE( FindRule( id ), "missing " << id );

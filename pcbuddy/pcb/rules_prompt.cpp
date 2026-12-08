@@ -150,7 +150,6 @@ const PROMPT_RULE PROMPT_RULES[] = {
     { "RF-014", "Stub on the shunt-cap ground pad: 15 mil, 100 Ω ±10 %; clear L2 under it", "none stated" },
     { "RF-015", "Keep RF away from digital and switching circuits; keep the antenna away from crystals, DDR, clocks, USB and UART", "none stated" },
     { "RF-016", "TVS as close to the connector as the design rules allow", "good 2 mm vs poor 15 mm (JLC-ESD example; X11 in M)." },
-    { "RF-017", "Protected line runs straight from connector to TVS: no stub, no via", "none stated" },
     { "RF-018", "Protected IC farther from the TVS than the TVS is from the connector", "none stated" },
     { "RF-019", "Low-inductance TVS ground", "none stated" },
     { "RF-020", "Corners on protected lines no sharper than 45°; curves preferred", "none stated" },

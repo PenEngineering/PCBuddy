@@ -302,6 +302,7 @@ BOOST_AUTO_TEST_CASE( PlacementReportFlagsProblems )
     BOOST_CHECK( has( "off_board", "U98" ) );
     BOOST_CHECK( has( "overlapping", "R90" ) );
     BOOST_CHECK( has( "far_decoupling", "C98" ) );
+    BOOST_CHECK( has( "uncovered_supply_pins", "U98" ) );
     BOOST_CHECK( has( "pads_over_tracks", "R93.1" ) );
     BOOST_CHECK( r["overlapping"][0].contains( "at" ) );
 }

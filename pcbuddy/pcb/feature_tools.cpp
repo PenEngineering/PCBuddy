@@ -21,6 +21,7 @@
 
 #include <board.h>
 #include <board_commit.h>
+#include <board_design_settings.h>
 #include <connectivity/connectivity_data.h>
 #include <footprint.h>
 #include <geometry/shape_line_chain.h>
@@ -396,41 +397,73 @@ json statsJson( const NET_STATS& aStats )
 
 /**
  * Stage a via of aNet at each of aPoints that passes the board's clearance rules and is at least
- * aMinSpacing from every via placed before it (0 = no spacing check).  Returns the tool result:
- * placed, skipped, unchecked and ids.
+ * aMinSpacing from every via placed before it (0 = no spacing check).  With aSteps (one per point),
+ * a blocked via is moved by that step, up to three times.  Returns the tool result: placed, skipped,
+ * skipped_for, unchecked and ids.
  */
 json stageVias( PCB_EDIT_SESSION& aS, const wxString& aNet, const std::vector<VECTOR2I>& aPoints,
                 PCB_LAYER_ID aFrom, PCB_LAYER_ID aTo, std::optional<double> aSize, std::optional<double> aDrill,
-                int aMinSpacing, const wxString& aLabel )
+                int aMinSpacing, const wxString& aLabel, const std::vector<VECTOR2I>& aSteps = {} )
 {
     BOARD&                                             b = *aS.board;
     std::vector<std::unique_ptr<BOARD_CONNECTED_ITEM>> placed;
     std::vector<VECTOR2I>                              at;
     int                                                skipped = 0, unchecked = 0;
+    json                                               rules = json::object(); // rule broken -> positions
 
-    for( const VECTOR2I& p : aPoints )
+    for( size_t i = 0; i < aPoints.size(); ++i )
     {
-        bool crowded = std::any_of( at.begin(), at.end(),
-                                    [&]( const VECTOR2I& q ) { return ( q - p ).EuclideanNorm() < aMinSpacing; } );
+        std::string blocked; // empty when only the spacing stopped it
 
-        if( crowded )
+        for( int move = 0; move <= ( aSteps.empty() ? 0 : 3 ); ++move )
         {
-            ++skipped;
-            continue;
+            VECTOR2I p = aSteps.empty() ? aPoints[i] : aPoints[i] + aSteps[i] * move;
+
+            bool crowded = std::any_of( at.begin(), at.end(), [&]( const VECTOR2I& q )
+                                        { return ( q - p ).EuclideanNorm() < aMinSpacing; } );
+
+            if( crowded )
+            {
+                blocked.clear();
+                break;
+            }
+
+            BUILT                  built = BuildVia( b, aNet, p, aFrom, aTo, aSize, aDrill );
+            std::vector<UNCHECKED> unc;
+            std::vector<DRC_HIT>   hits = CheckItems( b, { built.items.front().get() }, unc );
+
+            // the check above only sees the board, not the vias picked in this call
+            int  holeApart = static_cast<PCB_VIA*>( built.items.front().get() )->GetDrillValue()
+                             + b.GetDesignSettings().m_HoleToHoleMin;
+            bool tooClose = std::any_of( at.begin(), at.end(), [&]( const VECTOR2I& q )
+                                         { return ( q - p ).EuclideanNorm() < holeApart; } );
+
+            if( tooClose )
+            {
+                blocked = "hole_to_hole";
+                continue;
+            }
+
+            if( !hits.empty() )
+            {
+                blocked = hits.front().kind.ToStdString();
+                continue;
+            }
+
+            unchecked += unc.empty() ? 0 : 1;
+            at.push_back( p );
+            placed.push_back( std::move( built.items.front() ) );
+            blocked = "placed";
+            break;
         }
 
-        BUILT                  built = BuildVia( b, aNet, p, aFrom, aTo, aSize, aDrill );
-        std::vector<UNCHECKED> unc;
-
-        if( !CheckItems( b, { built.items.front().get() }, unc ).empty() )
+        if( blocked != "placed" )
         {
             ++skipped;
-            continue;
-        }
 
-        unchecked += unc.empty() ? 0 : 1;
-        at.push_back( p );
-        placed.push_back( std::move( built.items.front() ) );
+            if( !blocked.empty() )
+                rules[blocked] = rules.value( blocked, 0 ) + 1;
+        }
     }
 
     json ids = json::array();
@@ -448,7 +481,8 @@ json stageVias( PCB_EDIT_SESSION& aS, const wxString& aNet, const std::vector<VE
     if( !ids.empty() )
         aS.push();
 
-    return json{ { "placed", ids.size() }, { "skipped", skipped }, { "unchecked", unchecked }, { "ids", ids } };
+    return json{ { "placed", ids.size() }, { "skipped", skipped }, { "skipped_for", rules },
+                 { "unchecked", unchecked }, { "ids", ids } };
 }
 
 
@@ -974,8 +1008,9 @@ void RegisterFeatureTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
          "gap), every pitch_mm along the track. Give pitch_mm, or frequency_mhz to use lambda/20 in FR4 "
          "(epsilon_r default 4.3) so the fence does not resonate in band (RF-011). via net default GND; "
          "size_mm/drill_mm default to that net's via. A position is skipped when it would break the clearance, "
-         "hole or edge rules or sits closer than half a pitch to a fence via already placed. Arcs are fenced "
-         "along their chord. Returns placed, skipped, unchecked, pitch_mm, offset_mm and the via ids.",
+         "hole or edge rules (after trying up to 0.75 mm further out, past pads on the line) or sits closer "
+         "than half a pitch to a fence via already placed. Arcs are fenced along their chord. Returns placed, "
+         "skipped, skipped_for (rule: positions), unchecked, pitch_mm, offset_mm and the via ids.",
          R"({"type":"object","properties":{"net":{"type":"string"},"via_net":{"type":"string"},
             "pitch_mm":{"type":"number"},"frequency_mhz":{"type":"number"},"epsilon_r":{"type":"number"},
             "offset_mm":{"type":"number"},"gap_mm":{"type":"number"},"size_mm":{"type":"number"},
@@ -1021,7 +1056,7 @@ void RegisterFeatureTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
              int    step = iu( pitch );
              double offsetMm = 0;
 
-             std::vector<VECTOR2I> points;
+             std::vector<VECTOR2I> points, steps; // steps: 0.25 mm further from the track
 
              for( PCB_TRACK* t : b.Tracks() )
              {
@@ -1046,7 +1081,10 @@ void RegisterFeatureTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
                      VECTOR2D c = VECTOR2D( t->GetStart() ) + VECTOR2D( d ) * ( double( i ) / count );
 
                      for( int side : { -1, 1 } )
+                     {
                          points.emplace_back( KiROUND( c.x + side * n.x * offset ), KiROUND( c.y + side * n.y * offset ) );
+                         steps.emplace_back( KiROUND( side * n.x * iu( 0.25 ) ), KiROUND( side * n.y * iu( 0.25 ) ) );
+                     }
                  }
              }
 
@@ -1056,7 +1094,7 @@ void RegisterFeatureTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
              if( points.size() > MAX_CANDIDATES )
                  throw TOOL_ERROR( "via_fence: more than 5000 positions; use a larger pitch" );
 
-             json r = stageVias( aS, viaNet, points, F_Cu, B_Cu, size, drill, step / 2, wxS( "fence via" ) );
+             json r = stageVias( aS, viaNet, points, F_Cu, B_Cu, size, drill, step / 2, wxS( "fence via" ), steps );
 
              r["pitch_mm"] = pitch;
              r["offset_mm"] = offsetMm;

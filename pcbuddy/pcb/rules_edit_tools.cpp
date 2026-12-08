@@ -927,12 +927,53 @@ void RegisterRulesEditTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
              return out;
          } );
 
+    add( aTools, "set_copper_layers",
+         "Add copper layers: count is the new total (4, 6 ... 32), above the current one; removing layers is "
+         "left to Board Setup. The stackup is reset to KiCad's default for that count, so set thicknesses and "
+         "materials with set_stackup_layer afterwards. Manual-mode Reject and undoing an Auto run put the old "
+         "layers and stackup back.",
+         R"({"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]})", true,
+         [&aS]( const json& a )
+         {
+             BOARD*                 board = aS.board;
+             BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
+             const int              old = bds.GetCopperLayerCount();
+             const int              count = a.at( "count" ).get<int>();
+
+             if( count <= old || count > 32 || count % 2 )
+                 throw TOOL_ERROR( "set_copper_layers: count must be even, above " + std::to_string( old )
+                                   + " and at most 32" );
+
+             auto restore = [board, old, stackup = bds.GetStackupDescriptor(), had = bds.m_HasStackup,
+                             modified = aS.modified]()
+             {
+                 board->SetCopperLayerCount( old );
+                 board->GetDesignSettings().GetStackupDescriptor() = stackup;
+                 board->GetDesignSettings().m_HasStackup = had;
+
+                 if( modified )
+                     modified();
+             };
+
+             board->SetCopperLayerCount( count );
+             board->SetVisibleLayers( board->GetVisibleLayers() | LSET::AllCuMask( count ) );
+
+             BOARD_STACKUP& stackup = bds.GetStackupDescriptor();
+             stackup.RemoveAll();
+             stackup.BuildDefaultStackupList( &bds, count );
+             bds.m_HasStackup = true;
+
+             recordSetting( aS, "copper_layers", wxString::Format( wxS( "Copper layers: %d" ), count ), restore );
+
+             return json{ { "copper_layers", count }, { "previous", old } };
+         } );
+
     add( aTools, "set_stackup_layer",
          "Change one stackup layer, named by \"index\" from get_stackup or by \"layer\" name (copper layers: "
          "F.Cu, In1.Cu ...). Give any of thickness_mm (copper, dielectric, solder mask; 0 to 10, not on a "
          "thickness-locked layer), epsilon_r (dielectric and solder mask; 1 to 100) and material (dielectric, "
          "solder mask, silkscreen). \"sublayer\" picks a sublayer of a multi-part dielectric (default 0). The "
-         "copper layer count cannot be changed here. Manual-mode Reject and undoing an Auto run put the old "
+         "copper layer count is set_copper_layers. Manual-mode Reject and undoing an Auto run put the old "
          "values back. Returns the layer, previous (the old values) and the new board thickness_mm.",
          R"({"type":"object","properties":{"index":{"type":"integer"},"layer":{"type":"string"},
             "sublayer":{"type":"integer"},"thickness_mm":{"type":"number"},"epsilon_r":{"type":"number"},

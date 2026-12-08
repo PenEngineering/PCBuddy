@@ -257,6 +257,37 @@ bool isAnchored( BOARD& aBoard, const VECTOR2I& aPt, PCB_LAYER_ID aLayer,
 }
 
 
+/// Unlocked tracks and vias of other nets that the pads of aFp, where it now is, would hit.
+std::set<PCB_TRACK*> underPads( const BOARD& aBoard, const FOOTPRINT& aFp )
+{
+    std::set<PCB_TRACK*> hit;
+
+    for( PCB_TRACK* t : aBoard.Tracks() )
+    {
+        if( t->IsLocked() )
+            continue;
+
+        for( const PAD* pad : aFp.Pads() )
+        {
+            if( pad->GetNetCode() == t->GetNetCode() )
+                continue;
+
+            for( PCB_LAYER_ID layer : LSET( pad->GetLayerSet() & t->GetLayerSet() ).CuStack() )
+            {
+                if( pad->GetEffectiveShape( layer )->Collide( t->GetEffectiveShape( layer ).get(),
+                                                              t->GetOwnClearance( layer ) ) )
+                {
+                    hit.insert( t );
+                    break;
+                }
+            }
+        }
+    }
+
+    return hit;
+}
+
+
 MOVE_RESULT fallbackMove( BOARD& aBoard, FOOTPRINT& aFp, const VECTOR2I& aNewPos,
                           const EDA_ANGLE& aNewAngle, BOARD_COMMIT& aCommit )
 {
@@ -282,6 +313,10 @@ MOVE_RESULT fallbackMove( BOARD& aBoard, FOOTPRINT& aFp, const VECTOR2I& aNewPos
     aCommit.Modify( &aFp );
     aFp.SetPosition( aNewPos );
     aFp.SetOrientation( aNewAngle );
+
+    // Copper the pads landed on would short them
+    std::set<PCB_TRACK*> covered = underPads( aBoard, aFp );
+    removed.insert( covered.begin(), covered.end() );
 
     // Follow each removed track's free end and remove what is left hanging
     std::deque<PCB_TRACK*> queue( removed.begin(), removed.end() );
@@ -313,7 +348,7 @@ MOVE_RESULT fallbackMove( BOARD& aBoard, FOOTPRINT& aFp, const VECTOR2I& aNewPos
     MOVE_RESULT result;
     result.outcome = MOVE_OUTCOME::FALLBACK_UNROUTED;
     result.removedTracks = static_cast<int>( removed.size() );
-    result.message = wxString::Format( wxS( "Moved %s; removed %d tracks and vias left hanging, left unrouted" ),
+    result.message = wxString::Format( wxS( "Moved %s; removed %d tracks and vias left hanging or under its pads, left unrouted" ),
                                        aFp.GetReference(), result.removedTracks );
     return result;
 }
@@ -484,8 +519,22 @@ wxString CheckPlacement( BOARD& aBoard, const std::vector<PLACEMENT>& aPlan )
 MOVE_RESULT MoveFootprint( BOARD& aBoard, FOOTPRINT& aFp, const VECTOR2I& aNewPos,
                            const EDA_ANGLE& aNewAngle, BOARD_COMMIT& aCommit )
 {
+    // Already there: a zero-length drag fails, and the fallback would unroute the part for nothing
+    if( aFp.GetPosition() == aNewPos && ( aNewAngle - aFp.GetOrientation() ).Normalize().IsZero() )
+    {
+        MOVE_RESULT result;
+        result.outcome = MOVE_OUTCOME::DRAGGED;
+        result.message = aFp.GetReference() + wxS( " is already there" );
+        return result;
+    }
+
+    // The drag does not see copper under the pads' new places
+    FOOTPRINT probe( aFp );
+    probe.SetPosition( aNewPos );
+
     // The router only translates footprints
-    if( aFp.GetOrientation() == aNewAngle && tryRouterDrag( aBoard, aFp, aNewPos, aCommit ) )
+    if( aFp.GetOrientation() == aNewAngle && underPads( aBoard, probe ).empty()
+        && tryRouterDrag( aBoard, aFp, aNewPos, aCommit ) )
     {
         MOVE_RESULT result;
         result.outcome = MOVE_OUTCOME::DRAGGED;
@@ -498,10 +547,22 @@ MOVE_RESULT MoveFootprint( BOARD& aBoard, FOOTPRINT& aFp, const VECTOR2I& aNewPo
 }
 
 
-MOVE_RESULT MoveFootprintRecorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp, const VECTOR2I& aNewPos,
-                                   const EDA_ANGLE& aNewAngle )
+namespace
+{
+
+/// Run aChange on the session's commit and push it, recording for Reject what it touched.
+MOVE_RESULT recorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp,
+                      const std::function<MOVE_RESULT( BOARD_COMMIT& )>& aChange )
 {
     BOARD& board = *aSession.board;
+
+    if( aFp.IsLocked() )
+    {
+        MOVE_RESULT locked;
+        locked.outcome = MOVE_OUTCOME::FAILED;
+        locked.message = aFp.GetReference() + wxS( " is locked; unlock it with lock_footprint first" );
+        return locked;
+    }
 
     // What a move can touch is the footprint and the copper of its nets; snapshot them before
     std::vector<BOARD_ITEM*> touched = { &aFp };
@@ -537,7 +598,7 @@ MOVE_RESULT MoveFootprintRecorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp, c
     }
 
     BOARD_COMMIT& commit = aSession.commit();
-    MOVE_RESULT   result = MoveFootprint( board, aFp, aNewPos, aNewAngle, commit );
+    MOVE_RESULT   result = aChange( commit );
 
     if( result.outcome == MOVE_OUTCOME::FAILED )
     {
@@ -573,6 +634,9 @@ MOVE_RESULT MoveFootprintRecorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp, c
             if( type == CHT_ADD )
                 aSession.proposal->Record( item, CHT_ADD, wxS( "track of " ) + aFp.GetReference() );
 
+            else if( type == CHT_REMOVE && !aSession.proposal->Contains( item->m_Uuid ) )
+                aSession.proposal->Record( item, CHT_REMOVE, wxS( "cleared for " ) + aFp.GetReference() );
+
             // Copper of other nets the router shoved aside was not snapshot before the move
             else if( type == CHT_MODIFY && !aSession.proposal->Contains( item->m_Uuid ) && commit.StagedCopy( item ) )
                 aSession.proposal->Record( item, CHT_MODIFY, wxS( "shoved by " ) + aFp.GetReference(),
@@ -582,4 +646,40 @@ MOVE_RESULT MoveFootprintRecorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp, c
 
     aSession.push();
     return result;
+}
+
+} // namespace
+
+
+MOVE_RESULT MoveFootprintRecorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp, const VECTOR2I& aNewPos,
+                                   const EDA_ANGLE& aNewAngle )
+{
+    return recorded( aSession, aFp,
+                     [&]( BOARD_COMMIT& aCommit )
+                     { return MoveFootprint( *aSession.board, aFp, aNewPos, aNewAngle, aCommit ); } );
+}
+
+
+MOVE_RESULT FlipFootprintRecorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp )
+{
+    return recorded( aSession, aFp,
+                     [&]( BOARD_COMMIT& aCommit )
+                     {
+                         // "Moving" it nowhere removes the tracks on its pads, which the flip strands
+                         MOVE_RESULT result = fallbackMove( *aSession.board, aFp, aFp.GetPosition(),
+                                                            aFp.GetOrientation(), aCommit );
+                         aFp.Flip( aFp.GetPosition(), FLIP_DIRECTION::LEFT_RIGHT );
+
+                         // The mirrored pads may sit on other copper
+                         for( PCB_TRACK* t : underPads( *aSession.board, aFp ) )
+                         {
+                             if( !aCommit.GetStatus( t ) )
+                             {
+                                 aCommit.Remove( t );
+                                 result.removedTracks++;
+                             }
+                         }
+
+                         return result;
+                     } );
 }

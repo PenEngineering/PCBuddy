@@ -490,6 +490,10 @@ void RegisterLibraryTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
              BOARD&                  b = *aS.board;
              FOOTPRINT&              fp = findFootprint( b, a );
              std::string             ref = utf8( fp.GetReference() );
+
+             if( fp.IsLocked() )
+                 throw TOOL_ERROR( ref + " is locked; unlock it with lock_footprint first" );
+
              std::vector<PCB_TRACK*> orphans = touchingTracks( b, fp );
              std::set<std::string>   nets;
 

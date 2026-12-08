@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <functional>
 #include <map>
 #include <set>
 
@@ -117,8 +118,12 @@ void checkCapDistance( BOARD& aBoard, const ITEMS& aItems, std::vector<FINDING>&
 
         for( PAD* pin : ic->Pads() )
         {
-            if( !isPowerPin( pin ) || !nets.count( pin->GetNetCode() ) )
+            // Ground pins are typed power_in too, but a cap is measured from the supply pin
+            if( !isPowerPin( pin ) || !nets.count( pin->GetNetCode() )
+                || NetRole( aBoard, *pin->GetNet() ) == NET_ROLE::GROUND )
+            {
                 continue;
+            }
 
             PAD* best = nullptr;
             int  bestGap = INT_MAX;
@@ -520,7 +525,7 @@ void checkAntennaKeepout( BOARD& aBoard, const ITEMS& aItems, std::vector<FINDIN
                     continue;
                 }
 
-                if( area->Outline()->Collide( item->GetEffectiveShape().get(), 0 ) )
+                if( area->GetBoardOutline().Collide( item->GetEffectiveShape().get(), 0 ) )
                 {
                     aFindings.push_back( MakeFinding( "RF-001", std::nullopt, { fp->m_Uuid, item->m_Uuid }, item->GetPosition(),
                                                       std::string( item->GetClass().ToStdString() ) + " inside the antenna keep-out",
@@ -546,7 +551,7 @@ void checkAntennaKeepout( BOARD& aBoard, const ITEMS& aItems, std::vector<FINDIN
                         continue;
 
                     SHAPE_POLY_SET overlap( *z->GetFilledPolysList( layer ) );
-                    overlap.BooleanIntersection( *area->Outline() );
+                    overlap.BooleanIntersection( area->GetBoardOutline() );
 
                     if( !overlap.IsEmpty() )
                     {
@@ -588,6 +593,202 @@ void checkLayerRoles( BOARD& aBoard, const ITEMS& aItems, std::vector<FINDING>& 
     }
 }
 
+
+/// A part sold as ESD or surge protection: a protection diode by value, or a known array family.
+bool isEsdPart( FOOTPRINT* aFp )
+{
+    wxString value = aFp->GetValue().Upper();
+    wxString ref = aFp->GetReference().Upper();
+    wxString text = value + wxS( " " ) + aFp->GetLibDescription().Upper();
+
+    if( value.Contains( wxS( "USBLC" ) ) || value.StartsWith( wxS( "TPD" ) ) || value.StartsWith( wxS( "PESD" ) )
+        || value.StartsWith( wxS( "PRTR5V" ) ) || value.StartsWith( wxS( "SRV05" ) ) )
+    {
+        return true;
+    }
+
+    // Only for diodes: a transceiver's description may mention its own ESD rating
+    return ( ref.StartsWith( wxS( "D" ) ) || ref.StartsWith( wxS( "TVS" ) ) || ref.StartsWith( wxS( "ESD" ) ) )
+           && ( text.Contains( wxS( "TVS" ) ) || text.Contains( wxS( "ESD" ) ) );
+}
+
+
+/// Where two copper items of one net touch, if they do.
+std::optional<VECTOR2I> contact( BOARD_CONNECTED_ITEM* aA, BOARD_CONNECTED_ITEM* aB )
+{
+    auto isTrack = []( BOARD_ITEM* i ) { return i->Type() == PCB_TRACE_T || i->Type() == PCB_ARC_T; };
+
+    if( !isTrack( aA ) )
+        std::swap( aA, aB );
+
+    if( !isTrack( aA ) )
+    {
+        // A via in a pad
+        if( aB->Type() == PCB_VIA_T )
+            std::swap( aA, aB );
+
+        if( aA->Type() == PCB_VIA_T && aB->Type() == PCB_PAD_T && aB->HitTest( aA->GetPosition() ) )
+            return aA->GetPosition();
+
+        return std::nullopt;
+    }
+
+    PCB_TRACK* t = static_cast<PCB_TRACK*>( aA );
+
+    if( aB->Type() != PCB_VIA_T && !aB->IsOnLayer( t->GetLayer() ) )
+        return std::nullopt;
+
+    for( const VECTOR2I& end : { t->GetStart(), t->GetEnd() } )
+    {
+        if( aB->HitTest( end ) )
+            return end;
+    }
+
+    if( isTrack( aB ) )
+    {
+        PCB_TRACK* other = static_cast<PCB_TRACK*>( aB );
+
+        for( const VECTOR2I& end : { other->GetStart(), other->GetEnd() } )
+        {
+            if( t->HitTest( end ) )
+                return end;
+        }
+    }
+
+    return std::nullopt;
+}
+
+
+using COPPER = std::vector<BOARD_CONNECTED_ITEM*>;
+
+
+/// What the copper joins to aFrom, never through a joint that aCut accepts.
+std::set<BOARD_CONNECTED_ITEM*> reach( const COPPER& aCopper, const COPPER& aFrom,
+                                       const std::function<bool( const VECTOR2I& )>& aCut, bool aThroughVias )
+{
+    std::set<BOARD_CONNECTED_ITEM*> seen( aFrom.begin(), aFrom.end() );
+    COPPER                          queue = aFrom;
+
+    while( !queue.empty() )
+    {
+        BOARD_CONNECTED_ITEM* item = queue.back();
+        queue.pop_back();
+
+        for( BOARD_CONNECTED_ITEM* next : aCopper )
+        {
+            if( seen.count( next ) || ( !aThroughVias && next->Type() == PCB_VIA_T ) )
+                continue;
+
+            std::optional<VECTOR2I> at = contact( item, next );
+
+            if( at && !aCut( *at ) )
+            {
+                seen.insert( next );
+                queue.push_back( next );
+            }
+        }
+    }
+
+    return seen;
+}
+
+
+// RF-017: a protected line passes through the ESD part on its way in, with no via before it.
+// Copper zones are not followed.
+void checkEsdPath( BOARD& aBoard, const ITEMS& aItems, std::vector<FINDING>& aFindings, std::vector<UNCHECKED>& )
+{
+    int           maxStub = ThresholdIU( "RF-017", "max_stub_mm" );
+    std::set<int> nets = netsOf( aItems );
+
+    for( FOOTPRINT* esd : aBoard.Footprints() )
+    {
+        if( !isEsdPart( esd ) )
+            continue;
+
+        std::set<int> done;
+
+        for( PAD* pad : esd->Pads() )
+        {
+            int net = pad->GetNetCode();
+
+            if( !nets.count( net ) || !done.insert( net ).second )
+                continue;
+
+            // Rail and ground pins of a protection array tap their nets; only signal lines run through
+            std::optional<NET_ROLE> role = NetRole( aBoard, *pad->GetNet() );
+
+            if( role == NET_ROLE::GROUND || role == NET_ROLE::POWER )
+                continue;
+
+            COPPER copper, connector, clamp, other;
+
+            for( PCB_TRACK* t : aBoard.Tracks() )
+            {
+                if( t->GetNetCode() == net )
+                    copper.push_back( t );
+            }
+
+            for( FOOTPRINT* fp : aBoard.Footprints() )
+            {
+                for( PAD* p : fp->Pads() )
+                {
+                    if( p->GetNetCode() != net )
+                        continue;
+
+                    copper.push_back( p );
+
+                    if( fp == esd )
+                        clamp.push_back( p );
+                    else if( fp->GetReference().StartsWith( wxS( "J" ) ) && !fp->GetReference().StartsWith( wxS( "JP" ) ) )
+                        connector.push_back( p );
+                    else
+                        other.push_back( p );
+                }
+            }
+
+            auto none = []( const VECTOR2I& ) { return false; };
+            auto atClamp = [&]( const VECTOR2I& aAt )
+            {
+                return std::any_of( clamp.begin(), clamp.end(),
+                                    [&]( BOARD_CONNECTED_ITEM* p ) { return p->HitTest( aAt, maxStub ); } );
+            };
+            auto hasClamp = [&]( const std::set<BOARD_CONNECTED_ITEM*>& aSet )
+            {
+                return std::any_of( clamp.begin(), clamp.end(),
+                                    [&]( BOARD_CONNECTED_ITEM* p ) { return aSet.count( p ) > 0; } );
+            };
+
+            // Nothing to judge until the connector is routed to the ESD part
+            if( connector.empty() || !hasClamp( reach( copper, connector, none, true ) ) )
+                continue;
+
+            auto add = [&]( std::string aMeasured, std::string aFix )
+            {
+                aFindings.push_back( MakeFinding( "RF-017", std::nullopt, { esd->m_Uuid }, pad->GetPosition(),
+                                                  std::move( aMeasured ), "connector -> " + padName( pad ) + " -> circuit",
+                                                  std::move( aFix ), ThresholdUnverified( "RF-017", "max_stub_mm" ) ) );
+            };
+
+            if( !hasClamp( reach( copper, connector, none, false ) ) )
+                add( "via between the connector and " + padName( pad ),
+                     "route connector to " + padName( pad ) + " on one layer; change layer after it" );
+
+            std::set<BOARD_CONNECTED_ITEM*> bypass = reach( copper, connector, atClamp, true );
+
+            for( BOARD_CONNECTED_ITEM* p : other )
+            {
+                if( bypass.count( p ) )
+                {
+                    add( padName( static_cast<PAD*>( p ) ) + " is reached without passing " + padName( pad ),
+                         "reroute so the line goes through " + padName( pad ) + "; no branch longer than "
+                                 + MmText( maxStub ) );
+                    break;
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 
@@ -605,7 +806,8 @@ void RegisterFootprintRules( RULE_ENGINE& aEngine )
                                         { "HS-032", checkUnderCrystal },
                                         { "RF-007", checkRfTrace },
                                         { "RF-001", checkAntennaKeepout },
-                                        { "GND-016", checkLayerRoles } } )
+                                        { "GND-016", checkLayerRoles },
+                                        { "RF-017", checkEsdPath } } )
     {
         aEngine.Add( std::make_unique<FUNC_CHECK>( e.id, e.run ) );
     }

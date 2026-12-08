@@ -135,6 +135,144 @@ BOOST_AUTO_TEST_CASE( MoveFootprintReportsOutcome )
 }
 
 
+BOOST_AUTO_TEST_CASE( MoveToWhereItIsKeepsTheTracks )
+{
+    VECTOR2I at = m_board->FindFootprintByReference( wxS( "J2" ) )->GetPosition();
+    size_t   tracks = m_board->Tracks().size();
+
+    json r = call( "move_footprint", { { "ref", "J2" },
+                                       { "x_mm", pcbIUScale.IUTomm( at.x ) },
+                                       { "y_mm", pcbIUScale.IUTomm( at.y ) },
+                                       { "allow_overlap", true } } );
+
+    BOOST_CHECK_EQUAL( r["removed_tracks"], 0 );
+    BOOST_CHECK_EQUAL( m_board->Tracks().size(), tracks );
+}
+
+
+BOOST_AUTO_TEST_CASE( MoveClearsOtherNetsCopperUnderThePads )
+{
+    m_session.proposal = &m_proposal;
+
+    FOOTPRINT* j2 = m_board->FindFootprintByReference( wxS( "J2" ) );
+    PAD*       pad = j2->Pads().front();
+    VECTOR2I   at = j2->GetPosition();
+    VECTOR2I   by( 0, pcbIUScale.mmToIU( 3 ) );
+
+    // A via of another net, where that pad will land
+    NETINFO_ITEM* other = new NETINFO_ITEM( m_board.get(), wxS( "TEST_UNDER" ) );
+    m_board->Add( other );
+
+    PCB_VIA* via = new PCB_VIA( m_board.get() );
+    via->SetNet( other );
+    via->SetPosition( pad->GetPosition() + by );
+    via->SetWidth( PADSTACK::ALL_LAYERS, pcbIUScale.mmToIU( 0.6 ) );
+    via->SetDrill( pcbIUScale.mmToIU( 0.3 ) );
+    m_board->Add( via );
+    KIID id = via->m_Uuid;
+
+    call( "move_footprint", { { "ref", "J2" },
+                              { "x_mm", pcbIUScale.IUTomm( at.x ) },
+                              { "y_mm", pcbIUScale.IUTomm( at.y + by.y ) },
+                              { "allow_overlap", true } } );
+
+    BOOST_CHECK( std::none_of( m_board->Tracks().begin(), m_board->Tracks().end(),
+                               [&]( PCB_TRACK* t ) { return t->m_Uuid == id; } ) );
+
+    // Reject brings it back
+    BOARD_COMMIT undo( &m_toolMgr, true, false );
+    m_proposal.RejectAll( undo );
+    undo.Push( wxS( "Reject" ), SKIP_UNDO );
+
+    BOOST_CHECK( std::any_of( m_board->Tracks().begin(), m_board->Tracks().end(),
+                              [&]( PCB_TRACK* t ) { return t->m_Uuid == id; } ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( CopyLayoutKeepsTheBlocksShape )
+{
+    // Two pairs of identical footprints: J2 and a duplicate of it make the block
+    FOOTPRINT* j2 = m_board->FindFootprintByReference( wxS( "J2" ) );
+
+    auto clone = [&]( const wxString& aRef, VECTOR2I aBy )
+    {
+        FOOTPRINT* fp = static_cast<FOOTPRINT*>( j2->Duplicate( false ) );
+        fp->SetReference( aRef );
+        fp->SetPosition( j2->GetPosition() + aBy );
+        m_board->Add( fp );
+        return fp;
+    };
+
+    int        step = pcbIUScale.mmToIU( 20 );
+    FOOTPRINT* b = clone( wxS( "J90" ), { step, 0 } );
+    FOOTPRINT* c = clone( wxS( "J91" ), { 0, 5 * step } );
+    FOOTPRINT* d = clone( wxS( "J92" ), { step, 5 * step } );
+
+    call( "copy_layout", { { "parts", { "J2", "J90" } },
+                           { "copies", { { { "refs", { "J91", "J92" } },
+                                           { "x_mm", 300 }, { "y_mm", 300 }, { "rotation_deg", 90 } } } },
+                           { "allow_overlap", true } } );
+
+    // 90 degrees counter-clockwise on screen: the offset to the right now points up
+    BOOST_CHECK_EQUAL( c->GetPosition(), VECTOR2I( pcbIUScale.mmToIU( 300 ), pcbIUScale.mmToIU( 300 ) ) );
+    BOOST_CHECK_EQUAL( d->GetPosition(), c->GetPosition() + VECTOR2I( 0, -step ) );
+    BOOST_CHECK_CLOSE( d->GetOrientation().Normalize().AsDegrees() + 1,
+                       ( b->GetOrientation() + ANGLE_90 ).Normalize().AsDegrees() + 1, 0.01 );
+
+    BOOST_CHECK_THROW( call( "copy_layout", { { "parts", { "J2" } },
+                                              { "copies", { { { "refs", json::array() },
+                                                              { "x_mm", 0 }, { "y_mm", 0 } } } } } ),
+                       TOOL_ERROR );
+}
+
+
+BOOST_AUTO_TEST_CASE( FlipFootprintChangesSide )
+{
+    FOOTPRINT* j2 = m_board->FindFootprintByReference( wxS( "J2" ) );
+    BOOST_REQUIRE( j2 );
+
+    bool        back = j2->IsFlipped();
+    VECTOR2I    at = j2->GetPosition();
+    std::string other = back ? "front" : "back";
+
+    BOOST_CHECK_THROW( call( "flip_footprint", { { "ref", "J2" }, { "side", "left" } } ), TOOL_ERROR );
+
+    json r = call( "flip_footprint", { { "ref", "J2" }, { "side", other }, { "allow_overlap", true } } );
+
+    BOOST_CHECK( r.contains( "removed_tracks" ) );
+    BOOST_CHECK_EQUAL( j2->IsFlipped(), !back );
+    BOOST_CHECK( j2->GetPosition() == at );
+
+    // Already there: nothing happens
+    BOOST_CHECK_EQUAL( call( "flip_footprint", { { "ref", "J2" }, { "side", other } } )["removed_tracks"], 0 );
+    BOOST_CHECK_EQUAL( j2->IsFlipped(), !back );
+}
+
+
+BOOST_AUTO_TEST_CASE( LockedFootprintStaysPut )
+{
+    FOOTPRINT* j2 = m_board->FindFootprintByReference( wxS( "J2" ) );
+    BOOST_REQUIRE( j2 );
+    VECTOR2I at = j2->GetPosition();
+    bool     back = j2->IsFlipped();
+
+    call( "lock_footprint", { { "refs", { "J2" } }, { "locked", true } } );
+    BOOST_CHECK( j2->IsLocked() );
+
+    BOOST_CHECK_THROW( call( "move_footprint",
+                             { { "ref", "J2" }, { "x_mm", 0 }, { "y_mm", 0 }, { "allow_overlap", true } } ),
+                       TOOL_ERROR );
+    BOOST_CHECK_THROW( call( "flip_footprint", { { "ref", "J2" }, { "side", back ? "front" : "back" },
+                                                 { "allow_overlap", true } } ),
+                       TOOL_ERROR );
+    BOOST_CHECK( j2->GetPosition() == at );
+    BOOST_CHECK_EQUAL( j2->IsFlipped(), back );
+
+    call( "lock_footprint", { { "refs", { "J2" } }, { "locked", false } } );
+    BOOST_CHECK( !j2->IsLocked() );
+}
+
+
 BOOST_AUTO_TEST_CASE( MoveUnknownRefErrors )
 {
     try

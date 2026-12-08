@@ -796,10 +796,64 @@ json placementReport( PCB_EDIT_SESSION& aS, const json& aArgs )
             out[aList].push_back( std::move( aEntry ) );
     };
 
-    for( const char* list : { "off_board", "overlapping", "far_decoupling", "connectors_off_edge",
-                              "connector_facing_inward", "pads_over_tracks" } )
+    for( const char* list : { "off_board", "overlapping", "far_decoupling", "uncovered_supply_pins",
+                              "connectors_off_edge", "connector_facing_inward", "pads_over_tracks" } )
     {
         out[list] = json::array();
+    }
+
+    // One cap per supply pin: far_decoupling passes a cap near any chip on its rail, so pair them up,
+    // closest first, and report the pins left without a cap of their own
+    std::vector<std::tuple<double, PAD*, FOOTPRINT*>> pairs;
+    std::vector<PAD*>                                 supplyPins;
+
+    for( FOOTPRINT* ic : b.Footprints() )
+    {
+        std::set<wxString> numbers; // a pin split over several pads counts once
+
+        for( PAD* pin : ic->Pads() )
+        {
+            if( IsDecouplingCap( *ic ) || !pin->GetPinType().StartsWith( wxS( "power_" ) ) || !isPowerNet( b, *pin )
+                || NetRole( b, *pin->GetNet() ) == NET_ROLE::GROUND || !numbers.insert( pin->GetNumber() ).second )
+            {
+                continue;
+            }
+
+            supplyPins.push_back( pin );
+
+            for( FOOTPRINT* cap : b.Footprints() )
+            {
+                for( PAD* pad : cap->Pads() )
+                {
+                    if( IsDecouplingCap( *cap ) && pad->GetNetCode() == pin->GetNetCode()
+                        && dist( pad->GetPosition(), pin->GetPosition() ) <= capDist )
+                    {
+                        pairs.emplace_back( dist( pad->GetPosition(), pin->GetPosition() ), pin, cap );
+                    }
+                }
+            }
+        }
+    }
+
+    std::stable_sort( pairs.begin(), pairs.end(),
+                      []( const auto& x, const auto& y ) { return std::get<0>( x ) < std::get<0>( y ); } );
+
+    std::set<PAD*>       covered;
+    std::set<FOOTPRINT*> used;
+
+    for( auto& [d, pin, cap] : pairs )
+    {
+        if( !covered.count( pin ) && used.insert( cap ).second )
+            covered.insert( pin );
+    }
+
+    for( PAD* pin : supplyPins )
+    {
+        if( !covered.count( pin ) )
+        {
+            add( "uncovered_supply_pins", { { "ref", refOf( *pin->GetParentFootprint() ) },
+                                            { "pin", padName( *pin ) } } );
+        }
     }
 
     SHAPE_POLY_SET outline;
@@ -981,7 +1035,8 @@ void RegisterPlacementTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
     add( aTools, "placement_report",
          "Placement problems: footprints off or partly off the board outline, footprints whose keep-outs (courtyards) "
          "overlap on the same side, decoupling caps farther than cap_distance_mm (default the PWR-020 warn distance, "
-         "pad centre to nearest IC pin on the net) and J connectors more than edge_distance_mm (default 1) from the "
+         "pad centre to nearest IC pin on the net), uncovered_supply_pins: IC supply pins with no cap of their own "
+         "within that distance (one cap serves one pin), J connectors more than edge_distance_mm (default 1) from the "
          "board edge, connector_facing_inward: right-angle J connectors whose plug opening (the side away from their "
          "SMD pads) does not face the nearest board edge, with the rotation_deg that turns it outward, "
          "and pads_over_tracks: pads that touch a track or via of another net on their layer (a short). "

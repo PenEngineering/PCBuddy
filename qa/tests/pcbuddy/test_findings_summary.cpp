@@ -97,7 +97,7 @@ BOOST_AUTO_TEST_CASE( PromptHasUnmeasurableRules )
         BOOST_CHECK_EQUAL( line.find( "] " ), std::string::npos ); // one rule per line
     }
 
-    BOOST_CHECK_EQUAL( rules, 169 );
+    BOOST_CHECK_EQUAL( rules, 168 );
     BOOST_CHECK_NE( prompt.find( "HS-001 " ), std::string::npos );
     BOOST_CHECK_NE( prompt.find( "STRAT-003 " ), std::string::npos );
 

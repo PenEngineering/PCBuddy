@@ -32,6 +32,79 @@ const VECTOR2I ORIGIN( mm( 320 ), mm( 300 ) ); // empty space far from the Akira
 BOOST_FIXTURE_TEST_SUITE( RulesFootprint, RULES_FIXTURE )
 
 
+// J1 - D1 - U1 on one line, parts 10 mm apart; aTvsAt moves the TVS off the line
+struct ESD_LINE : RULES_FIXTURE
+{
+    wxString name = wxS( "TEST_IO" );
+
+    void parts( const VECTOR2I& aTvsAt = VECTOR2I( mm( 5 ), 0 ) )
+    {
+        NETINFO_ITEM* io = newNet( name );
+
+        addPart( wxS( "J99" ), wxS( "CONN" ), ORIGIN, { { "1", io, "passive", { 0, 0 } } } );
+        addPart( wxS( "D99" ), wxS( "TVS" ), ORIGIN + aTvsAt, { { "1", io, "passive", { 0, 0 } } } );
+        addPart( wxS( "U99" ), wxS( "IC" ), ORIGIN + VECTOR2I( mm( 10 ), 0 ), { { "1", io, "passive", { 0, 0 } } } );
+    }
+
+    VECTOR2I at( double aX, double aY ) { return ORIGIN + VECTOR2I( mm( aX ), mm( aY ) ); }
+
+    std::vector<BOARD_ITEM*> track( double aX1, double aY1, double aX2, double aY2, PCB_LAYER_ID aLayer = F_Cu )
+    {
+        return draw( name, { at( aX1, aY1 ), at( aX2, aY2 ) }, 0.2, false, aLayer );
+    }
+};
+
+
+BOOST_FIXTURE_TEST_CASE( EsdLineThroughTvsPasses, ESD_LINE )
+{
+    parts();
+    auto items = track( 0, 0, 5, 0 );
+    track( 5, 0, 10, 0 );
+
+    BOOST_CHECK( findings( "RF-017", items ).empty() );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( EsdTvsOnBranchFlagged, ESD_LINE )
+{
+    parts( VECTOR2I( mm( 5 ), mm( 5 ) ) );
+    auto items = track( 0, 0, 5, 0 );
+    track( 5, 0, 10, 0 );
+    track( 5, 0, 5, 5 );
+
+    auto found = findings( "RF-017", items );
+    BOOST_REQUIRE_EQUAL( found.size(), 1u );
+    BOOST_CHECK_NE( found[0].measured.find( "U99.1" ), std::string::npos );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( EsdShortStubPasses, ESD_LINE )
+{
+    parts( VECTOR2I( mm( 5 ), mm( 0.8 ) ) );
+    auto items = track( 0, 0, 5, 0 );
+    track( 5, 0, 10, 0 );
+    track( 5, 0, 5, 0.8 );
+
+    BOOST_CHECK( findings( "RF-017", items ).empty() );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( EsdViaBeforeTvsFlagged, ESD_LINE )
+{
+    parts();
+    auto items = track( 0, 0, 1.5, 0 );
+    drawVia( name, at( 1.5, 0 ), 0.4, 0.2 );
+    track( 1.5, 0, 3, 0, B_Cu );
+    drawVia( name, at( 3, 0 ), 0.4, 0.2 );
+    track( 3, 0, 5, 0 );
+    track( 5, 0, 10, 0 );
+
+    auto found = findings( "RF-017", items );
+    BOOST_REQUIRE_EQUAL( found.size(), 1u );
+    BOOST_CHECK_NE( found[0].measured.find( "via" ), std::string::npos );
+}
+
+
 BOOST_AUTO_TEST_CASE( CapTooFarFromPin )
 {
     NETINFO_ITEM* vcc = newNet( wxS( "TEST_VCC" ) );

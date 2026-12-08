@@ -327,6 +327,47 @@ BOOST_AUTO_TEST_CASE( ViaStitchPlacesAndSkips )
 }
 
 
+BOOST_AUTO_TEST_CASE( ViaStitchKeepsHolesApartAndOutOfFootprintKeepouts )
+{
+    // a footprint with a via keepout covering the stitched area, then without it
+    FOOTPRINT* fp = m_board->FindFootprintByReference( wxS( "J2" ) );
+    BOOST_REQUIRE( fp );
+    json args = { { "net", "GND" }, { "rect", rectArea( *m_board ) }, { "pitch_mm", 0.5 }, { "size_mm", 0.5 },
+                  { "drill_mm", 0.3 } }; // before the zone grows J2's bounding box
+    ZONE* keepout = new ZONE( fp );
+    BOX2I box = fp->GetBoundingBox();
+    box.Inflate( pcbIUScale.mmToIU( 4 ) );
+
+    keepout->SetIsRuleArea( true );
+    keepout->SetDoNotAllowVias( true );
+    keepout->SetLayerSet( LSET( { F_Cu } ) );
+    keepout->Outline()->NewOutline();
+
+    // a footprint zone's outline is stored relative to its footprint
+    for( VECTOR2I corner : { box.GetOrigin(), VECTOR2I( box.GetRight(), box.GetTop() ), box.GetEnd(),
+                             VECTOR2I( box.GetLeft(), box.GetBottom() ) } )
+        keepout->Outline()->Append( fp->GetTransform().InverseApply( corner ) );
+
+    fp->Add( keepout );
+
+    BOOST_CHECK_EQUAL( call( "via_stitch", args )["placed"].get<int>(), 0 );
+
+    fp->Remove( keepout );
+    delete keepout;
+
+    json r = call( "via_stitch", args );
+    BOOST_REQUIRE_GT( r["placed"].get<int>(), 1 );
+
+    std::vector<BOARD_ITEM*> placed;
+
+    for( const json& id : r["ids"] )
+        placed.push_back( m_board->ResolveItem( KIID( id.get<std::string>() ), true ) );
+
+    std::vector<UNCHECKED> unchecked;
+    BOOST_CHECK_EQUAL( CheckItems( *m_board, placed, unchecked ).size(), 0u );
+}
+
+
 BOOST_AUTO_TEST_CASE( ViaFenceLinesTracks )
 {
     std::string net, a, b;

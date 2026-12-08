@@ -76,6 +76,13 @@ public:
         for( ZONE* z : aBoard.Zones() )
             m_zones.push_back( z );
 
+        // a module's own keepout (a connector's, an antenna's) binds the same as a board one
+        for( FOOTPRINT* fp : aBoard.Footprints() )
+        {
+            for( ZONE* z : fp->Zones() )
+                m_zones.push_back( z );
+        }
+
         DRC_CONSTRAINT worst;
 
         if( m_drc->QueryWorstConstraint( HOLE_TO_HOLE_CONSTRAINT, worst ) )
@@ -449,7 +456,8 @@ private:
                     int                    actual = 0;
                     VECTOR2I               pos;
 
-                    if( zone->Outline()->Collide( shape.get(), 0, &actual, &pos ) )
+                    // GetBoardOutline: a footprint's zone is stored relative to the footprint
+                    if( zone->GetBoardOutline().Collide( shape.get(), 0, &actual, &pos ) )
                         add( wxS( "keepout" ), { aItem, zone }, pos, 0, 0 );
                 }
 

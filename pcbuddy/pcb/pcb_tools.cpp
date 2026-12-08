@@ -110,6 +110,9 @@ json footprintJson( const FOOTPRINT& aFp )
                { "rotation_deg", aFp.GetOrientationDegrees() },
                { "layer", utf8( aFp.GetLayerName() ) } };
 
+    if( aFp.IsLocked() )
+        j["locked"] = true;
+
     return j;
 }
 
@@ -379,6 +382,121 @@ void RegisterPcbTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
                           { "length_mm", mmOf( static_cast<int>( length ) ) } };
          } );
 
+    // move_footprint's work; copy_layout hands it the moves it computed
+    auto moveMany = [&aS]( const json& a )
+    {
+        BOARD&                 b = *aS.board;
+        std::vector<PLACEMENT> plan;
+
+        for( const json& m : a.contains( "moves" ) ? a["moves"] : json::array( { a } ) )
+        {
+            FOOTPRINT& fp = findFootprint( b, m );
+
+            // Before anything moves, so a batch is not left half done
+            if( fp.IsLocked() )
+                throw TOOL_ERROR( utf8( fp.GetReference() ) + " is locked; unlock it with lock_footprint first" );
+
+            VECTOR2I  to( pcbIUScale.mmToIU( m.at( "x_mm" ).get<double>() ),
+                          pcbIUScale.mmToIU( m.at( "y_mm" ).get<double>() ) );
+            EDA_ANGLE angle = m.contains( "rotation_deg" ) ? EDA_ANGLE( m["rotation_deg"].get<double>(), DEGREES_T )
+                                                           : fp.GetOrientation();
+            plan.push_back( { &fp, to, angle } );
+        }
+
+        if( !a.value( "allow_overlap", false ) )
+        {
+            wxString blocked = CheckPlacement( b, plan );
+
+            if( !blocked.empty() )
+                throw TOOL_ERROR( "refused, " + utf8( blocked ) + " Pass allow_overlap: true to move anyway." );
+        }
+
+        json results = json::array();
+
+        for( const PLACEMENT& p : plan )
+        {
+            MOVE_RESULT result = MoveFootprintRecorded( aS, *p.fp, p.pos, p.angle );
+
+            if( result.outcome == MOVE_OUTCOME::FAILED )
+                throw TOOL_ERROR( "move of " + utf8( p.fp->GetReference() ) + " failed: " + utf8( result.message ) );
+
+            const char* outcome = result.outcome == MOVE_OUTCOME::DRAGGED ? "dragged" : "fallback_unrouted";
+            results.push_back( { { "ref", utf8( p.fp->GetReference() ) },
+                                 { "outcome", outcome },
+                                 { "removed_tracks", result.removedTracks } } );
+        }
+
+        if( !a.contains( "moves" ) )
+        {
+            results[0].erase( "ref" );
+            return results[0];
+        }
+
+        return json{ { "moved", results } };
+    };
+
+    add( aTools, "copy_layout",
+         "Repeat a placed block (a motor channel, an amplifier stage, a column of LEDs) for its twins. parts lists "
+         "the references of the block you already placed, the first one being its anchor. Each copy lists the "
+         "matching references in the same order, where its anchor goes, and how far the whole block turns "
+         "(rotation_deg, counter-clockwise). Every part keeps its place relative to the anchor. Places footprints "
+         "only, no tracks; refuses (moving nothing) on overlap, as move_footprint does.",
+         R"({"type":"object","properties":{"parts":{"type":"array","items":{"type":"string"}},
+            "copies":{"type":"array","items":{"type":"object","properties":{
+              "refs":{"type":"array","items":{"type":"string"}},"x_mm":{"type":"number"},"y_mm":{"type":"number"},
+              "rotation_deg":{"type":"number"}},"required":["refs","x_mm","y_mm"]}},
+            "allow_overlap":{"type":"boolean"}},"required":["parts","copies"]})",
+         true,
+         [&aS, moveMany]( const json& a )
+         {
+             BOARD&      b = *aS.board;
+             const json& parts = a.at( "parts" );
+             json        moves = json::array();
+
+             for( const json& copy : a.at( "copies" ) )
+             {
+                 const json& refs = copy.at( "refs" );
+
+                 if( parts.empty() || refs.size() != parts.size() )
+                     throw TOOL_ERROR( "copy_layout: each copy needs one ref per entry of parts, in the same order" );
+
+                 VECTOR2I  anchor = findFootprint( b, { { "ref", parts[0] } } ).GetPosition();
+                 VECTOR2I  to( pcbIUScale.mmToIU( copy.at( "x_mm" ).get<double>() ),
+                               pcbIUScale.mmToIU( copy.at( "y_mm" ).get<double>() ) );
+                 EDA_ANGLE turn( copy.value( "rotation_deg", 0.0 ), DEGREES_T );
+
+                 for( size_t i = 0; i < parts.size(); ++i )
+                 {
+                     FOOTPRINT& from = findFootprint( b, { { "ref", parts[i] } } );
+                     FOOTPRINT& fp = findFootprint( b, { { "ref", refs[i] } } );
+
+                     // A swapped list would put a capacitor where a transistor belongs
+                     if( fp.GetFPID() != from.GetFPID() )
+                     {
+                         throw TOOL_ERROR( "copy_layout: " + utf8( fp.GetReference() ) + " is not the same footprint as "
+                                           + utf8( from.GetReference() ) );
+                     }
+
+                     if( fp.IsFlipped() != from.IsFlipped() )
+                     {
+                         throw TOOL_ERROR( "copy_layout: flip " + utf8( fp.GetReference() ) + " to the side of "
+                                           + utf8( from.GetReference() ) + " first" );
+                     }
+
+                     VECTOR2I offset = from.GetPosition() - anchor;
+                     RotatePoint( offset, turn );
+                     VECTOR2I at = to + offset;
+
+                     moves.push_back( { { "ref", refs[i] },
+                                        { "x_mm", pcbIUScale.IUTomm( at.x ) },
+                                        { "y_mm", pcbIUScale.IUTomm( at.y ) },
+                                        { "rotation_deg", ( from.GetOrientation() + turn ).AsDegrees() } } );
+                 }
+             }
+
+             return moveMany( { { "moves", moves }, { "allow_overlap", a.value( "allow_overlap", false ) } } );
+         } );
+
     add( aTools, "move_footprint",
          "Move a footprint, optionally rotating it, or several at once with moves: [{ref,x_mm,y_mm,rotation_deg}]. "
          "Moves in one call are checked together, each part at its new spot, so a group can swap or shift into "
@@ -393,53 +511,73 @@ void RegisterPcbTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
             "moves":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string"},
             "x_mm":{"type":"number"},"y_mm":{"type":"number"},"rotation_deg":{"type":"number"}},
             "required":["ref","x_mm","y_mm"]}}}})",
+         true, moveMany );
+
+    add( aTools, "flip_footprint",
+         "Put a footprint on the front or back side of the board, flipped in place; move_footprint moves it "
+         "afterwards. Tracks on its pads are removed (removed_tracks). Refuses when its courtyard would overlap "
+         "a footprint on that side; allow_overlap: true flips anyway.",
+         R"({"type":"object","properties":{"ref":{"type":"string"},"side":{"type":"string","enum":["front","back"]},
+            "allow_overlap":{"type":"boolean"}},"required":["ref","side"]})",
          true,
          [&aS]( const json& a )
          {
-             BOARD&                 b = *aS.board;
-             std::vector<PLACEMENT> plan;
+             FOOTPRINT&  fp = findFootprint( *aS.board, a );
+             std::string side = a.at( "side" ).get<std::string>();
 
-             for( const json& m : a.contains( "moves" ) ? a["moves"] : json::array( { a } ) )
-             {
-                 FOOTPRINT& fp = findFootprint( b, m );
-                 VECTOR2I   to( pcbIUScale.mmToIU( m.at( "x_mm" ).get<double>() ),
-                                pcbIUScale.mmToIU( m.at( "y_mm" ).get<double>() ) );
-                 EDA_ANGLE  angle = m.contains( "rotation_deg" )
-                                            ? EDA_ANGLE( m["rotation_deg"].get<double>(), DEGREES_T )
-                                            : fp.GetOrientation();
-                 plan.push_back( { &fp, to, angle } );
-             }
+             if( side != "front" && side != "back" )
+                 throw TOOL_ERROR( "flip_footprint: side must be front or back" );
+
+             if( fp.IsFlipped() == ( side == "back" ) )
+                 return json{ { "side", side }, { "removed_tracks", 0 } };
 
              if( !a.value( "allow_overlap", false ) )
              {
-                 wxString blocked = CheckPlacement( b, plan );
+                 // Check it as it would sit on the other side, then put it back
+                 fp.Flip( fp.GetPosition(), FLIP_DIRECTION::LEFT_RIGHT );
+                 wxString blocked = CheckPlacement( *aS.board, { { &fp, fp.GetPosition(), fp.GetOrientation() } } );
+                 fp.Flip( fp.GetPosition(), FLIP_DIRECTION::LEFT_RIGHT );
 
                  if( !blocked.empty() )
-                     throw TOOL_ERROR( "refused, " + utf8( blocked ) + " Pass allow_overlap: true to move anyway." );
+                     throw TOOL_ERROR( "refused, " + utf8( blocked ) + " Pass allow_overlap: true to flip anyway." );
              }
 
-             json results = json::array();
+             MOVE_RESULT result = FlipFootprintRecorded( aS, fp );
 
-             for( const PLACEMENT& p : plan )
+             if( result.outcome == MOVE_OUTCOME::FAILED )
+                 throw TOOL_ERROR( utf8( result.message ) );
+
+             return json{ { "side", side }, { "removed_tracks", result.removedTracks } };
+         } );
+
+    add( aTools, "lock_footprint",
+         "Lock or unlock footprints. A locked part keeps its place: the move, flip, arrange and delete tools refuse "
+         "it. Lock connectors, mounting parts and anything the user placed by hand before rearranging around them.",
+         R"({"type":"object","properties":{"refs":{"type":"array","items":{"type":"string"}},
+            "locked":{"type":"boolean"}},"required":["refs","locked"]})",
+         true,
+         [&aS]( const json& a )
+         {
+             bool                    locked = a.at( "locked" ).get<bool>();
+             std::vector<FOOTPRINT*> fps;
+
+             for( const json& ref : a.at( "refs" ) )
+                 fps.push_back( &findFootprint( *aS.board, json{ { "ref", ref } } ) );
+
+             for( FOOTPRINT* fp : fps )
              {
-                 MOVE_RESULT result = MoveFootprintRecorded( aS, *p.fp, p.pos, p.angle );
+                 if( fp->IsLocked() == locked )
+                     continue;
 
-                 if( result.outcome == MOVE_OUTCOME::FAILED )
-                     throw TOOL_ERROR( "move of " + utf8( p.fp->GetReference() ) + " failed: " + utf8( result.message ) );
+                 if( aS.proposal )
+                     aS.proposal->Record( fp, CHT_MODIFY, fp->GetReference() );
 
-                 const char* outcome = result.outcome == MOVE_OUTCOME::DRAGGED ? "dragged" : "fallback_unrouted";
-                 results.push_back( { { "ref", utf8( p.fp->GetReference() ) },
-                                      { "outcome", outcome },
-                                      { "removed_tracks", result.removedTracks } } );
+                 aS.commit().Modify( fp );
+                 fp->SetLocked( locked );
              }
 
-             if( !a.contains( "moves" ) )
-             {
-                 results[0].erase( "ref" );
-                 return results[0];
-             }
-
-             return json{ { "moved", results } };
+             aS.push();
+             return json{ { "locked", locked }, { "refs", a["refs"] } };
          } );
 
     add( aTools, "delete_tracks",

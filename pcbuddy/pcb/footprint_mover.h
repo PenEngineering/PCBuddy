@@ -91,4 +91,7 @@ MOVE_RESULT MoveFootprint( BOARD& aBoard, FOOTPRINT& aFp, const VECTOR2I& aNewPo
 MOVE_RESULT MoveFootprintRecorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp, const VECTOR2I& aNewPos,
                                    const EDA_ANGLE& aNewAngle );
 
+/// Flip a footprint to the other side in place, recorded as a move is; tracks on its pads are removed.
+MOVE_RESULT FlipFootprintRecorded( PCB_EDIT_SESSION& aSession, FOOTPRINT& aFp );
+
 #endif

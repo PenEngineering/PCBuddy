@@ -157,6 +157,28 @@ bool hasPatternFor( BOARD& aBoard, const wxString& aClass )
 }
 
 
+BOOST_AUTO_TEST_CASE( SetCopperLayersAndReject )
+{
+    PROPOSAL proposal( { []( const KIID& ) -> EDA_ITEM* { return nullptr; }, []( EDA_ITEM*, EDA_ITEM* ) {} } );
+
+    m_session.proposal = &proposal;
+    m_session.settings = &proposal.Settings();
+
+    json      before = call( "get_stackup" );
+    const int count = before["copper_layers"].get<int>();
+
+    call( "set_copper_layers", { { "count", count + 2 } } );
+
+    BOOST_CHECK_EQUAL( m_board->GetCopperLayerCount(), count + 2 );
+    BOOST_CHECK( call( "get_stackup" )["stackup_defined"].get<bool>() );
+
+    BOARD_COMMIT commit( &m_toolMgr, true, false );
+    proposal.RejectAll( commit );
+
+    BOOST_CHECK_EQUAL( call( "get_stackup" ), before );
+}
+
+
 BOOST_AUTO_TEST_CASE( ManualRejectRestoresSettings )
 {
     PROPOSAL proposal( { []( const KIID& ) -> EDA_ITEM* { return nullptr; }, []( EDA_ITEM*, EDA_ITEM* ) {} } );

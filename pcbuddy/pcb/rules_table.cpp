@@ -99,6 +99,8 @@ std::vector<RULE_ENTRY> build()
                    {}, {} } );
     t.push_back( { "RF-001", "Antenna keep-out", S::MUST, {}, { { "keepout_mm", { 15.0, U } } } } );
     t.push_back( { "GND-016", "ESP32-S3 4-layer layer roles", S::MUST, {}, {} } );
+    t.push_back( { "RF-017", "Protected line runs straight from connector to TVS: no stub, no via", S::SHOULD, {},
+                   { { "max_stub_mm", { 1.0, U } } } } );
 
     return t;
 }

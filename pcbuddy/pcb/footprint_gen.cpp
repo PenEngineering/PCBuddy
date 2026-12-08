@@ -35,6 +35,9 @@
 
 #include <pcbuddy/agent/tool_registry.h>
 
+#include <wx/ffile.h>
+#include <wx/filename.h>
+
 #include <algorithm>
 #include <cmath>
 #include <optional>
@@ -308,7 +311,7 @@ std::unique_ptr<FOOTPRINT> BuildFootprint( const json& aArgs )
         extent.Merge( body );
     }
 
-    // Pin 1 mark on the silkscreen, just left of the first pad
+    // Pin 1 mark on the silkscreen, just outside the first pad, away from the part's middle
     PAD* first = fp->FindPadByNumber( wxS( "1" ) );
 
     if( !first )
@@ -316,7 +319,7 @@ std::unique_ptr<FOOTPRINT> BuildFootprint( const json& aArgs )
 
     BOX2I      p1 = first->GetBoundingBox();
     PCB_SHAPE* dot = new PCB_SHAPE( fp.get(), SHAPE_T::CIRCLE );
-    VECTOR2I   at( p1.GetLeft() - iu( 0.5 ), p1.GetCenter().y );
+    VECTOR2I   at( p1.GetCenter().x > 0 ? p1.GetRight() + iu( 0.5 ) : p1.GetLeft() - iu( 0.5 ), p1.GetCenter().y );
 
     dot->SetStart( at );
     dot->SetEnd( at + VECTOR2I( iu( 0.15 ), 0 ) );
@@ -396,7 +399,21 @@ void RegisterFootprintGenTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS, con
             throw TOOL_ERROR( "create_footprint: cannot save: " + e.What().ToStdString() );
         }
 
-        LIBRARY_MANAGER&              manager = Pgm().GetLibraryManager();
+        LIBRARY_MANAGER& manager = Pgm().GetLibraryManager();
+        wxFileName       tableFile( wxString( aProjectDir.string() ), wxS( "fp-lib-table" ) );
+
+        // A project without a footprint table has nowhere to register the library
+        if( !tableFile.FileExists() )
+        {
+            wxFFile out( tableFile.GetFullPath(), wxS( "w" ) );
+
+            if( !out.IsOpened() || !out.Write( wxS( "(fp_lib_table\n  (version 7)\n)\n" ) ) )
+                throw TOOL_ERROR( "create_footprint: cannot write " + tableFile.GetFullPath().ToStdString() );
+
+            out.Close();
+            manager.LoadProjectTables( wxString( aProjectDir.string() ), { LIBRARY_TABLE_TYPE::FOOTPRINT } );
+        }
+
         std::optional<LIBRARY_TABLE*> table = manager.Table( LIBRARY_TABLE_TYPE::FOOTPRINT,
                                                              LIBRARY_TABLE_SCOPE::PROJECT );
         bool                          registered = false;
