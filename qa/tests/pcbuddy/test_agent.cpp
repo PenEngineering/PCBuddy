@@ -795,7 +795,8 @@ BOOST_AUTO_TEST_CASE( OnlyLastTwoImagesSent )
     backend.script = { { toolUseMessage( "view_board", json::object() ) },
                        { toolUseMessage( "view_board", json::object() ) },
                        { toolUseMessage( "view_board", json::object() ) },
-                       { textMessage( "done" ) } };
+                       { textMessage( "done" ) },
+                       { textMessage( "ok" ) } };
 
     agent.Run( "look three times", AGENT_MODE::PLAN );
 
@@ -818,10 +819,19 @@ BOOST_AUTO_TEST_CASE( OnlyLastTwoImagesSent )
         return n;
     };
 
-    const json& sent = backend.requests[3]["messages"];
-    BOOST_CHECK_EQUAL( count( sent, "image", "" ), 2 );
-    BOOST_CHECK_EQUAL( count( sent, "text", "[image from earlier, omitted]" ), 1 );
-    checkPairing( sent );
+    // Inside the open tool loop nothing is swapped out: the thinking sent back depends on it staying the same
+    const json& inLoop = backend.requests[3]["messages"];
+    BOOST_CHECK_EQUAL( count( inLoop, "image", "" ), 3 );
+    BOOST_CHECK_EQUAL( count( inLoop, "text", "[image from earlier, omitted]" ), 0 );
+    checkPairing( inLoop );
+
+    // Once the user writes again, the finished loop keeps only its last two
+    agent.Run( "thanks", AGENT_MODE::PLAN );
+
+    const json& nextTurn = backend.requests[4]["messages"];
+    BOOST_CHECK_EQUAL( count( nextTurn, "image", "" ), 2 );
+    BOOST_CHECK_EQUAL( count( nextTurn, "text", "[image from earlier, omitted]" ), 1 );
+    checkPairing( nextTurn );
 
     // The history itself keeps every picture
     BOOST_CHECK_EQUAL( count( agent.Messages(), "image", "" ), 3 );

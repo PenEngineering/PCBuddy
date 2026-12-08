@@ -58,6 +58,21 @@ int onProgress( void* aUser, curl_off_t, curl_off_t, curl_off_t, curl_off_t )
     return static_cast<TRANSFER*>( aUser )->cancel->load() ? 1 : 0;
 }
 
+
+/// True for the models whose thinking blocks are bound to the conversation that produced them.  On these
+/// an omitted "thinking" already means adaptive, so sending it explicitly changes nothing else.
+bool bindsThinking( const std::string& aModel )
+{
+    for( const char* prefix : { "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2",
+                                "claude-mythos-5-1", "claude-mythos-5-2" } )
+    {
+        if( aModel.rfind( prefix, 0 ) == 0 )
+            return true;
+    }
+
+    return false;
+}
+
 } // namespace
 
 
@@ -76,6 +91,23 @@ bool LLM_CLIENT::Stream( const nlohmann::json& aRequest, LLM_EVENTS& aEvents,
     easy.SetHeader( "x-api-key", m_apiKey );
     easy.SetHeader( "anthropic-version", "2023-06-01" );
     easy.SetHeader( "content-type", "application/json" );
+
+    // These models refuse a replayed thinking block with a 400 when anything before it has changed since
+    // it was written.  History trimming can still do that, so have the API drop such a block instead.
+    if( m_provider.id == "anthropic" && bindsThinking( m_provider.model ) )
+    {
+        nlohmann::json& thinking = body["thinking"];
+
+        if( !thinking.is_object() )
+            thinking = { { "type", "adaptive" } };
+
+        if( thinking.value( "type", "" ) == "adaptive" )
+        {
+            thinking["block_binding"] = { { "prefix_mismatch_behavior", "drop_block" } };
+            easy.SetHeader( "anthropic-beta", "thinking-binding-controls-2026-08-01" );
+        }
+    }
+
     easy.SetPostFields( body.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace ) );
 
     CURL* curl = easy.GetCurl();

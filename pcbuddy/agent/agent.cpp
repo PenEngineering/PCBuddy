@@ -95,18 +95,42 @@ std::vector<nlohmann::json*> imageBlocks( nlohmann::json& aMessage )
 }
 
 
-/// Replace all but the last KEPT_IMAGES pictures with a text block.  The last message keeps all of its own.
+/// Index of the newest user message carrying text, where the open tool loop starts, or the size of
+/// \a aMessages when there is none.
+size_t openTurnStart( const nlohmann::json& aMessages )
+{
+    for( size_t turn = aMessages.size(); turn-- > 0; )
+    {
+        const nlohmann::json& content = aMessages[turn]["content"];
+
+        if( aMessages[turn].value( "role", "" ) == "user"
+            && ( content.is_string()
+                 || std::any_of( content.begin(), content.end(),
+                                 []( const nlohmann::json& b ) { return b.value( "type", "" ) == "text"; } ) ) )
+        {
+            return turn;
+        }
+    }
+
+    return aMessages.size();
+}
+
+
+/// Replace all but the last KEPT_IMAGES pictures before the open tool loop with a text block.  The loop
+/// itself is left whole: its thinking blocks are sent back and the API refuses them once anything before
+/// them changes, so a picture there may not be swapped out when a newer one arrives.
 void stripOldImages( nlohmann::json& aMessages )
 {
     size_t seen = 0;
+    size_t turn = openTurnStart( aMessages );
 
-    for( size_t i = aMessages.size(); i-- > 0; )
+    for( size_t i = std::min( turn, aMessages.size() ); i-- > 0; )
     {
         std::vector<nlohmann::json*> images = imageBlocks( aMessages[i] );
 
         for( auto it = images.rbegin(); it != images.rend(); ++it )
         {
-            if( ++seen > KEPT_IMAGES && i + 1 < aMessages.size() )
+            if( ++seen > KEPT_IMAGES )
                 **it = { { "type", "text" }, { "text", IMAGE_OMITTED } };
         }
     }
@@ -165,20 +189,7 @@ void truncateOldResults( nlohmann::json& aMessages )
 /// Drop the thinking of replies before the newest user text: only the open tool loop needs it back.
 void stripOldThinking( nlohmann::json& aMessages )
 {
-    size_t turn = aMessages.size();
-
-    while( turn-- > 0 )
-    {
-        const nlohmann::json& content = aMessages[turn]["content"];
-
-        if( aMessages[turn].value( "role", "" ) == "user"
-            && ( content.is_string()
-                 || std::any_of( content.begin(), content.end(),
-                                 []( const nlohmann::json& b ) { return b.value( "type", "" ) == "text"; } ) ) )
-        {
-            break;
-        }
-    }
+    size_t turn = openTurnStart( aMessages );
 
     for( size_t i = 0; i < turn && turn < aMessages.size(); i++ )
     {
@@ -675,7 +686,8 @@ void AGENT::compact( AGENT_MODE aMode )
 
     request["messages"] = std::move( older );
     request["max_tokens"] = SUMMARY_MAX_TOKENS;
-    request["thinking"] = { { "type", "disabled" } }; // only its text is kept
+    // No "thinking" setting: newer models refuse "disabled" with a 400, and leaving it out means no
+    // thinking on the models that still allow turning it off.  Only the reply's text is kept either way.
 
     std::string summary;
     std::string error;
