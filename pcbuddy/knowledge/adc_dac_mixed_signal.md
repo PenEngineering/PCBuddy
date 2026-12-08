@@ -1,8 +1,9 @@
 # ADC, DAC and mixed signal
 
-- **id** ms-separate-grounds-pins: Wire AGND and DGND pins of converters to their respective sections, joined as the datasheet says.
+- **id** ms-separate-grounds-pins: Connect AGND and DGND pins of converters as the datasheet says; if it says nothing, join them externally through the low-impedance analog ground plane.
   - why: digital return current must not flow in analog ground.
-  - source: AoE 3e ch.13 sect 13.8.4
+  - exception: large DSP or microprocessor-codec chips with heavy digital current take separate AGND and DGND returns to their own planes.
+  - source: Ott, EMC Engineering (2009) sec 17.3, 17.5; AoE 3e ch.13 sect 13.8.4
   - check: advice
 - **id** ms-buffer-digital: Buffer digital outputs of converters, or isolate them, so bus activity stays out of the analog path.
   - why: digital edges inject noise.
@@ -24,3 +25,29 @@
   - why: jitter limits SNR at high input frequency.
   - source: AoE 3e ch.13
   - check: clock routed away from digital noise, own clean supply
+- **id** ms-partition-routing: Use one ground plane partitioned into analog and digital sections, and route analog signals only in the analog section and digital signals only in the digital section, on every layer.
+  - why: digital return current flows under its trace, so a digital trace in the analog section drags digital return current through analog ground; partitioning avoids that without splitting the plane.
+  - exception: applies to boards with a separate converter and a defined analog area, not to a microcontroller internal ADC.
+  - source: Ott, EMC Engineering (2009) sec 17.1
+  - check: no digital net segment lies in the analog partition, and no analog segment in the digital partition, on any layer
+- **id** ms-digital-decap-dgnd: For a mixed-signal IC, connect the digital supply decoupling capacitor directly to the DGND pin, with a short via to the analog ground plane under the IC.
+  - why: digital supply current then returns through the pin's own path instead of through the analog ground.
+  - exception: large DSP or microprocessor-codec chips with heavy digital current take separate AGND and DGND returns to their own planes, unless the datasheet says otherwise.
+  - source: Ott, EMC Engineering (2009) sec 17.5
+  - check: distance from the decoupling capacitor's ground end to the DGND pin is short; the DGND pin has a via to the analog plane
+- **id** ms-analog-linear-reg: For a dedicated converter of about 16 bits or more, power the analog rail from a linear regulator or a well-filtered switcher.
+  - why: a linear regulator's output has no switching noise.
+  - source: Ott, EMC Engineering (2009) sec 17.9
+  - check: advice
+- **id** ms-sampling-clock-ref: Reference the converter's voltage reference and sampling clock to the analog ground plane; if the clock must come from the digital ground, transmit it differentially or through a transformer.
+  - why: ground noise between the digital and analog grounds would otherwise move the reference and the sample instant.
+  - source: Ott, EMC Engineering (2009) sec 17.7
+  - check: the clock and reference return pins sit on the analog plane
+- **id** ms-hires-stripline: On a board with a high-resolution converter (about 18 bits and up), route the digital signals as stripline or asymmetric stripline.
+  - why: stripline confines the return current, so the ground currents of digital signals stay near the signal and out of the analog plane.
+  - source: Ott, EMC Engineering (2009) sec 17.6
+  - check: digital bus layers on a board with an 18-bit or higher converter are stripline
+- **id** ms-power-split-trace: If a power plane is split between analog and digital supplies, do not route any trace on a layer next to the split across it; a trace that must cross goes on a layer next to a solid ground plane.
+  - why: a trace crossing a power split loses its nearby return, and the return detours around the split.
+  - source: Ott, EMC Engineering (2009) sec 17.9 and chapter 17 summary
+  - check: no trace on a layer adjacent to a split power plane crosses the split

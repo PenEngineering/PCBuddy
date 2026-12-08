@@ -57,3 +57,11 @@
   - why: heating shifts the carrier during long LoRa packets.
   - source: Semtech AN1200.66 sec 2.6
   - check: advice.
+- **id** rf-cap-leadless-500: Use leadless chip capacitors above about 500 MHz, and flat-ribbon-lead RF capacitors at VHF, where lead inductance cannot be tolerated.
+  - why: leads add inductance that resonates with the capacitor at a frequency too low for the carrier.
+  - source: Bowick, RF Circuit Design (2nd ed.) ch. 1, Ceramic Capacitors
+  - check: advice: RF bypass and coupling capacitors above 500 MHz are chip parts; flat-ribbon parts have their own PCB area
+- **id** rf-interconnect-50ohm-long: Hold a 50 ohm impedance on board traces that are long compared with the carrier wavelength; short connections between sub-circuits do not need controlled impedance, but a trace to the board does.
+  - why: a short line reflects little of the signal, while a board trace is long enough to need a matched impedance.
+  - source: Bowick, RF Circuit Design (2nd ed.) ch. 8, Higher Levels of Integration
+  - check: advice: 50 ohm on traces longer than about a tenth of a wavelength; the antenna feed follows rf-line-gcpw

@@ -41,3 +41,41 @@
   - why: REF impedance adds directly into CMRR error.
   - source: AoE 3e ch.5 sects 5.16.5-5.16.6
   - check: advice
+- **id** gnd-plane-vs-trace-inductance: Let fast return current flow in a plane directly under the signal rather than in a separate return trace; a plane has about 0.15 nH per inch at 0.020 in above it, roughly two orders of magnitude below a trace.
+  - why: the return current spreads in the plane, so the plane inductance is very small, while a return trace carries full trace inductance.
+  - exception: low-frequency I/O (below about 5-10 MHz) may use a companion return trace, which keeps the return out of the plane.
+  - source: Ott, EMC Engineering (2009) sec 10.6.2, 12.4
+  - check: fast signals keep a continuous plane under them
+- **id** gnd-return-spread: Do not put voids or slots in the reference plane under or close beside a fast trace; the return current concentrates within a few trace heights of it.
+  - why: the return current is concentrated near the trace, and cuts in that region force it to detour; lower trace height also cuts plane inductance, drop, radiation and crosstalk.
+  - source: Ott, EMC Engineering (2009) sec 10.6.1
+  - check: advice
+- **id** gnd-hf-lead-length: Keep leads that carry large transient currents (clock leads, bus and line drivers) as short as possible.
+  - why: inductance is directly proportional to lead length, and the transient voltage across it is L x dI/dt.
+  - source: Ott, EMC Engineering (2009) sec 10.5.1
+  - check: length of clock and driver leads with large transient current
+- **id** gnd-grid-finer: As logic frequency rises, make a gridded ground finer, since the ground inductance must fall in proportion to frequency to hold the same ground impedance.
+  - why: inductive reactance grows with frequency.
+  - source: Ott, EMC Engineering (2009) sec 10.5
+  - check: advice: grid spacing on 2-layer boards tightens with the fastest clock
+- **id** gnd-single-point-low-f: Use single-point grounding only at low frequency (dc to about 20 kHz, sometimes pushed to about 1 MHz); above about 100 kHz use a multipoint ground, a plane or a grid.
+  - why: at high frequency the inductance of a single-point chain makes its ground impedance high, so the current returns through stray capacitance instead.
+  - source: Ott, EMC Engineering (2009) sec 3.2.1, 3.2.2
+  - check: advice: each ground net is labelled single-point or multipoint by its highest frequency
+- **id** gnd-lambda20-leads: Keep ground leads shorter than one twentieth of a wavelength at the highest frequency they carry (about 15 mm at 1 GHz); a longer ground lead is not a low impedance.
+  - why: a ground lead that is a sizable fraction of a wavelength radiates and picks up noise, and at odd quarter-wave multiples its impedance becomes very high.
+  - source: Ott, EMC Engineering (2009) sec 3.2.1
+  - check: ground lead length (mm) < 15000 / f_MHz
+- **id** gnd-grid-lambda20: A ground grid replaces a plane only with small meshes, about 1-2 cm, so each fast signal has a nearby return; an opening of one twentieth of a wavelength is only the upper bound.
+  - why: openings this small keep the return current nearly as continuous as it is in a plane.
+  - source: Ott, EMC Engineering (2009) sec 3.1.3
+  - check: advice
+- **id** gnd-slot-hole-overlap: Keep the clearance holes in a plane from overlapping; overlapping holes form a slot that forces the return current around it, while holes that do not overlap leave the current path open.
+  - why: in the book's test a 1.5 in slot raised the ground voltage under a trace about five times (14 dB), while a row of non-overlapping holes did not change it.
+  - source: Ott, EMC Engineering (2009) sec 16.3.1 (Table 16-1); Bogatin 3rd ed. App. A item 54
+  - check: adjacent clearance holes (antipads) on each plane do not overlap, and a solid web of plane remains between them
+- **id** gnd-pcb-chassis-points: Connect circuit ground to the chassis in the I/O area at several short, parallel points near where the cables terminate; a metal connector backshell should make 360-degree contact with the enclosure.
+  - why: any impedance between circuit ground and chassis is a voltage that drives the cables as common-mode antennas, and parallel short bonds lower the RF impedance.
+  - exception: applies to a product with a metal enclosure.
+  - source: Ott, EMC Engineering (2009) sec 16.2
+  - check: count and length of circuit-ground-to-chassis bonds in the I/O area; backshell 360-degree contact to the enclosure

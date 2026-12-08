@@ -1,0 +1,34 @@
+# I2C bus
+
+- **id** i2c-pullup-max: Size pull-ups so the bus rises in time: Rp(max) = tr / (0.8473 x Cb), with tr 1000 ns at 100 kHz, 300 ns at 400 kHz and 120 ns at 1 MHz, and Cb the total capacitance of one line.
+  - why: the line rises only through the pull-up.
+  - source: NXP UM10204 Rev. 4 sec 7.1, Table 10
+  - check: calculate from pin count and trace length.
+- **id** i2c-pullup-min: Keep Rp(min) = (VDD - 0.4 V) / IOL, with IOL 3 mA up to 400 kHz and 20 mA for Fast-mode Plus (about 1 k at 3.3 V and 3 mA). Fit one pair of pull-ups per bus segment, counting those on modules.
+  - why: devices cannot pull a stronger pull-up low enough, and parallel pull-ups add up.
+  - source: NXP UM10204 sec 7.1
+  - check: parallel value of all resistors on SDA and on SCL.
+- **id** i2c-bus-capacitance: Keep each line under 400 pF (550 pF for Fast-mode Plus), pins counting up to 10 pF each; above that lower the clock or split the bus with a buffer or multiplexer.
+  - why: rise time limit.
+  - source: NXP UM10204 sec 6.1, 7.2
+  - check: device count and cable length.
+- **id** i2c-level-thresholds: Inputs switch at 0.3 and 0.7 of VDD, so put a level shifter between buses at different voltages unless the datasheets show the thresholds and tolerance allow a direct connection.
+  - why: a high from a low-voltage bus may not reach 0.7 VDD of the other side.
+  - source: NXP UM10204 Table 9
+  - check: supply of every device on the bus.
+- **id** i2c-addresses: Give every device on a bus a unique address and avoid the reserved ranges 0x00-0x07 and 0x78-0x7F (7-bit).
+  - why: duplicates answer together.
+  - source: NXP UM10204 sec 3.1.12
+  - check: address table from datasheets and strap pins.
+- **id** i2c-series-resistor: For lines that leave the board, optional series resistors (a few hundred ohm) protect the pins; include them in the low-level and fall time budget.
+  - why: the resistor drops voltage when the line is pulled low.
+  - source: NXP UM10204 sec 7.3
+  - check: low level at the receiver stays within 0.3 VDD with margin.
+- **id** i2c-wiring-long: Over 10 cm of cable or board without planes, run ground (and VDD) between SDA and SCL; in twisted pairs, twist each signal with a return.
+  - why: the high level is weakly driven and picks up crosstalk.
+  - source: NXP UM10204 sec 7.5
+  - check: connector pin order.
+- **id** i2c-bus-recovery: Wire device reset pins to the MCU where available; firmware can free a stuck SDA with nine clock pulses.
+  - why: a device interrupted mid-byte can hold the bus low.
+  - source: NXP UM10204 sec 3.1.16
+  - check: advice.

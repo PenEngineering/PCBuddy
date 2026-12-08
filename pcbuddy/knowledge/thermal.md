@@ -74,3 +74,8 @@
   - exception: reflow-only assembly tolerates solid connection on small pads.
   - source: general practice
   - check: advice.
+- **id** th-rthja-default: When the datasheet gives no thermal figure, estimate a modern exposed-pad device's junction-to-ambient resistance as about 25 C/W on a four-layer board and about 45 C/W on a two-layer board, with the construction of the book's Figure 11.1 (exposed pad on a copper island, thermal vias to a matching bottom island).
+  - why: for such packages most of RthJA is the board, so the stackup sets it.
+  - exception: the datasheet's RthJA or thermal data takes precedence; the figures assume the Figure 11.1 construction.
+  - source: Maniktala 2e ch.11 Thermal Management, p.415 (Figure 11.1)
+  - check: TJ = TA + RthJA x P, with the datasheet value first; if absent, 25 (4-layer) or 45 (2-layer) C/W, compared with the junction limit

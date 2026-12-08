@@ -42,7 +42,7 @@
   - exception: example B2 at 580 V = 2.5 + 80*0.005 = 2.9 mm.
   - source: same two sources
   - check: spacing(V) = table(500) + (V - 500) * slope.
-- **id** ipc-spacing-vs-fab: The IPC table only sets an electrical lower bound; the real limit is the larger of it and the fab minimum (for example 0.09-0.10 mm at JLCPCB, see fab_jlcpcb_rules.md).
+- **id** ipc-spacing-vs-fab: The IPC table only sets an electrical lower bound; the real limit is the larger of it and the fab minimum (for example 0.09-0.10 mm at JLCPCB, see fab_jlcpcb.md).
   - why: low-voltage rows (0.05 mm) are below what can be built.
   - source: JLCPCB capabilities
   - check: clearance = max(IPC table, fab min, design default).

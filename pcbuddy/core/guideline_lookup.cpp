@@ -25,10 +25,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <vector>
 
 using json = nlohmann::json;
@@ -135,27 +137,53 @@ std::vector<RULE> loadRules( const std::string& aDir )
 }
 
 
-std::vector<std::string> tokens( const std::string& aQuery )
+/// Words that appear in questions but say nothing about the topic
+const std::set<std::string> FILLER = { "a",    "an",   "and",  "are",  "as",   "at",  "be",   "can",  "do",
+                                       "does", "for",  "from", "get",  "go",   "how", "if",   "in",   "is",
+                                       "it",   "much", "many", "my",   "need", "not", "of",   "off",  "on",
+                                       "or",   "per",  "put",  "run",  "should", "that", "the", "to", "use",
+                                       "what", "when", "where", "which", "with" };
+
+
+/// Lower-case words with plural and "-ing" endings cut, so they match as word prefixes
+std::vector<std::string> tokens( const std::string& aText )
 {
     std::vector<std::string> out;
     std::string              word;
 
-    for( char c : lower( aQuery ) + " " )
+    for( char c : lower( aText ) + " " )
     {
         if( std::isalnum( static_cast<unsigned char>( c ) ) )
         {
             word += c;
+            continue;
         }
-        else
-        {
-            if( word.size() >= 2 )
-                out.push_back( word );
 
-            word.clear();
+        if( !word.empty() && !FILLER.count( word ) )
+        {
+            if( word.size() > 5 && word.compare( word.size() - 3, 3, "ing" ) == 0 )
+                word.resize( word.size() - 3 );
+            else if( word.size() > 3 && word.back() == 's' )
+                word.pop_back();
+
+            out.push_back( word );
         }
+
+        word.clear();
     }
 
     return out;
+}
+
+
+/// True when a word of aText starts with aWord; one and two letter words must match whole
+bool hasWord( const std::vector<std::string>& aText, const std::string& aWord )
+{
+    return std::any_of( aText.begin(), aText.end(),
+                        [&]( const std::string& t )
+                        {
+                            return aWord.size() <= 2 ? t == aWord : t.rfind( aWord, 0 ) == 0;
+                        } );
 }
 
 } // namespace
@@ -187,23 +215,38 @@ void RegisterGuidelineTool( TOOL_REGISTRY& aTools, const std::string& aDir )
             *loaded = true;
         }
 
-        std::vector<std::string>              words = tokens( aArgs["query"].get<std::string>() );
-        std::vector<std::pair<int, const RULE*>> hits;
+        std::vector<std::string> words = tokens( aArgs["query"].get<std::string>() );
+        std::vector<double>      score( rules->size(), 0.0 );
 
-        for( const RULE& r : *rules )
+        for( const std::string& w : words )
         {
-            std::string id = lower( r.id ), topic = lower( r.topic ), text = lower( r.rule );
-            std::string rest = lower( r.why + " " + r.exception + " " + r.check );
-            int         score = 0;
+            std::vector<int> found( rules->size(), 0 );
+            size_t           count = 0;
 
-            for( const std::string& w : words )
+            for( size_t i = 0; i < rules->size(); i++ )
             {
-                score += ( id.find( w ) != std::string::npos ? 3 : 0 ) + ( topic.find( w ) != std::string::npos ? 3 : 0 )
-                         + ( text.find( w ) != std::string::npos ? 2 : 0 ) + ( rest.find( w ) != std::string::npos ? 1 : 0 );
+                const RULE& r = ( *rules )[i];
+
+                found[i] = ( hasWord( tokens( r.id ), w ) ? 3 : 0 ) + ( hasWord( tokens( r.topic ), w ) ? 3 : 0 )
+                           + ( hasWord( tokens( r.rule ), w ) ? 2 : 0 )
+                           + ( hasWord( tokens( r.why + " " + r.exception + " " + r.check ), w ) ? 1 : 0 );
+                count += found[i] > 0;
             }
 
-            if( score > 0 )
-                hits.push_back( { score, &r } );
+            // A word few rules use says more about the question than one most of them use
+            for( size_t i = 0; i < rules->size(); i++ )
+            {
+                if( found[i] )
+                    score[i] += found[i] * std::log( 1.0 + double( rules->size() ) / count );
+            }
+        }
+
+        std::vector<std::pair<double, const RULE*>> hits;
+
+        for( size_t i = 0; i < rules->size(); i++ )
+        {
+            if( score[i] > 0 )
+                hits.push_back( { score[i], &( *rules )[i] } );
         }
 
         std::stable_sort( hits.begin(), hits.end(), []( const auto& a, const auto& b ) { return a.first > b.first; } );

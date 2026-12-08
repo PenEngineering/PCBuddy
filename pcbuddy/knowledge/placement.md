@@ -24,3 +24,25 @@
   - why: stubs.
   - source: TI SPRABT8A 2.6; TI TPS25810-Q1
   - check: no TP pad on pair nets.
+- **id** place-keepout-20h: Keep critical signals out of a keep-out band along the board edge that is 20 times the spacing from the signal layer to its return plane.
+  - why: the return current needs room to spread under the trace, and the board edge cuts that room off.
+  - source: Ott, EMC Engineering (2009) sec 16.1.2
+  - check: advice: compare critical-trace edge distance with 20 x h, h being the signal-to-return-plane spacing
+- **id** place-edge-5w: Keep all traces at least five line widths from the board edge.
+  - why: fields at the edge of a board are unconfined and radiate.
+  - source: Bogatin 3rd ed. App. A item 81
+  - check: advice: 5 x trace width from the board outline
+- **id** place-io-distance: Keep oscillators, crystals and other high-frequency circuits at least 0.5 in (13 mm) from the I/O area when the board size allows.
+  - why: their electric and magnetic fields couple directly into I/O cables, connectors and circuits.
+  - exception: on a board too small for the distance, place them as far from the I/O as possible and filter the I/O lines.
+  - source: Ott, EMC Engineering (2009) sec 16.1.2
+  - check: distance from each crystal, oscillator and high-speed clock part to the connector outline is at least 13 mm
+- **id** place-connector-cutout: Under a connector, clear the ground plane only around each individual pin, not as one large cutout under the connector body.
+  - why: a large cutout forces the return current around it through a large loop, while per-pin clearances keep the loop small.
+  - source: Ott, EMC Engineering (2009) sec 16.3.5
+  - check: the plane under each connector has per-pin clearances, not one polygon
+- **id** place-fill-grounded: Tie any copper fill on a signal layer to ground at many points; never leave copper fill floating.
+  - why: floating copper picks up noise and couples it to nearby traces, and it can create an ESD problem.
+  - exception: keep fill clear of controlled-impedance traces by the gap the impedance calculation assumes.
+  - source: Ott, EMC Engineering (2009) sec 16.3.6
+  - check: copper check finds no fill island without a ground connection

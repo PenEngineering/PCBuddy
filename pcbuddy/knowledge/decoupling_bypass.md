@@ -41,3 +41,54 @@
   - why: prevents signal coupling between stages through the bias line.
   - source: AoE 3e ch.4 sect 4.3
   - check: advice
+- **id** dec-target-impedance: Set each rail's PDN target impedance as Z = ripple x Vdd / I_transient, taking I_transient as about half the peak current (P / Vdd) when nothing better is known; a 1 V, 1 W rail at 5% ripple gives about 0.1 ohm.
+  - why: the chip's transient current drops across the PDN impedance, and that drop must stay inside the ripple.
+  - source: Bogatin 3rd ed. sec 13.4
+  - check: PDN impedance from the regulator to the chip pads stays below Z over the frequency range of the chip's current
+- **id** dec-plane-loop-l: The loop inductance of a plane pair is about 32 pH per square per mil of dielectric spacing (2 mil gives about 64 pH per square), so a thinner dielectric lowers the PDN impedance.
+  - why: opposing currents in the two planes partly cancel their fields when the planes are close.
+  - source: Bogatin 3rd ed. sec 6.10 (App. B item 25 quotes 33 pH)
+  - check: plane spacing from the stackup; estimate with 32 pH x spacing (mil) x (length / width)
+- **id** dec-plane-capacitance: A plane pair in FR4 (dielectric constant about 4) gives about 1 nF per square inch divided by the spacing in mil, so a 4 mil dielectric gives about 0.25 nF per square inch.
+  - why: a thin dielectric turns the planes into a distributed decoupling capacitor.
+  - source: Bogatin 3rd ed. sec 5.5
+  - check: advice: include plane capacitance in the decoupling estimate
+- **id** dec-charge-minimum: Make each IC's decoupling capacitance at least C = dI x dt / dV, the transient current times its duration over the allowed supply droop; 500 mA for 2 ns with a 0.1 V limit needs at least 0.01 uF.
+  - why: the local capacitor must supply the switching charge before the supply inductance can deliver it.
+  - source: Ott, EMC Engineering (2009) sec 11.6 (eq. 11-12)
+  - check: per IC, C_total >= dI x dt / dV with dI and dt from the datasheet
+- **id** dec-two-caps-min: Use at least one ceramic capacitor per supply pin; for fast logic in a long package, a second one at the other end reduces radiation.
+  - why: the second capacitor gives the largest reduction in radiation, and further doubling gives less.
+  - exception: when the IC datasheet specifies its decoupling capacitors, follow the datasheet.
+  - source: Ott, EMC Engineering (2009) sec 11.5
+  - check: at least one ceramic per supply pin, unless the datasheet says otherwise
+- **id** dec-same-value: Keep the high-frequency capacitors in a decoupling group within about 2:1 in value; values 10x or more apart put an impedance peak between their resonances.
+  - why: between the two resonances one capacitor looks inductive and the other capacitive, forming a parallel resonance.
+  - exception: bulk capacitors are not part of the high-frequency group; values the datasheet or an RF reference design specifies take precedence.
+  - source: Ott, EMC Engineering (2009) sec 11.4.3
+  - check: advice
+- **id** dec-high-freq-inductance: Above the decoupling network resonance only the series inductance matters, so pick the smallest package that is practical and then the largest value it offers (about 1.2 nH for 1206 and 0.6 nH for 0603).
+  - why: the value affects only low-frequency decoupling, while package size sets the high-frequency inductance.
+  - source: Ott, EMC Engineering (2009) sec 11.6
+  - check: capacitor package size on each decoupled rail
+- **id** dec-loop-smallest: Keep the current loop of each decoupling capacitor (capacitor, IC pins, planes) as small as possible.
+  - why: the radiation from a decoupling loop scales with its area times its current.
+  - source: Ott, EMC Engineering (2009) sec 11.5, 11.7
+  - check: capacitor-to-IC pin distance and via count in each decoupling loop
+- **id** dec-interplane-1000pf: Plane-pair capacitance of about 1000 pF per square inch is needed to decouple above about 50 MHz; standard 0.005-0.010 in spacings give only one fifth to one tenth of that.
+  - why: a thin dielectric is the only practical way to make the planes a distributed decoupling capacitor.
+  - source: Ott, EMC Engineering (2009) sec 11.4
+  - check: advice
+- **id** dec-target-harmonics: Above 1/(pi x rise time) the target impedance may rise at 20 dB per decade without raising the noise, because the noise harmonics fall at 40 dB per decade.
+  - why: a flat target over all frequencies is stricter than the noise requires, and it needs more capacitors.
+  - source: Ott, EMC Engineering (2009) sec 11.4
+  - check: advice: sketch the target impedance against frequency with the corner at 1/(pi x rise time)
+- **id** dec-mount-esl: Keep the mounting loop of each decoupling capacitor small: the power/ground cavity close to the top surface, and short, wide surface traces from the capacitor pads to their vias. Estimate the trace part as L = 32 x h_top x (2 x len_trace / w_trace + len_cap / w_cap) pH, with all dimensions in mil.
+  - why: the effective series inductance of a capacitor is set by this loop, and the trace and spreading terms usually dominate the via term.
+  - source: Bogatin 3rd ed. sec 13.15 (fig. 13-35)
+  - check: compute L_trace per capacitor from the layout and stackup, and add the via and spreading terms (21 x h_planes x ln(B/D) pH) before comparing with the decoupling budget
+- **id** dec-rf-srf: For narrowband RF bypass above about 100 MHz choose each capacitor by its self-resonant frequency, not by its value: a 0.1 uF part can present a higher impedance than a 300 pF part at 250 MHz.
+  - why: lead and plate inductance resonate with the capacitance, and above that point the part is inductive, so a larger value stops helping.
+  - exception: digital supply decoupling follows dec-high-freq-inductance.
+  - source: Bowick, RF Circuit Design (2nd ed.) ch. 1, Capacitors
+  - check: self-resonant frequency from the datasheet, or the impedance on a network analyzer, is above the highest bypass frequency

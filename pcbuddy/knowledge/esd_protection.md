@@ -56,3 +56,21 @@
   - why: prevents parasitic switching oscillation.
   - source: AoE 3e ch.3 fn 113
   - check: one gate R per FET
+- **id** esd-series-l: On slow off-board I/O lines, put a series element of 50 to 100 ohm (a resistor, or a ferrite where dc drop matters) between the TVS and the protected IC.
+  - why: ESD energy is concentrated at 100 to 500 MHz, and the series element limits the current into the clamp.
+  - exception: not on high-speed, impedance-controlled, RF or power lines; the IC datasheet takes precedence.
+  - source: Ott, EMC Engineering (2009) sec 15.5, sec 14.3
+  - check: advice
+- **id** esd-control-input-rc: Put a small RC network (about 50 to 100 ohm with 500 to 1000 pF) at the input of each reset, interrupt or other control pin.
+  - why: it slows the fast ESD or EFT edges that would otherwise falsely change the device's operating state.
+  - exception: applies to control pins wired to or near off-board cables; the datasheet reset network takes precedence.
+  - source: Ott, EMC Engineering (2009) sec 14.3 (sec 15.6 gives 100 to 1000 pF)
+  - check: advice
+- **id** esd-clearance-1mm-kv: In a plastic enclosure keep metal parts and circuit copper at least 1 mm per kV of expected discharge away from seams and apertures; if the space cannot be found, put a dielectric barrier between the aperture and the electronics.
+  - why: air breaks down at about 3000 V/mm, and the book's safe clearance is about one third of that, or 1 mm/kV.
+  - source: Ott, EMC Engineering (2009) sec 15.5 (Table 15-4)
+  - check: advice: 1 mm per kV from apertures and seams (8 mm for 8 kV contact, 15 mm for 15 kV air discharge)
+- **id** esd-tvs-standoff: Choose a TVS with a reverse standoff voltage above the maximum operating voltage of the line it protects.
+  - why: a lower standoff clips normal signal or supply levels.
+  - source: Ott, EMC Engineering (2009) sec 14.3
+  - check: TVS standoff voltage exceeds the maximum operating voltage of the protected net

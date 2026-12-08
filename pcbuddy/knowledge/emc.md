@@ -45,3 +45,65 @@
   - why: cables are the largest antennas.
   - source: TI SZZA009; Semtech AN1200.66 sec 3.2
   - check: ground pin ratio on connectors.
+- **id** emc-logic-bandwidth: Judge a digital edge by its bandwidth, BW = 1/(pi x rise time); a 1 ns edge is about 318 MHz and a 300 ps LVDS edge about 1 GHz, and the harmonics above that fall off at 40 dB per decade.
+  - why: the emission and decoupling content is set by the edge rate, not by the clock frequency.
+  - source: Ott, EMC Engineering (2009) sec 10.1 (eq. 10-2)
+  - check: the rise time sets the frequency range for emissions and decoupling checks
+- **id** emc-dm-radiation: Differential-mode radiation scales with frequency squared, loop area, and loop current; reduce the loop area first.
+  - why: small loops radiate in proportion to their area and to the square of frequency.
+  - source: Ott, EMC Engineering (2009) sec 12.1 (eq. 12-2)
+  - check: loop area of each fast signal and its return; loop area of the clock and its return
+- **id** emc-cm-radiation: Common-mode radiation from a cable scales with frequency, cable length, and common-mode current, and only a few microamps on a cable can fail an emission limit; in the book's worked example (1 m cable, 10 cm2 loop, 48 MHz) the same radiation takes 1000 times more differential-mode current.
+  - why: a cable acts as a monopole or dipole, and common-mode current is the efficient radiator.
+  - exception: for cables longer than a quarter wavelength the field no longer grows with length (eq. 12-10).
+  - source: Ott, EMC Engineering (2009) sec 12.3 (eq. 12-7, 12-9b, 12-10)
+  - check: common-mode current on each I/O cable at the clock harmonics, compared with the emission limit
+- **id** emc-io-bond-enclosure: Bond I/O connector backshells, cable shields and I/O filter capacitors to the enclosure ground with a 360-degree connection, not to the circuit ground.
+  - why: noisy logic-ground current must not flow through the cable path, and a 360-degree bond keeps the shield at enclosure potential.
+  - exception: applies only to a product with a conductive enclosure.
+  - source: Ott, EMC Engineering (2009) sec 12.4
+  - check: backshell and shield bond to enclosure; no I/O filter cap returned to logic ground
+- **id** emc-io-ground-island: If I/O connectors sit on the board, give them a separate I/O ground plane that touches the logic ground at one point and the enclosure at several points; it may carry only filter capacitors and backshells, and high-frequency I/O (above about 5-10 MHz) should cross its gap on a bridge.
+  - why: the logic ground carries noisy return current, which must stay out of the clean I/O ground.
+  - exception: applies only with a conductive enclosure to link to; otherwise keep one solid ground (emc-solid-ground).
+  - source: Ott, EMC Engineering (2009) sec 12.4
+  - check: only with a conductive enclosure: I/O ground connects to logic ground at one point and has several enclosure links
+- **id** emc-cm-filter-entry: Put common-mode filter elements where each cable enters or leaves the enclosure, on every conductor including the ground return; put the differential-mode (signal line) filter next to its driver instead.
+  - why: common-mode noise has to be stopped at the enclosure wall, before it reaches the cable that radiates; a line filter works best next to its source.
+  - source: Ott, EMC Engineering (2009) sec 4.2.1
+  - check: advice: each cable common-mode filter sits at the connector (at the enclosure wall if there is one); each line filter sits at its driver
+- **id** emc-lfilter-orientation: In an L-filter face the series element toward the lower-impedance side and the shunt capacitor toward the higher-impedance side: for a driver feeding a cable, series element at the driver and capacitor at the connector; for a high-impedance IC input, capacitor at the pin.
+  - why: each element works best against the opposite impedance.
+  - source: Ott, EMC Engineering (2009) sec 4.2.1
+  - check: series element on the low-impedance side, capacitor on the high-impedance side
+- **id** emc-filter-parasitic-layout: Keep filter lead and trace inductance low; a poorly laid out low-pass filter can act as a high-pass filter at tens of MHz.
+  - why: series inductance on the shunt capacitor and capacitance across the series element reverse the filter action above some frequency, and the layout sets that frequency.
+  - source: Ott, EMC Engineering (2009) sec 4.2.2
+  - check: advice: capacitor-to-ground lead length and vias, and the frequency where the filter stops working
+- **id** emc-rf-input-filter: At each input of a sensitive IC, put a low-pass filter at the pin: a series element of 50 to 100 ohm (ferrite above about 30 MHz, inductor below about 10 MHz) and a shunt capacitor with an impedance of a few ohms or less, mounted with virtually zero lead length.
+  - why: RF that enters the input stage rectifies into offsets and audio, and the transistor junction is not reachable at the pins.
+  - exception: not on feedback or summing nodes; check driver stability and the datasheet; a resistor can be the series element only where its dc drop is acceptable.
+  - source: Ott, EMC Engineering (2009) sec 14.2.3.1
+  - check: advice
+- **id** emc-ferrite-dc-bias: When a ferrite is a differential filter in a line that carries dc, check its impedance at the operating dc current, since the impedance falls as the dc current rises.
+  - why: bias current pushes the core toward saturation and lowers its impedance.
+  - source: Ott, EMC Engineering (2009) sec 5.7
+  - check: the ferrite's rated dc current is above the line's operating current, and its impedance at that current still covers the noise band
+- **id** emc-inductive-clamp: Put a suppression network across each relay coil or other inductive load switched by a contact or transistor: a diode poled to be reverse biased while the coil is energized for dc loads, or an RC network, varistor or back-to-back zeners for ac loads, placed at the load.
+  - why: turning the current off drives the inductor's voltage up to tens or hundreds of volts, which arcs the contact, stresses the transistor and radiates noise; the clamp keeps that energy in a short loop at the load.
+  - exception: a diode across a relay coil lengthens its release time, so an RC network or a resistor and diode compromise may be needed where release time matters.
+  - source: Ott, EMC Engineering (2009) sec 7.9 to 7.11
+  - check: every relay coil or inductive load has a clamp at its terminals; the diode voltage rating exceeds the supply and its current rating exceeds the load current; the clamp loop is short
+- **id** emc-y-cap-approved: Use only safety-agency-approved Y capacitors (line to ground) and X capacitors (line to line) in a mains filter.
+  - why: the Y capacitors bridge the isolation barrier, so their approval is a safety requirement and not a free choice of part value.
+  - source: Ott, EMC Engineering (2009) sec 13.3
+  - check: the BOM lists approval-marked X and Y parts for the mains filter
+- **id** emc-filter-ycap-ground: Keep the ground path from each mains-filter Y capacitor to the enclosure as short as possible, with the filter's metal case bonded directly to the enclosure.
+  - why: any wire, even a short one, adds inductance in series with the Y capacitor and makes it ineffective at high frequency; an on-board Y capacitor with a trace and a standoff has too much.
+  - exception: applies to a filter that is mounted on the enclosure; the book says on-board filters rarely meet this and need care.
+  - source: Ott, EMC Engineering (2009) sec 13.3.4
+  - check: only with a conductive enclosure or protective earth: Y capacitor ground path is short, with no wire between filter case and enclosure
+- **id** emc-filter-input-separation: Keep the mains filter's input wiring away from its filtered output, digital cables and the logic board, and do not route it over the logic PCB.
+  - why: capacitive coupling between the noisy output leads and the clean input bypasses the filter.
+  - source: Ott, EMC Engineering (2009) sec 13.3.4
+  - check: advice: filter input leads routed separately from output and digital cables

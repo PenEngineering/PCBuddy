@@ -44,3 +44,50 @@
   - why: reduces discontinuity.
   - source: TI SPRABT8A 2.1; Espressif HDG RF
   - check: angle >= 135 degrees.
+- **id** stack-low-df-laminate: Use the lowest dissipation-factor laminate you can afford for loss-critical runs; at a fixed width, a lower dissipation factor always means less attenuation.
+  - why: dielectric loss grows with frequency and dominates once traces are wider than about 10 mil.
+  - source: Bogatin 3rd ed. sec 9.15; App. A item 32
+  - check: advice: laminate Df noted in the stackup and fed to the loss estimate
+- **id** stack-skin-copper: For 1 oz copper the current is skin-depth limited above about 10 MHz; at 1 GHz (skin depth about 2 um) the trace resistance is about 15 times its DC value.
+  - why: current crowds into a thin outer shell, so series resistance rises with the square root of frequency.
+  - source: Bogatin 3rd ed. sec 6.16
+  - check: advice: R_hf / R_dc ~ thickness / skin depth
+- **id** pair-zdiff-2z0: Get the differential impedance of a pair from a field solver; without coupling it equals twice the single-ended Z0, and coupling pulls it lower.
+  - why: the two lines interact through their fields, so the sum of two single-ended impedances overstates the pair.
+  - source: Bogatin 3rd ed. sec 11.3, 11.4
+  - check: stackup-derived Zdiff from the solver, not 2 x Z0 of one line
+- **id** pair-width-constant-zdiff: If the spacing inside a differential pair must change, adjust the trace width so the differential impedance stays constant, and apply every change to both traces alike.
+  - why: spacing alone moves the impedance, and asymmetry converts differential signal to common mode.
+  - source: Bogatin 3rd ed. App. A items 19, 20
+  - check: Zdiff re-solved at each spacing change; no feature on one leg only
+- **id** stack-signal-adjacent-plane: Put every signal layer next to a plane, and keep the dielectric between a signal layer and its reference plane thin.
+  - why: a signal layer with no adjacent plane has no defined return path, so its loop area and radiation grow.
+  - source: Ott, EMC Engineering (2009) sec 16.4.2.1 (objectives 1 and 2)
+  - check: the layer above or below each signal layer is a plane; the prepreg thickness comes from the stackup
+- **id** stack-symmetric-even: Keep the layer stack symmetric about its centre, and prefer an even number of layers; on an 8-layer board a plane on layer 2 pairs with a plane on layer 7.
+  - why: an asymmetric stack warps during fabrication, and even-layer stacks are simpler and cheaper to build.
+  - source: Ott, EMC Engineering (2009) sec 16.4.2.1
+  - check: the stack mirrors about its centre in material and copper; an odd layer count has a recorded reason
+- **id** stack-layer-count-clock: Prefer four layers with a solid ground plane when edges are fast (about 1 ns or less) or when high-speed USB or faster, or RF layout, is involved; a two-layer board needs the stack-2layer-fallback ground.
+  - why: planes give a low-inductance return path, and a 10 MHz clock keeps its third harmonic below 30 MHz.
+  - exception: ordinary microcontroller boards with crystals above 10 MHz work on two layers with a good ground.
+  - source: Ott, EMC Engineering (2009) sec 16.4.1, 16.4.2
+  - check: advice
+- **id** crit-ref-change-via: When a critical signal (clock, bus, fast control) changes reference plane, add a plane-to-plane via next to the signal via if both planes are the same type, or a decoupling capacitor between the power and ground planes if they differ.
+  - why: otherwise the return current has no short path between the two planes and detours through the nearest decoupling capacitor or a long path; a capacitor adds about 5 nH.
+  - exception: the book calls the capacitor a poor substitute; the same-type via is much better.
+  - source: Ott, EMC Engineering (2009) sec 16.3.3, 16.4.2
+  - check: each critical-net layer change has a stitching via or a capacitor beside the signal via
+- **id** crit-layer-preference: Route clocks and other critical signals in this order of preference: one layer next to a plane; two layers next to the same plane; two layers next to two planes of the same type joined by plane-to-plane vias at each change; two layers next to a power and a ground plane joined by capacitors at each change; more than two layers preferably not at all.
+  - why: each change of reference plane adds return-path inductance and loop area.
+  - source: Ott, EMC Engineering (2009) sec 16.3.4
+  - check: for each critical net, count the layers and the planes it references; flag nets on more than two layers
+- **id** stack-return-width-3w: Make the copper under a 50 ohm microstrip at least as wide as the signal trace, preferably three times as wide; at 1x the impedance is about 20% higher than over an infinite plane, and at 3x it is within 1%.
+  - why: the return current spreads under the trace, and a narrow return path forces it into a smaller channel and raises the inductance.
+  - source: Bogatin 3rd ed. App. A item 10; App. B items 41, 42
+  - check: copper under each microstrip is at least 1x the trace width, and 3x where a 1% impedance match matters
+- **id** pair-gap-crossing-diff: Do not cross a gap in the return plane (see pair-no-plane-crossing); if it is unavoidable, a tightly coupled differential pair tolerates it better than single-ended signals, which need a stitching capacitor at the crossing.
+  - why: a single-ended line over a wide gap sees a large inductive step and bounce, while the return current of a tight pair stays with the pair.
+  - exception: a single-ended trace across a split power plane may use a stitching capacitor, which Ott gives as a last resort.
+  - source: Bogatin 3rd ed. App. A item 36, sec 11.18; Ott, EMC Engineering (2009) sec 16.3.2
+  - check: no net crosses a plane gap; any unavoidable crossing is a tightly coupled pair or has a stitching capacitor

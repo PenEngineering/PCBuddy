@@ -64,3 +64,65 @@
   - why: timing and loss budgets.
   - source: TI SPRAAR7 (TI device limits; check the processor's own table)
   - check: diff_pair_skew and via count.
+- **id** dig-unterminated-length: Leave a point-to-point net unterminated only if its delay is under 20% of the rise time; on FR4 the longest unterminated line in inches is roughly the rise time in nanoseconds.
+  - why: reflections bounce between the open far end and the low-impedance driver, and the ringing shows once the round trip is a visible fraction of the edge.
+  - exception: applies to clocks and timing-critical buses, not to slow signals such as I2C, LEDs or GPIO.
+  - source: Bogatin 3rd ed. sec 8.9
+  - check: for clocks and timing-critical nets, delay (about 0.17 ns/in on FR4) > 0.2 x RT means a termination is required
+- **id** dig-stub-delay: Keep the delay of any unterminated stub or branch under 20% of the fastest rise time on the net.
+  - why: a stub is an unterminated line and rings the same way.
+  - source: Bogatin 3rd ed. App. A item 7; sec 8.9
+  - check: stub length (in) x 0.17 ns/in < 0.2 x RT (ns)
+- **id** dig-wiring-delay: Budget FR4 interconnect at about 170 ps per inch (about 6 in/ns), and remember that one rising edge spans about RT x 6 inches of the board at any instant.
+  - why: sets the timing cost of each inch and how much of a net an edge occupies.
+  - source: Bogatin 3rd ed. sec 7.5, 7.6
+  - check: delay = length (in) x 170 ps for each timing net; edge extent = RT x 6 in
+- **id** dig-corner-capacitance: On a 50 ohm line a 90-degree bend adds about 2 fF of capacitance per mil of trace width (10 mil gives about 20 fF); mitre or round the corner, and it matters only for very fast edges.
+  - why: the extra metal at a corner is a small shunt capacitance, which causes a reflection.
+  - source: Bogatin 3rd ed. sec 8.16
+  - check: advice
+- **id** dig-via-stub: Keep each via stub quarter-wave resonance, f in GHz = 11.8 / (4 x stub length in inches x sqrt(Er)), several times above the Nyquist frequency; ordinary through vias on a 1.6 mm board are fine below about 5 Gb/s.
+  - why: a long unused barrel is a capacitive load, and a short one keeps the via transparent to about 10 GHz.
+  - source: Bogatin 3rd ed. sec 8.16, 9.15; App. A items 16, 31
+  - check: on links of about 5 Gb/s or more, compare the stub resonance with Nyquist (back-drill or blind via if too close); otherwise advice
+- **id** dig-cap-discontinuity: Keep the total lumped capacitance of pads, vias and test points on a fast net below RT / (5 x Z0), which is about 4 pF per ns of rise time on a 50 ohm line (4 pF at 1 ns).
+  - why: a larger shunt capacitance causes undershoot at the receiver and delays the 50% crossing.
+  - source: Bogatin 3rd ed. sec 8.13-8.14 (eq. 8-22, 8-23); sec 8.15
+  - check: sum of pad + via + connector capacitance on the net (nF) < RT (ns) / (5 x Z0)
+- **id** dig-inductive-discontinuity: Keep the series loop inductance of a via, series resistor or connector on a fast net below about 0.2 x Z0 x RT, which is 10 nH for 50 ohm at 1 ns.
+  - why: series inductance looks like a high impedance to a fast edge, reflecting a positive pulse and making the edge non-monotonic.
+  - source: Bogatin 3rd ed. sec 8.18
+  - check: sum of series loop inductance on the net (nH) < 0.2 x Z0 x RT (ns)
+- **id** dig-nyquist-loss: Budget a lossy channel at about 10 dB of total attenuation at the Nyquist frequency (half the bit rate); beyond that the eye fails most masks.
+  - why: the first harmonic of the data is the reference, and more loss closes the eye.
+  - exception: equalized interfaces (PCIe, USB 3.x and similar) follow their own channel loss budget.
+  - source: Bogatin 3rd ed. sec 9.16
+  - check: unequalized links only: simulated or measured loss at Nyquist <= about 10 dB
+- **id** dig-trace-width-loss: On FR4 keep loss-critical traces between about 5 and 10 mil wide; going wider than about 10 mil gains little because dielectric loss dominates.
+  - why: conductor loss falls with width, but the laminate sets the rest of the loss.
+  - source: Bogatin 3rd ed. sec 9.15
+  - check: width of loss-critical nets >= 5 mil
+- **id** dig-discontinuity-length: Keep each impedance discontinuity on a fast net (neck-down, via field, connector pad) shorter in inches than the net's rise time in nanoseconds (0.5 ns: under 0.5 in).
+  - why: a discontinuity shorter than the edge is electrically small compared with the edge, so its reflection is limited.
+  - exception: a rule of thumb; the book says such a discontinuity may be acceptable, not that it is.
+  - source: Bogatin 3rd ed. App. B item 49
+  - check: discontinuity length (in) < rise time (ns)
+- **id** dig-loss-length: On FR4, rise-time degradation from loss matters once an interconnect is longer than about 50 times its rise time in nanoseconds (200 ps: about 10 in); check the loss budget for nets longer than that.
+  - why: dielectric and conductor loss slow the edge once the line is long compared with the rise time.
+  - exception: FR4 figure; lower-loss laminates need a longer length.
+  - source: Bogatin 3rd ed. App. B item 69
+  - check: net length (in) > 50 x rise time (ns) triggers a loss check
+- **id** dig-term-smt-close: Mount terminating resistors as close to the driver or receiver pad as possible; use SMT, not axial-lead, resistors when the rise time is under 1 ns, and consider on-die or embedded termination when it is under 150 ps.
+  - why: an axial lead adds about 8 nH of inductance and a 0603 SMT resistor about 2 nH, and about 10 nH reflects too much of a sub-nanosecond edge.
+  - source: Bogatin 3rd ed. App. A items 8, 14, 15; App. B items 7, 55
+  - check: resistor pad to IC pad distance; resistor package on nets with rise time under 1 ns
+- **id** dig-via-antipad: Make a signal via look transparent: keep its capture pads small and its antipad (the clearance hole in each plane) large; on loss-critical nets aim for about 50 ohm through the via by shrinking the barrel and capture pad and enlarging the antipad.
+  - why: a via looks capacitive through its pad and the surrounding plane metal, and small pads with large antipads reduce that capacitance.
+  - exception: do not let enlarged antipads merge into a slot in the plane (see gnd-slot-hole-overlap).
+  - source: Bogatin 3rd ed. App. A items 16, 31
+  - check: capture pad and antipad diameters on each via; via impedance from a field solver on loss-critical nets
+- **id** dig-clock-series-r: Add a series damping resistor of about 33 ohm at each clock output at 20 MHz or more; on a trace longer than the dig-unterminated-length limit, use the characteristic impedance minus the driver output resistance instead.
+  - why: the resistor damps ringing and reflections on the clock edge.
+  - exception: not on crystal pins; datasheet values come first; skip the resistor where it would lengthen an already very short trace.
+  - source: Ott, EMC Engineering (2009) sec 16.1.4 and footnote; sec 16.4.1
+  - check: clock output nets at 20 MHz or more have a series resistor of about 33 ohm, or Z0 minus the driver resistance on long traces

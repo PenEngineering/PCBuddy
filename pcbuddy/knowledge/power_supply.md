@@ -45,3 +45,113 @@
   - why: emissions limits.
   - source: AoE 3e ch.9 sect 9.6
   - check: advice
+- **id** psu-regulator-rf-caps: Place about 1000 pF directly at the input and output of each linear regulator, connected to its common pin, in addition to the regulator's own capacitors; a small ferrite on the input and output leads helps further.
+  - why: linear regulators have shown susceptibility to RF fields, and the 1000 pF capacitors shunt the RF before it reaches the regulator.
+  - exception: applies where RF immunity is a concern; follow the regulator datasheet where it gives its own values.
+  - source: Ott, EMC Engineering (2009) sec 14.2.3.1
+  - check: advice
+- **id** psu-rectifier-loop: In a switch-mode supply keep the switching-transistor loop and the secondary rectifier loop as small as possible; the rectifier loop usually carries the higher di/dt and matters more.
+  - why: radiation and noise scale with loop area times di/dt.
+  - source: Ott, EMC Engineering (2009) sec 13.2
+  - check: loop area of each switching loop measured on the layout
+- **id** psu-filter-away-transformer: Keep an on-board supply EMI filter choke apart from the power transformer.
+  - why: the transformer's leakage field couples into the choke, and near-field coupling falls with the cube of distance, so separation is effective.
+  - exception: an off-board filter at the cord entry avoids the problem.
+  - source: Ott, EMC Engineering (2009) sec 13.3.4
+  - check: distance from the transformer to the filter choke
+- **id** psu-dc-output-ferrite: On a switch-mode dc output that feeds a noise-sensitive load, put a ferrite bead in the positive lead only, after the feedback sense point, rated for the output current without saturating and about 50 ohm at the lowest frequency of interest, with a short-leaded capacitor after it (1000 pF is usually satisfactory above 30 MHz; 0.01 uF is preferred below 30 MHz).
+  - why: high-frequency common-mode and differential-mode noise on the output cable radiates and feeds the load.
+  - exception: applies where the load is noise sensitive; the capacitor's impedance must be a few ohms or less at the lowest frequency of interest.
+  - source: Ott, EMC Engineering (2009) sec 13.3 (p. 521)
+  - check: advice unless the load is noise sensitive
+- **id** psu-hot-loop-input-cap: In a buck or buck-boost, put a 0.1-1 uF ceramic directly between the quiet (supply-side) end of the switch and ground, as close to the switch as possible, in addition to the bulk input capacitor; keep no via between this ceramic and its IC pins.
+  - why: the input capacitor sits in the switch's high dI/dt loop, and a 0.4 mm via on a 1.6 mm board adds about 1.2 nH, which weakens decoupling of fast MOSFET edges.
+  - exception: the input capacitor is not critical in a boost; the IC datasheet's input layout takes precedence.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.406-408
+  - check: distance from the ceramic to the switch's supply-side pin; zero vias between the ceramic and its IC supply pins
+- **id** psu-control-ic-decouple: Give a switcher's control IC its own small ceramic right at its supply pin; in a buck or buck-boost the power-stage input ceramic can serve this purpose, and where the supply needs more filtering add a 10-22 ohm resistor from the input rail to a separate ceramic across the IC's supply and ground pins.
+  - why: the control circuit needs local decoupling, and noise from the power stage reaches it through the supply.
+  - exception: the IC datasheet's decoupling network takes precedence.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.406
+  - check: ceramic at the IC supply pin with short leads; RC values 10-22 ohm if the filter is used
+- **id** psu-diode-at-switch-node: Place the catch or output diode directly at the switching node and the IC, since its loop is critical in every DC-DC topology.
+  - why: the diode current reverses with each switch transition, and on a switcher IC the switching-node pin feeds that noise straight into the control circuit.
+  - exception: a buck diode that cannot be placed close may be corrected with the snubber in psu-catch-diode-snubber.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.407
+  - check: short, direct trace from the diode to the switching node and to the IC
+- **id** psu-output-cap-placement: In a boost or buck-boost, place the output capacitor close to the control IC and the diode, since its traces carry the high dI/dt; in a buck the output capacitor is not in that loop, so its placement is not critical.
+  - why: in a boost or buck-boost the output capacitor's current starts and stops with each switch transition.
+  - exception: a ceramic in parallel reduces output noise but can destabilize the loop in voltage-mode control when the output ESR is below about 100 mohm.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.406
+  - check: distance from the boost or buck-boost output capacitor to the diode and IC; loop stability review if a buck output ceramic is added with ESR below 100 mohm in voltage mode
+- **id** psu-switch-node-copper: Keep the switching-node copper no larger than current, heat and the datasheet layout need, and do not extend it under sensitive circuits; input-rail and ground pours are fine.
+  - why: a swinging node with a large copper area acts as an E-field antenna and radiates onto the output cables.
+  - source: Maniktala 2e ch.1 The Switching Node, p.49; ch.10 Printed Circuit Board Layout, p.408
+  - check: switching-node copper area against the datasheet layout example
+- **id** psu-hot-trace-length: Shorten the hot-loop traces first, since a trace is about 20 nH per inch and halving its inductance needs about ten times the width.
+  - why: V = L x dI/dt, so 1 A switching in 30 ns over 1 inch gives about 0.7 V of spike, and 3 A over 2 inch about 4 V.
+  - exception: width still follows the current rating (see ipc rules); 20 nH per inch and dec-wire-inductance (about 13 nH per inch) are both rough, as the value depends on height over a plane.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.404, p.407
+  - check: total length of each hot-loop trace in inches; spike estimate = 20 nH x length x dI/dt
+- **id** psu-forward-return-parallel: Route the forward and return legs of each hot loop parallel and close together, wide, side by side or stacked on adjacent layers; over a ground plane the return images the forward trace.
+  - why: opposing currents cancel their magnetic fields, so the loop inductance falls.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.408
+  - check: advice: forward and return legs of each hot loop run side by side or stacked, not separated
+- **id** psu-feedback-keepout: Keep the feedback trace short where possible and away from the switch, diode and inductor; never route it under the inductor, switch or diode, even on the opposite layer, and do not run it parallel to a noisy trace for more than a few millimetres, even on an adjacent layer, unless a ground plane lies between them.
+  - why: noise picked up on the feedback trace offsets the output voltage, and in rare cases causes instability or failure.
+  - exception: where a short feedback trace cannot stay clear of noise, a longer route that avoids the noise is acceptable.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.410-411
+  - check: feedback trace clear of inductor, switch and diode footprints on every layer; no parallel run longer than a few mm beside a switching trace without a plane between
+- **id** psu-inductor-placement: Keep the inductor a little farther from the IC than the switch and diode, clear of the feedback trace, and use a shielded inductor where cost allows.
+  - why: the inductor is outside the critical loops, but its field couples into nearby sensitive traces.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.406
+  - check: distance from the inductor to the feedback trace and the IC; shielded part in the BOM where affordable (advice)
+- **id** psu-catch-diode-snubber: In a buck where the catch diode cannot sit next to the switching node and IC, add a series RC snubber from the switching node to ground, close to the IC and across the diode: 10-100 ohm with 470 pF to 2.2 nF, the resistor rated for C x Vin^2 x f.
+  - why: a snubber can correct a diode placed too far away, at the cost of dissipation.
+  - exception: a diode placed close needs no snubber; do not raise the capacitance without need, since its dissipation costs efficiency.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.407
+  - check: when the diode-to-switching-node trace is long, an RC snubber sits across the diode at the IC; resistor power rating >= C x Vin^2 x f
+- **id** psu-parallel-output-caps: With several output capacitors in parallel on a single-sided board, make the copper path from the diode through each capacitor roughly equal so the current shares evenly; this does not reduce inductance.
+  - why: otherwise the nearest capacitor takes most of the current and its life ends early.
+  - exception: on multilayer boards, a plane pair from the diode to the capacitors gives both low inductance and sharing.
+  - source: Maniktala 2e ch.10 Printed Circuit Board Layout, p.409-410
+  - check: diode-to-capacitor path lengths roughly equal for each output capacitor
+- **id** psu-gate-resistor: Put a series gate resistor of about 4.7-22 ohm at each external power MOSFET gate, with a pull-down of a few kilohm very close to the gate.
+  - why: the high-impedance gate forms a high-frequency oscillation with the trace inductance and the FET input capacitance, and a zener at the gate can make this worse.
+  - exception: the book's values come from off-line 600 V flyback FETs; a slower 10-100 ohm gate resistor is an EMI choice that costs efficiency; the gate driver datasheet takes precedence.
+  - source: Maniktala 2e ch.6 Component Ratings, Stresses, Reliability and Life, p.261
+  - check: above about 60 V, each external MOSFET gate has a series resistor and a pull-down unless the driver datasheet says otherwise; below that, advice
+- **id** psu-fet-diode-recovery: In a converter with a catch diode, make the FET switching time roughly two to three times the catch diode's reverse-recovery time, to limit the reverse-recovery current spike.
+  - why: if the FET turns on before the diode has recovered, a current spike flows from the input through both devices, adding dissipation and strong H-field emission.
+  - exception: a synchronous converter has no catch diode and relies on dead-time instead.
+  - source: Maniktala 2e ch.17 Fixing EMI Across the Board, p.654
+  - check: advice: compare the FET switching time with the catch diode t_rr from the datasheets
+- **id** psu-input-ceramic-overshoot: An input hot-plugged through a cable or connector into only ceramic capacitors can ring to about twice the supply voltage; add a damping electrolytic or a small series resistance when that exceeds the converter maximum.
+  - why: cable and source inductance ring with the low-ESR ceramics at plug-in.
+  - exception: a larger input capacitance reduces the overshoot; the datasheet's input-capacitor requirement takes precedence.
+  - source: Maniktala 2e ch.17 Fixing EMI Across the Board, p.658
+  - check: hot-plugged input with only ceramic capacitors and 2 x Vin above the converter maximum input
+- **id** psu-input-bulk-ratio: Behind an LC input filter, keep the filter's output impedance below the converter's input impedance at every frequency and damp the filter peak; the book's rule of thumb is a bulk capacitor at four to five times the low-ESR input capacitance.
+  - why: the converter's negative input impedance reverses the control response to an input change, so an undamped filter peak can make the converter oscillate.
+  - exception: the rule of thumb yields to a measured or modelled input impedance.
+  - source: Maniktala 2e ch.17 Fixing EMI Across the Board, p.661-662
+  - check: bulk capacitance >= 4 x the low-ESR input capacitance; filter peak damped to Q of about 1; filter output impedance below |Zin| (advice: check with a model)
+- **id** psu-input-tantalum: Avoid a solid tantalum at a converter input; where one is needed (input, or a boost or buck-boost output), use one the vendor 100% surge-tests, at no more than half its rated voltage.
+  - why: tantalum has an inherent surge-current limit that a converter input can exceed.
+  - source: Maniktala 2e ch.17 Fixing EMI Across the Board, p.658
+  - check: no tantalum at a converter input; tantalum on a boost or buck-boost output has vendor surge-test data and applied voltage <= 0.5 x rating
+- **id** psu-derating-80: For passives and discrete power parts, choose voltage and current ratings so the worst-case stress, including spikes, is about 80% of the rating for a commercial product and about 50% for high reliability; for ICs, stay within the datasheet recommended operating conditions.
+  - why: the stress factor is the margin that covers tolerances and unanticipated conditions.
+  - exception: well-protected commercial flybacks set MOSFET voltage stress nearer 90%; military and medical products take more margin; inductor current follows psu-inductor-lowest-rating.
+  - source: Maniktala 2e ch.6 Stresses and Derating, p.242, p.260
+  - check: passives and discrete power parts: stress with spikes <= 0.8 x rating; ICs against recommended operating conditions
+- **id** psu-inductor-ripple-ratio: Set a DC-DC inductor from the ripple ratio r = dI / I_DC of about 0.4 (the book gives 0.3-0.5 for any topology), not from a fixed inductance value.
+  - why: r near 0.4 is the book's optimum for overall converter stress and size.
+  - exception: the datasheet recommended inductor takes precedence; low-ESR ceramic or polymer output capacitors allow r of about 0.6-1; continuous conduction at minimum load matters only where the control scheme requires it.
+  - source: Maniktala 2e ch.2 DC-DC Converter Design and Magnetics, p.74, p.77, p.89, p.91
+  - check: dI / I_DC at maximum load lies in 0.3-0.5 (0.6-1 with low-ESR output capacitors)
+- **id** psu-inductor-lowest-rating: Compare the inductor's peak current, I_DC x (1 + r/2), with the lowest of its published current ratings (IDC, IRMS, ISAT), and treat that lowest rating as its limit.
+  - why: the vendor's several ratings can differ, and ISAT is where the core saturates.
+  - exception: startup and load-step current can exceed the steady peak for several cycles; the book treats that as a separate check against the controller's current limit.
+  - source: Maniktala 2e ch.2 DC-DC Converter Design and Magnetics, p.78-79
+  - check: lowest published current rating >= I_DC x (1 + r/2)

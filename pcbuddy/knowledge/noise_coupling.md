@@ -32,3 +32,65 @@
   - why: edge rate sets coupling and ringing.
   - source: AoE 3e ch.10
   - check: advice
+- **id** nc-spacing-2w: Keep fast parallel single-ended lines in a 50 ohm bus spaced at least twice the line width, which keeps worst-case near-end crosstalk under about 5%.
+  - why: crosstalk falls quickly as spacing grows relative to the line width.
+  - source: Bogatin 3rd ed. sec 10.15; App. A item 34
+  - check: fast single-ended bus nets: edge-to-edge spacing >= 2 x line width (pairs follow hs-pair-spacing)
+- **id** nc-fext-microstrip: On surface microstrip, far-end noise from one adjacent aggressor is about 4% x TD/RT at spacing equal to the line width, and about 65% lower at three times that spacing; keep coupled runs short.
+  - why: far-end noise builds with coupled length and with the difference between the odd- and even-mode speeds.
+  - source: Bogatin 3rd ed. sec 10.12, 10.13
+  - check: coupled length (in) x 0.17 ns/in / RT (ns) x 4% against the noise budget
+- **id** nc-fext-stripline: Route long parallel sensitive runs in stripline or fully embedded microstrip, where a homogeneous dielectric gives essentially no far-end noise.
+  - why: both modes travel at the same speed when the dielectric is uniform.
+  - source: Bogatin 3rd ed. sec 10.12
+  - check: long parallel sensitive nets sit on inner layers
+- **id** nc-saturation-length: Near-end noise stops growing once the coupled length passes the saturation length, about half the rise-time spatial extent (3 in at 1 ns on FR4); longer coupling adds no near-end noise.
+  - why: near-end noise is set by the rise time of the aggressor edge, not by the run length.
+  - source: Bogatin 3rd ed. sec 10.8
+  - check: saturation length (in) = 0.5 x RT (ns) x 6; compare with the coupled length
+- **id** nc-switching-mutual-l: Keep the loop mutual inductance between a switching signal/return pair and a quiet pair below about 2.5 nH x RT (ns); for 0.5 ns that is about 1.3 nH.
+  - why: the dI/dt of the active edge induces noise in the quiet pair.
+  - source: Bogatin 3rd ed. sec 10.18
+  - check: pin-pair mutual inductance on connectors and packages vs 2.5 nH x RT
+- **id** nc-shield-one-end-lambda20: For electric-field pickup, one shield ground is enough only when the cable is shorter than one twentieth of a wavelength at the highest frequency of concern (about 15 m / f_MHz); longer cables need more shield grounds.
+  - why: on a longer cable the shield voltage varies along its length, so a single ground stops protecting the far end.
+  - source: Ott, EMC Engineering (2009) sec 2.2
+  - check: cable length (m) < 15 / f_MHz; for example 1.5 m at 10 MHz
+- **id** nc-shield-by-frequency: Ground a cable shield at one end for low-frequency signals and at both ends for high-frequency signals; when both are present use a hybrid termination, one end direct and the other through a capacitor.
+  - why: at low frequency a second ground lets power-line-frequency ground current flow in the shield; at high frequency the shield has to carry common-mode current at both ends.
+  - exception: where the shield is also the signal return (coaxial cable), it must be grounded at both ends to the circuit common, with the enclosure bond made as well where possible.
+  - source: Ott, EMC Engineering (2009) sec 2.15.2
+  - check: advice: shield termination matches the frequency content of the signal on that cable
+- **id** nc-shield-pigtail: Terminate a cable shield with a 360-degree connection (a coaxial connector or a clamp), not a pigtail or drain wire, unless the signals are below about 10 kHz.
+  - why: a pigtail carries the shield current on one side only, and above about 10 kHz the unshielded stub couples noise onto the conductors; the book's 8 cm pigtail on a 3.7 m cable is the example.
+  - source: Ott, EMC Engineering (2009) sec 2.15.1
+  - check: shield bond at each end is a full-circle contact; no pigtail on a shield carrying signals above about 10 kHz
+- **id** nc-spiral-shield-100k: Do not use a spiral (wound) shield for signals above about 100 kHz.
+  - why: the transfer impedance of a spiral shield rises with frequency, so it shields poorly above audio.
+  - source: Ott, EMC Engineering (2009) sec 2.14
+  - check: cable specification uses a braid or foil shield where the signal content is above about 100 kHz
+- **id** nc-twisted-pitch: Keep a twisted pair twisted up to its termination; the pitch must be below one twentieth of a wavelength at the frequencies of concern (about one twist per inch works to about 500 MHz).
+  - why: magnetic pickup cancels only while the two conductors see equal and opposite fields along each twist, so untwisting adds loop area.
+  - exception: the signal must flow equally and in opposite directions on the two conductors for the cancellation to hold.
+  - source: Ott, EMC Engineering (2009) sec 2.12
+  - check: advice: twists per inch on the cable, and no more untwisting at the connector than the termination needs
+- **id** nc-shield-not-signal: Do not let a shield that carries noise current also serve as a signal return; use a separate return conductor inside a shielded twisted pair.
+  - why: noise current in the shield develops a voltage across the shield resistance, and that voltage appears in series with the signal.
+  - exception: coaxial cable, where the shield is the RF return, must be grounded at both ends (nc-shield-by-frequency).
+  - source: Ott, EMC Engineering (2009) sec 2 summary, sec 2.8
+  - check: advice: on a noisy cable each shield is a shield or a signal return, not both
+- **id** nc-board-shield: On a PCB, put a grounded fence, or a five-sided board-level shield over a noisy or sensitive group, with the walls connected to the ground plane at closely spaced points; the plane forms the sixth side. Where a board has several ground planes, stitch them around the board edge with closely spaced vias.
+  - why: a wall with gaps lets the field through, and an unconnected wall re-radiates; the stitched edge stops the board's edge from radiating.
+  - exception: a fence blocks capacitive coupling between circuits rather than acting as a full shield.
+  - source: Ott, EMC Engineering (2009) sec 6.16
+  - check: advice: fence or shield perimeter tied to the ground plane at closely spaced points; edge vias on multi-plane boards
+- **id** nc-aperture-lambda20: Keep the longest linear dimension of any opening in a shield (seam, vent, gap in a board-level can) below one twentieth of a wavelength at the highest frequency of concern, about 15000 / f_MHz mm, because leakage follows that dimension and not the area.
+  - why: an opening of about lambda/20 gives about 20 dB of attenuation, and a long narrow slot leaks more than a larger round hole.
+  - exception: low-frequency magnetic fields (below about 500 kHz) need thicker, higher-permeability steel, not aperture control alone.
+  - source: Ott, EMC Engineering (2009) sec 14.2.3.3, sec 6.10
+  - check: largest opening dimension (mm) < 15000 / f_MHz; for example under 15 mm at 1 GHz
+- **id** nc-guard-trace-vias: Where isolation better than about -60 dB is needed, put a guard trace between aggressor and victim as wide as the spacing allows, shorted to the return plane at both ends with vias, and add shorting vias along it so that at least three fall within the rise-time length (about 2 in per ns of rise time).
+  - why: an open or lightly grounded guard trace picks up noise and feeds it to the victim; shorting vias cancel the far-end noise that builds up on the guard.
+  - exception: a guard trace in surface microstrip helps little, so use stripline; an open-ended guard trace increases crosstalk.
+  - source: Bogatin 3rd ed. sec 10.15; App. A items 43, 45
+  - check: guard trace has vias at both ends; via spacing (in) <= 2 x rise time (ns)

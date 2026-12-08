@@ -44,3 +44,7 @@
   - why: capacitive pickup scales with impedance; outputs pick up less than inputs.
   - source: AoE 3e ch.8 sect 8.16.1
   - check: advice
+- **id** ap-variable-resistor-dc: Place variable resistors (trimmers and pots) in low-level circuits so that no dc current flows through them.
+  - why: wiper contact noise grows with the current through the resistor and with its resistance.
+  - source: Ott, EMC Engineering (2009) sec 5.4 and chapter 5 summary
+  - check: a trimmer in a low-level path carries no dc current

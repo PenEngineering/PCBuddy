@@ -53,4 +53,4 @@
   - why: needed to compute impedance; thinner prepreg gives narrower 50 ohm traces.
   - exception: option labels vs totals do not always sum; confirm before order.
   - source: JLCPCB Impedance page (read 2026-12-02)
-  - check: advice, see stackup_impedance_diffpairs.md.
+  - check: advice, see stackup_impedance.md.
