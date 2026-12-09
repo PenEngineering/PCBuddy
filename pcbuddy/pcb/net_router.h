@@ -91,6 +91,9 @@ public:
     NET_ROUTE Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
                      const VECTOR2I& aToPos, const CONGESTION* aCongestion = nullptr );
 
+    /// Multiplies what a via costs in the search; above 1 the path detours to save vias
+    void SetViaScale( float aScale ) { m_viaScale = aScale; }
+
     /// One item's copper, hole or keepout on one layer, with the clearance the net keeps to it.
     struct OBSTACLE
     {
@@ -102,8 +105,7 @@ public:
         bool                   pad;   ///< another net's pad: vias keep some extra room
         bool                   soft;  ///< rippable copper
         bool                   copper; ///< another net's copper: tracks keep some extra room
-        bool                   under;  ///< another net's non-ground copper: tracks on other layers keep from under it
-    };
+        bool                   under;  ///< another net's non-ground copper: tracks on other layers keep from under it    };
 
 private:
     /// One search in aWindow; aRetry is set when a larger window might find a path.  A path found
@@ -120,6 +122,7 @@ private:
     int                       m_minWidth; ///< the rules' minimum track width
     int                       m_via;
     float                     m_returnCost; ///< per cell over a cap-to-IC return strip
+    float                     m_viaScale = 1;
     std::vector<OBSTACLE>     m_obstacles;
 
     /// Area of another net's copper that tracks pay to cross: level 1 over a plane that is not on

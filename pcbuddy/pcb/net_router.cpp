@@ -27,6 +27,7 @@
 #include <geometry/shape_compound.h>
 #include <geometry/shape_poly_set.h>
 #include <geometry/shape_segment.h>
+#include <geometry/shape_simple.h>
 #include <pad.h>
 #include <pcb_shape.h>
 #include <pcb_track.h>
@@ -68,7 +69,7 @@ constexpr float NECK_COST = 1;         ///< per cell where the track is narrowed
 constexpr float AXIS_COST = 0.15f;     ///< per cell against the layer's preferred direction
 constexpr float PAD_COST = 20;         ///< leaving or entering a pad off its long axis
 constexpr float OFF_CENTRE_COST = 4;   ///< per cell inside an end pad off both its centre lines
-constexpr float UNDER_COST = 3;        ///< per cell over or under another net's copper on another layer
+constexpr float UNDER_COST = 3;      ///< per cell over or under another net's copper on another layer
 constexpr float PLANE_COST = 1;        ///< per cell on another net's plane layer: cuts in the plane cost
 constexpr float POUR_COST = 4;         ///< per cell over another net's local pour: a nick beats two vias
 constexpr float PLANE_IC_COST = 16;    ///< per cell on that plane under a multi-pin part, the return path of its pins
@@ -128,13 +129,42 @@ struct ROUTE_GRID
         int   x1 = std::min( w - 1, int( ( box.GetRight() - origin.x ) / CELL ) + 1 );
         int   y1 = std::min( h - 1, int( ( box.GetBottom() - origin.y ) / CELL ) + 1 );
 
+        // A square-cornered rectangle is 0 away from every point in it: no need to ask the shape
+        bool  plain = aShape.Type() == SH_RECT && aReach > 0 && static_cast<const SHAPE_RECT&>( aShape ).GetRadius() == 0;
+        BOX2I rect = aShape.BBox();
+
         for( int y = y0; y <= y1; ++y )
         {
             for( int x = x0; x <= x1; ++x )
             {
+                if( plain && rect.Contains( At( y * w + x ) ) )
+                {
+                    aFn( y * w + x, 0 );
+                    continue;
+                }
+
                 int actual = 0;
 
-                if( aShape.Collide( At( y * w + x ), aReach, &actual ) && actual < aReach )
+                if( !aShape.Collide( At( y * w + x ), aReach, &actual ) )
+                    continue;
+
+                // A polygon (a turned or trapezoid pad) reports 0 anywhere within aReach of its
+                // outline, so outside it the distance is measured here
+                if( aShape.Type() == SH_SIMPLE )
+                {
+                    const auto& poly = static_cast<const SHAPE_SIMPLE&>( aShape );
+                    VECTOR2I    p = At( y * w + x );
+
+                    if( !poly.PointInside( p ) )
+                    {
+                        actual = aReach;
+
+                        for( size_t i = 0; i < poly.GetSegmentCount(); ++i )
+                            actual = std::min( actual, poly.GetSegment( i ).Distance( p ) );
+                    }
+                }
+
+                if( actual < aReach )
                     aFn( y * w + x, actual );
             }
         }
@@ -348,6 +378,10 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
     m_minWidth = std::max( bds.m_TrackMinWidth,
                            drc->EvalRules( TRACK_WIDTH_CONSTRAINT, &probe, nullptr, F_Cu ).GetValue().Min() );
 
+    // A board that sets no minimum still has a fab's: without it a necked track comes out 0 wide
+    if( m_minWidth <= 0 )
+        m_minWidth = pcbIUScale.mmToIU( 0.127 );
+
     auto rule = [&]( DRC_CONSTRAINT_T aType, const BOARD_ITEM* aOther, PCB_LAYER_ID aLayer )
     {
         probe.SetLayer( aLayer );
@@ -447,7 +481,38 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
         }
         else if( aItem->Type() == PCB_SHAPE_T && aItem->IsOnCopperLayer() )
         {
-            obstacle( aItem );
+            FOOTPRINT* fp = aItem->GetParentFootprint();
+
+            if( !fp || !fp->IsNetTie() )
+            {
+                obstacle( aItem );
+                return;
+            }
+
+            // A net tie's drawing (a printed antenna) is joined to its pads: a track of this net
+            // may cross it where it leaves such a pad, and nowhere else
+            for( size_t l = 0; l < m_layers.size(); ++l )
+            {
+                if( !aItem->IsOnLayer( m_layers[l] ) )
+                    continue;
+
+                int  clr = rule( CLEARANCE_CONSTRAINT, aItem, m_layers[l] );
+                int  error = bds.m_MaxError;
+                auto shape = std::make_shared<SHAPE_POLY_SET>();
+                aItem->TransformShapeToPolygon( *shape, m_layers[l], 0, error, ERROR_OUTSIDE );
+
+                for( PAD* p : fp->Pads() )
+                {
+                    if( p->GetNetCode() != code || !p->IsOnLayer( m_layers[l] ) )
+                        continue;
+
+                    SHAPE_POLY_SET room;
+                    p->TransformShapeToPolygon( room, m_layers[l], clr + m_width, error, ERROR_OUTSIDE );
+                    shape->BooleanSubtract( room );
+                }
+
+                add( shape, int( l ), clr, clr, false, false, true );
+            }
         }
     };
 
@@ -748,7 +813,27 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
 
     for( const PLANE_AREA& a : m_planeAreas )
     {
-        if( a.area->BBox().Intersects( aWindow ) )
+        if( a.area->Type() == SH_RECT && static_cast<const SHAPE_RECT&>( *a.area ).GetRadius() == 0
+            && a.area->BBox().Intersects( aWindow ) )
+        {
+            // The cells whose centres are in the rectangle, set a row at a time
+            BOX2I r = a.area->BBox();
+            auto  ceilDiv = []( int64_t n ) { return n >= 0 ? ( n + CELL - 1 ) / CELL : -( -n / CELL ); };
+            auto  floorDiv = []( int64_t n ) { return n >= 0 ? n / CELL : -( ( -n + CELL - 1 ) / CELL ); };
+            int   x0 = int( std::max<int64_t>( 0, ceilDiv( int64_t( r.GetLeft() ) - map.origin.x ) ) );
+            int   x1 = int( std::min<int64_t>( map.w - 1, floorDiv( int64_t( r.GetRight() ) - map.origin.x ) ) );
+            int   y0 = int( std::max<int64_t>( 0, ceilDiv( int64_t( r.GetTop() ) - map.origin.y ) ) );
+            int   y1 = int( std::min<int64_t>( map.h - 1, floorDiv( int64_t( r.GetBottom() ) - map.origin.y ) ) );
+
+            for( int y = y0; y <= y1; ++y )
+            {
+                uint8_t* row = &map.planeLevel[a.layer][size_t( y ) * map.w];
+
+                for( int x = x0; x <= x1; ++x )
+                    row[x] = std::max( row[x], a.level );
+            }
+        }
+        else if( a.area->BBox().Intersects( aWindow ) )
         {
             map.ForCells( *a.area, 1,
                           [&]( int aCell, int )
@@ -1221,7 +1306,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                 }
 
                 float crowd = map.via[cell] == 2 ? VIA_ROOM_COST : 0;
-                relax( int( l2 * plane + cell ), node, cost[node] + VIA_COST + rip + crowd, -1 );
+                relax( int( l2 * plane + cell ), node, cost[node] + VIA_COST * m_viaScale + rip + crowd, -1 );
             }
         }
     }

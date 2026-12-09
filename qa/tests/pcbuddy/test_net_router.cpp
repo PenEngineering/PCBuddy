@@ -23,6 +23,7 @@
 #include <pcbuddy/agent/tool_progress.h>
 #include <pcbuddy/pcb/board_router.h>
 #include <pcbuddy/pcb/net_roles.h>
+#include <pcbuddy/pcb/zone_tools.h>
 #include <widgets/progress_reporter_base.h>
 #include <connectivity/connectivity_data.h>
 
@@ -30,6 +31,7 @@
 #include <geometry/shape_rect.h>
 #include <pcb_shape.h>
 #include <project/net_settings.h>
+#include <zone_filler.h>
 
 
 namespace
@@ -220,6 +222,56 @@ BOOST_AUTO_TEST_CASE( RoutesAroundACrystal )
 }
 
 
+BOOST_AUTO_TEST_CASE( PassesCloseToATurnedPad )
+{
+    blank();
+    NETINFO_ITEM* signal = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R90" ), signal, OX, OY );
+    pad( wxS( "R91" ), signal, OX + 10, OY );
+
+    // Another net's square pad turned 45 degrees, its corner 0.5 mm off the straight line
+    pad( wxS( "R92" ), newNet( wxS( "TEST_B" ) ), OX + 5, OY - 1.207 );
+    PAD* turned = m_board->FindFootprintByReference( wxS( "R92" ) )->Pads().front();
+    turned->SetShape( F_Cu, PAD_SHAPE::RECTANGLE );
+    turned->SetSize( F_Cu, VECTOR2I( mm( 1 ), mm( 1 ) ) );
+    turned->SetOrientation( ANGLE_45 );
+    m_board->BuildConnectivity();
+
+    BOOST_REQUIRE( call( "route_net", { { "net", "TEST_N" } } )["completed"].get<bool>() );
+    BOOST_CHECK_LT( netLength( wxS( "TEST_N" ) ), 10.05 );
+}
+
+
+BOOST_AUTO_TEST_CASE( FeedsAnAntennaDrawnOverItsOwnNetTiePad )
+{
+    // AE1's copper drawing covers its feed pad, as a printed antenna does in a net-tie footprint
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    pad( wxS( "AE1" ), a, 0, 0 );
+    pad( wxS( "R1" ), a, 0, -6 );
+
+    FOOTPRINT* antenna = m_board->FindFootprintByReference( wxS( "AE1" ) );
+    antenna->AddNetTiePadGroup( antenna->Pads().front()->GetNumber() );
+
+    PCB_SHAPE* copper = new PCB_SHAPE( antenna, SHAPE_T::RECTANGLE );
+    antenna->Pads().front()->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 0.5 ), mm( 0.5 ) ) );
+    BOX2I feed = antenna->Pads().front()->GetBoundingBox();
+    copper->SetStart( VECTOR2I( mm( -1 ), feed.GetTop() ) );
+    copper->SetEnd( VECTOR2I( mm( 1 ), mm( 4 ) ) );
+    copper->SetFilled( true );
+    copper->SetLayer( F_Cu );
+    antenna->Add( copper );
+    m_board->BuildConnectivity();
+
+    nlohmann::json result = call( "route_net", { { "net", "TEST_A" } } );
+
+    BOOST_TEST_MESSAGE( result.dump() );
+    BOOST_CHECK( connected( wxS( "TEST_A" ) ) );
+    // Over the drawing only where it leaves the pad: nothing runs down the antenna
+    BOOST_CHECK( !tracksEnter( wxS( "TEST_A" ), BOX2I( VECTOR2I( mm( -1 ), mm( 1.5 ) ), VECTOR2I( mm( 2 ), mm( 2.5 ) ) ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( ChangesLayerWhenBlocked )
 {
     wall( { F_Cu }, 30 ); // longer than the search reaches round it
@@ -383,6 +435,38 @@ BOOST_AUTO_TEST_CASE( RouteBoardRipsUpBlockingCopper )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardKeepsOrdinaryLongRunsOffTheDiagonal )
+{
+    // Pads on opposite corners of a square: an ordinary net goes along the sides with 45 degree
+    // corners, a crystal's net straight across
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* x = newNet( wxS( "XTAL_IN" ) );
+    pad( wxS( "R1" ), a, 0, 0 );
+    pad( wxS( "R2" ), a, 10, 10 );
+    pad( wxS( "R3" ), x, 20, 0 );
+    pad( wxS( "R4" ), x, 30, 10 );
+
+    nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+
+    std::map<wxString, double> slant; // the longest 45 degree segment of each net
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        VECTOR2I d = t->GetEnd() - t->GetStart();
+
+        if( std::abs( std::abs( d.x ) - std::abs( d.y ) ) < mm( 0.05 ) )
+            slant[t->GetNetname()] = std::max( slant[t->GetNetname()], double( t->GetLength() ) );
+    }
+
+    BOOST_CHECK_LE( slant[wxS( "TEST_A" )], mm( 4 ) );
+    BOOST_CHECK_GT( slant[wxS( "XTAL_IN" )], mm( 10 ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardLeavesPouredNetsToTheirZone )
 {
     // TEST_G has an unfilled zone: its pour, not tracks, connects its pads; each pad only gets a
@@ -422,6 +506,121 @@ BOOST_AUTO_TEST_CASE( RouteBoardLeavesPouredNetsToTheirZone )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardIgnoresTheSavedFillOfALocalPour )
+{
+    // A local pour's saved fill joins R1 and R2, but the wall across it is newer than that fill:
+    // starting over must route TEST_A rather than trust a connection the next fill will cut
+    auto p = []( double aX, double aY ) { return VECTOR2I( mm( aX ), mm( aY ) ); };
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    newNet( wxS( "TEST_B" ) );
+    pad( wxS( "R1" ), a, 0, 0 );
+    pad( wxS( "R2" ), a, 10, 0 );
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( p( -20, -20 ) );
+    edge->SetEnd( p( 80, 20 ) );
+    m_board->Add( edge );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayer( F_Cu );
+    zone->SetNet( a );
+
+    for( VECTOR2I corner : { p( -10, -5 ), p( 20, -5 ), p( 20, 5 ), p( -10, 5 ) } )
+        zone->AppendCorner( corner, -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    std::vector<ZONE*> zones = { zone };
+    ZONE_FILLER( m_board.get(), nullptr ).Fill( zones, false, nullptr );
+
+    PCB_TRACK* wall = new PCB_TRACK( m_board.get() );
+    wall->SetLayer( F_Cu );
+    wall->SetNet( m_board->FindNet( wxS( "TEST_B" ) ) );
+    wall->SetWidth( mm( 0.5 ) );
+    wall->SetStart( p( 5, -5 ) );
+    wall->SetEnd( p( 5, 5 ) );
+    wall->SetLocked( true );
+    m_board->Add( wall );
+    m_board->BuildConnectivity();
+
+    call( "route_board", { { "mode", "from_scratch" }, { "time_s", 2 } } );
+
+    BOOST_CHECK( std::any_of( m_board->Tracks().begin(), m_board->Tracks().end(),
+                              []( PCB_TRACK* t ) { return t->GetNetname() == wxS( "TEST_A" ); } ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardRoutesAHemmedInPlanePadToAFartherVia )
+{
+    // No via may sit within 2.5 mm of R1, past the reach of a straight stub
+    blank();
+    NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
+    pad( wxS( "R1" ), g, 0, 0 );
+
+    auto area = [&]( double aHalf )
+    {
+        ZONE* zone = new ZONE( m_board.get() );
+        zone->SetLayer( B_Cu );
+
+        for( auto [x, y] : { std::pair{ -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } } )
+            zone->AppendCorner( VECTOR2I( mm( x * aHalf ), mm( y * aHalf ) ), -1 );
+
+        m_board->Add( zone );
+        return zone;
+    };
+
+    area( 8 )->SetNet( g );
+
+    ZONE* keepout = area( 2.5 );
+    keepout->SetIsRuleArea( true );
+    keepout->SetDoNotAllowVias( true );
+    m_board->BuildConnectivity();
+
+    nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 2 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK( !report.contains( "unreached_plane_pads" ) || report["unreached_plane_pads"].empty() );
+    BOOST_CHECK_EQUAL( report["stitch_vias"], 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardMovesSignalsToGiveAPlanePadItsVia )
+{
+    // Two signals run straight past R1, too close together for a via anywhere between them
+    blank();
+    NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* c = newNet( wxS( "TEST_B" ) );
+    pad( wxS( "R1" ), g, 0, 0 );
+    m_board->FindFootprintByReference( wxS( "R1" ) )->Pads().front()->SetSize( PADSTACK::ALL_LAYERS,
+                                                                               { mm( 0.5 ), mm( 0.5 ) } );
+    m_board->GetDesignSettings().m_NetSettings->GetDefaultNetclass()->SetViaDiameter( mm( 0.9 ) );
+    pad( wxS( "R2" ), a, -20, 0.6 );
+    pad( wxS( "R3" ), a, 20, 0.6 );
+    pad( wxS( "R4" ), c, -20, -0.6 );
+    pad( wxS( "R5" ), c, 20, -0.6 );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { F_Cu, B_Cu } ) ); // poured on R1's side too: no via before the signals
+    zone->SetNet( g );
+
+    for( auto [x, y] : { std::pair{ -24, -6 }, { 24, -6 }, { 24, 6 }, { -24, 6 } } )
+        zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+    BOOST_CHECK( !report.contains( "unreached_plane_pads" ) || report["unreached_plane_pads"].empty() );
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardLeavesGroundForAPourNotYetAdded )
 {
     blank();
@@ -436,6 +635,50 @@ BOOST_AUTO_TEST_CASE( RouteBoardLeavesGroundForAPourNotYetAdded )
 
     for( PCB_TRACK* t : m_board->Tracks() )
         BOOST_CHECK_LT( t->GetLength(), mm( 2 ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( RefillStitchesACutOffPieceOfPour )
+{
+    // A TEST_A track splits the front pour; R4's piece reaches the rest only through a via to the back
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* g = newNet( wxS( "TEST_GND" ) );
+    pad( wxS( "R3" ), g, 0, 5 );
+    pad( wxS( "R4" ), g, 10, 5 );
+    pad( wxS( "R1" ), a, 5, -8 );
+    pad( wxS( "R2" ), a, 5, 18 );
+    draw( wxS( "TEST_A" ), { VECTOR2I( mm( 5 ), mm( -8 ) ), VECTOR2I( mm( 5 ), mm( 18 ) ) }, 0.25 );
+
+    PCB_VIA* via = new PCB_VIA( m_board.get() );
+    via->SetPosition( VECTOR2I( mm( 0 ), mm( 8 ) ) );
+    via->SetWidth( PADSTACK::ALL_LAYERS, mm( 0.6 ) );
+    via->SetDrill( mm( 0.3 ) );
+    via->SetNet( g );
+    m_board->Add( via );
+
+    nlohmann::json corners = nlohmann::json::array();
+
+    for( auto [x, y] : { std::pair( -4, -5 ), std::pair( 14, -5 ), std::pair( 14, 15 ), std::pair( -4, 15 ) } )
+        corners.push_back( { { "x_mm", x }, { "y_mm", y } } );
+
+    m_board->BuildConnectivity();
+
+    PCB_EDIT_SESSION edit;
+    edit.board = m_board.get();
+    edit.commit = m_session.commit;
+    edit.push = m_session.push;
+    RegisterZoneTools( m_tools, edit );
+
+    call( "add_zone", { { "net", "TEST_GND" }, { "layers", { "F.Cu", "B.Cu" } }, { "points", corners } } );
+
+    nlohmann::json report = call( "refill_zones", nlohmann::json::object() );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_REQUIRE_EQUAL( report["cut_off"].size(), 1 );
+    BOOST_CHECK_EQUAL( report["cut_off"][0]["pads"], nlohmann::json::array( { "R4.1" } ) );
+    BOOST_CHECK( report["cut_off"][0].contains( "stitched_at" ) );
+    BOOST_CHECK( connected( wxS( "TEST_GND" ) ) );
 }
 
 
@@ -759,6 +1002,37 @@ BOOST_AUTO_TEST_CASE( TracksNarrowNearSmallPads )
     }
 
     BOOST_CHECK_EQUAL( widest, mm( 0.5 ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( NarrowsToAFloorOnABoardWithNoMinimumWidth )
+{
+    // TEST_N's 0.5 mm track only fits between TEST_B's two tracks if narrowed
+    m_board->GetDesignSettings().m_TrackMinWidth = 0;
+    m_board->GetDesignSettings().m_DRCEngine->InitEngine( wxFileName() );
+    m_board->GetDesignSettings().m_NetSettings->GetDefaultNetclass()->SetTrackWidth( mm( 0.5 ) );
+    NETINFO_ITEM* n = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R98" ), n, OX, OY );
+    pad( wxS( "R99" ), n, OX + 5, OY );
+    newNet( wxS( "TEST_B" ) );
+
+    for( PCB_LAYER_ID layer : { F_Cu, B_Cu } )
+    {
+        draw( wxS( "TEST_B" ),
+              { { mm( OX + 0.8 ), mm( OY - 0.45 ) }, { mm( OX - 0.8 ), mm( OY - 0.45 ) },
+                { mm( OX - 0.8 ), mm( OY + 0.45 ) }, { mm( OX + 0.8 ), mm( OY + 0.45 ) } },
+              0.25, false, layer );
+    }
+
+    nlohmann::json report = call( "route_net", { { "net", "TEST_N" } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->GetNetname() == wxS( "TEST_N" ) )
+            BOOST_CHECK_GE( t->GetWidth(), mm( 0.127 ) );
+    }
 }
 
 

@@ -35,11 +35,14 @@
 #include <pad.h>
 #include <pcb_track.h>
 #include <settings/settings_manager.h>
+#include <zone.h>
 #include <tool/tool_manager.h>
 
 #include <pcbuddy/agent/tool_registry.h>
 #include <pcbuddy/pcb/diff_pair_router.h>
+#include <pcbuddy/pcb/net_roles.h>
 #include <pcbuddy/pcb/pcb_tools.h>
+#include <pcbuddy/pcb/placement_tools.h>
 #include <pcbuddy/pcb/routing_tools.h>
 #include <pcbuddy/pcb/rules/register_first_set.h>
 #include <pcbuddy/pcb/view_tools.h>
@@ -124,6 +127,111 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
                     { { "from", pair.BeforeFirst( '>' ).ToStdString() }, { "to", pair.AfterFirst( '>' ).ToStdString() } } );
             BOOST_TEST_MESSAGE( "PAIR " << dp.dump() );
         }
+    }
+
+    // PCBUDDY_LAB_PLACE: park every decoupling cap off the board and let place_decoupling put it back
+    if( std::getenv( "PCBUDDY_LAB_PLACE" ) )
+    {
+        PCB_EDIT_SESSION placeSession;
+        placeSession.board = board.get();
+        placeSession.commit = session.commit;
+        placeSession.push = session.push;
+        TOOL_REGISTRY placeTools;
+        RegisterPlacementTools( placeTools, placeSession );
+
+        for( PCB_TRACK* t : std::vector<PCB_TRACK*>( board->Tracks().begin(), board->Tracks().end() ) )
+        {
+            board->Remove( t );
+            delete t;
+        }
+
+        // Each cap's distance from the nearest IC pin on its supply net
+        auto distances = [&]()
+        {
+            std::map<wxString, double> out;
+
+            for( FOOTPRINT* cap : board->Footprints() )
+            {
+                if( !IsDecouplingCap( *cap ) )
+                    continue;
+
+                double best = 1e9;
+
+                for( PAD* own : cap->Pads() )
+                {
+                    for( FOOTPRINT* ic : board->Footprints() )
+                    {
+                        for( PAD* pin : ic->Pads() )
+                        {
+                            if( ic->GetReference().StartsWith( wxS( "U" ) ) && pin->GetNetCode() == own->GetNetCode()
+                                && NetRole( *board, *own->GetNet() ) == NET_ROLE::POWER )
+                            {
+                                best = std::min( best, ( pin->GetPosition() - own->GetPosition() ).EuclideanNorm()
+                                                               / pcbIUScale.IU_PER_MM );
+                            }
+                        }
+                    }
+                }
+
+                out[cap->GetReference()] = best;
+            }
+
+            return out;
+        };
+
+        std::map<wxString, double> human = distances();
+        BOX2I                      all = board->GetBoundingBox();
+        int                        n = 0;
+        std::map<FOOTPRINT*, VECTOR2I> home;
+
+        for( FOOTPRINT* cap : board->Footprints() )
+        {
+            if( IsDecouplingCap( *cap ) )
+            {
+                home[cap] = cap->GetPosition();
+                cap->SetPosition( VECTOR2I( all.GetRight() + pcbIUScale.mmToIU( 20 ),
+                                            all.GetTop() + pcbIUScale.mmToIU( 4 ) * n++ ) );
+            }
+        }
+
+        board->BuildConnectivity();
+
+        for( FOOTPRINT* ic : board->Footprints() )
+        {
+            if( !ic->GetReference().StartsWith( wxS( "U" ) ) )
+                continue;
+
+            try
+            {
+                nlohmann::json r = placeTools.Find( "place_decoupling" )
+                                           ->run( { { "ic_ref", ic->GetReference().ToStdString() } } );
+                BOOST_TEST_MESSAGE( "PLACE " << ic->GetReference() << " " << r.dump() );
+            }
+            catch( const std::exception& e )
+            {
+                BOOST_TEST_MESSAGE( "PLACE " << ic->GetReference() << " " << e.what() );
+            }
+        }
+
+        for( const auto& [ref, mm] : distances() )
+            BOOST_TEST_MESSAGE( "CAP " << ref << " human " << human[ref] << " ours " << mm );
+
+        // Caps no chip took go back where the human had them, so routing compares like with like
+        for( const auto& [cap, at] : home )
+        {
+            if( cap->GetPosition().x > all.GetRight() )
+                cap->SetPosition( at );
+        }
+
+        board->BuildConnectivity();
+    }
+
+    if( std::getenv( "PCBUDDY_LAB_UNFILL" ) )
+    {
+        for( ZONE* z : board->Zones() )
+            z->UnFill();
+
+        board->BuildConnectivity();
     }
 
     nlohmann::json report = tools.Find( "route_board" )->run( args );

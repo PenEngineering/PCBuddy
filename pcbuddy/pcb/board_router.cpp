@@ -59,6 +59,10 @@ namespace
 {
 
 constexpr int    MAX_ROUNDS = 30;     ///< negotiated congestion rounds
+constexpr double IMPROVE_SHARE = 0.3; ///< of time_s, kept from the rounds for rerouting routed nets
+constexpr float  IMPROVE_VIA_SCALE = 3; ///< a via costs this many times as much while rerouting to improve
+constexpr int    LONG_SLANT = 4000000; ///< a longer 45 degree run cuts off the channels beside it (nm)
+constexpr int    CHAMFER = 500000;     ///< each side of the 45 degree cut at a squared corner (nm)
 constexpr int    MAX_PASSES = 6;      ///< whole-board passes, each with the troubled nets earlier
 constexpr size_t MAX_LISTED = 10;     ///< unrouted connections named in the report
 constexpr size_t MAX_VICTIMS = 3;     ///< nets one rip-up path may displace
@@ -68,6 +72,7 @@ constexpr int    LOOSE_REACH = 4000000;  ///< any other plane pad has a via this
 constexpr int    COPY_SLACK = 50000;   ///< a segment whose ends lie this near another's is a copy (nm)
 constexpr int    STUB_MAX = 2000000;     ///< a plane pad's via stub is at most this long
 constexpr int    STUB_STEP = 50000;      ///< spots tried for a via, this far apart
+constexpr int    MAX_JOINS = 12;         ///< via spots a hemmed-in pad tries to route to
 constexpr int    ISLAND_SLACK = 50000;   ///< beyond the thermal gap, copper still counts as on a patch
 constexpr int    MIN_SPOKES = 2;         ///< KiCad's default minimum; fewer and DRC calls a thermal starved
 constexpr int    CAP_REACH = 5000000;    ///< a supply pin's decoupling cap is at most this far (nm)
@@ -278,6 +283,25 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
         return std::vector<std::vector<VECTOR2I>>{ { aA, aA + diag, aB }, { aA, aB - diag, aB } };
     };
 
+    // The two ways from aA to aB along the axes, the corner cut at 45 degrees
+    auto squared = []( VECTOR2I aA, VECTOR2I aB )
+    {
+        std::vector<std::vector<VECTOR2I>> paths;
+
+        for( VECTOR2I k : { VECTOR2I( aB.x, aA.y ), VECTOR2I( aA.x, aB.y ) } )
+        {
+            auto cut = [&]( VECTOR2I aEnd )
+            {
+                return k + VECTOR2I( std::clamp( aEnd.x - k.x, -CHAMFER, CHAMFER ),
+                                     std::clamp( aEnd.y - k.y, -CHAMFER, CHAMFER ) );
+            };
+
+            paths.push_back( { aA, cut( aA ), cut( aB ), aB } );
+        }
+
+        return paths;
+    };
+
     // Under a crystal only its own nets and ground may run, and another net's thermal pad needs
     // room round it for the spokes: clearance alone allows both
     auto keepsOut = [&]( const SEG& seg, const PCB_TRACK& aLike, PCB_LAYER_ID aLayer )
@@ -354,23 +378,24 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
 
     std::set<BOARD_ITEM*> gone;
 
-    // Replaces aOld by one of the doglegs if it is clear and better
+    // Replaces aOld by one of the doglegs if it is clear and better; with aSquare, by one of the
+    // squared paths if it is clear
     auto tryPath = [&]( const std::vector<PCB_TRACK*>& aOld, const std::vector<PCB_TRACK*>& aVias,
-                        VECTOR2I aA, VECTOR2I aB, PCB_LAYER_ID aLayer )
+                        VECTOR2I aA, VECTOR2I aB, PCB_LAYER_ID aLayer, bool aSquare = false )
     {
         double was = 0;
 
         for( PCB_TRACK* t : aOld )
             was += t->GetLength();
 
-        for( const std::vector<VECTOR2I>& pts : doglegs( aA, aB ) )
+        for( const std::vector<VECTOR2I>& pts : aSquare ? squared( aA, aB ) : doglegs( aA, aB ) )
         {
             double now = 0;
 
             for( size_t i = 1; i < pts.size(); ++i )
                 now += ( pts[i] - pts[i - 1] ).EuclideanNorm();
 
-            if( aVias.empty() && !( now < was - 10000 || ( now < was + 1000 && pts.size() - 1 < aOld.size() ) ) )
+            if( !aSquare && aVias.empty() && !( now < was - 10000 || ( now < was + 1000 && pts.size() - 1 < aOld.size() ) ) )
                 continue;
 
             if( !aVias.empty() && now > was + 100000 )
@@ -577,6 +602,28 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
 
             again |= changed;
         }
+    }
+
+    // A long 45 degree run goes along the axes instead where there is room; crystal, RF and timed
+    // nets stay direct
+    for( PCB_TRACK* t : std::vector<PCB_TRACK*>( b.Tracks().begin(), b.Tracks().end() ) )
+    {
+        if( aEdits.expired() )
+            break;
+
+        if( gone.count( t ) || !eligible( t ) || t->GetLength() <= LONG_SLANT )
+            continue;
+
+        VECTOR2I                d = t->GetEnd() - t->GetStart();
+        std::optional<NET_ROLE> role = NetRole( b, *t->GetNet() );
+
+        if( std::abs( std::abs( d.x ) - std::abs( d.y ) ) > 10000 || role == NET_ROLE::CLOCK
+            || role == NET_ROLE::RF || role == NET_ROLE::USB || role == NET_ROLE::SDIO || role == NET_ROLE::QSPI )
+        {
+            continue;
+        }
+
+        tryPath( { t }, {}, t->GetStart(), t->GetEnd(), t->GetLayer(), true );
     }
 
     b.BuildConnectivity();
@@ -867,6 +914,19 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             if( !t->IsLocked() && t->GetNetCode() > 0 && !kept( t->GetNet() ) )
                 scratch.Take( t );
         }
+
+        // A big local pour's saved fill dates from the old tracks: the pads it seems to join may be cut
+        // apart by the new ones, so they are routed as if the pour were not there. Small pours keep
+        // theirs: unfilling those cost AkiraConsole 3 more open connections
+        for( ZONE* zone : b.Zones() )
+        {
+            BOX2I box = zone->GetBoundingBox();
+
+            if( IsLocalPour( b, *zone ) && double( box.GetWidth() ) * box.GetHeight() > 250.0 * pcbIUScale.IU_PER_MM * pcbIUScale.IU_PER_MM )
+                zone->UnFill();
+        }
+
+        b.BuildConnectivity();
     }
 
     b.GetConnectivity()->RecalculateRatsnest();
@@ -1147,15 +1207,18 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     // its centre. aSide 1 keeps it off the side facing the rest of its part, where the part's other
     // pads are fed from; -1 keeps it on that side, under an IC's body; 0 takes either. With aStub a short straight track joins it to the pad; without, the pour
     // does, so the via must sit on aIsland, the pad's patch of pour, when that is known
-    auto stitch = [&]( PAD* aPad, int aSide, bool aStub, const ISLAND& aIsland )
+    // With aJoin the via may sit up to aMax off and aJoin routes the pad to it, saying whether it could
+    auto stitch = [&]( PAD* aPad, int aSide, bool aStub, const ISLAND& aIsland, int aMax = STUB_MAX,
+                       const std::function<bool( PCB_TRACK& )>& aJoin = {} )
     {
+        int joins = 0;
         VECTOR2I away = aPad->GetPosition() - aPad->GetParentFootprint()->GetBoundingBox( false ).GetCenter();
 
         int      minWidth = b.GetDesignSettings().m_TrackMinWidth;
         double   widthMm = pcbIUScale.IUTomm( std::max( minWidth, StubWidth( *aPad ) ) );
         VECTOR2I size = aPad->GetSize( aPad->GetPrincipalLayer() );
 
-        for( int dist = 0; dist <= STUB_MAX; dist += STUB_STEP )
+        for( int dist = 0; dist <= aMax && joins < MAX_JOINS; dist += aJoin ? 10 * STUB_STEP : STUB_STEP )
         {
             for( int d = 0; d < 8; ++d )
             {
@@ -1178,8 +1241,12 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
                 int lane = viaR + b.GetDesignSettings().m_MinClearance + minWidth / 2;
 
-                if( std::any_of( lanes.begin(), lanes.end(), [&]( const SEG& l ) { return l.Distance( at ) < lane; } ) )
+                // Routed to once the signals are down, a via need not keep off their ratsnest lines
+                if( !aJoin
+                    && std::any_of( lanes.begin(), lanes.end(), [&]( const SEG& l ) { return l.Distance( at ) < lane; } ) )
+                {
                     continue;
+                }
 
                 if( !aStub && aIsland && !onIsland( static_cast<PCB_TRACK*>( via.items.front().get() ), aIsland ) )
                     continue;
@@ -1232,7 +1299,19 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 for( auto& item : stub.items )
                     scratch.Add( std::move( item ) );
 
+                PCB_TRACK* placed = static_cast<PCB_TRACK*>( via.items.front().get() );
                 scratch.Add( std::move( via.items.front() ) );
+
+                if( aJoin && !aJoin( *placed ) )
+                {
+                    scratch.Take( placed );
+
+                    if( ++joins == MAX_JOINS )
+                        return false;
+
+                    continue;
+                }
+
                 stitched++;
                 return true;
             }
@@ -1322,6 +1401,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     size_t                                               shoved = 0;
     std::map<int, std::map<std::string, std::string>>    failures; ///< net -> "from -> to" -> reason
 
+    float viaScale = 1; ///< what a via costs, against the usual: raised while improving
+
     auto routeNet = [&]( NETINFO_ITEM* aNet, bool aRipUp, std::set<NETINFO_ITEM*>& aRipped )
     {
         int code = aNet->GetNetCode();
@@ -1355,6 +1436,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 }
 
                 router = std::make_unique<NET_ROUTER>( b, *aNet, arcs, soft, planeLayers );
+                router->SetViaScale( viaScale );
             }
 
             NET_ROUTE route = router->Route( *from, aFromPos, *to, aToPos, aRipUp ? &congestion : nullptr );
@@ -1808,7 +1890,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         // Negotiated congestion: failed nets push through rippable copper, the nets they displace
         // route again
-        for( int round = 0; round < MAX_ROUNDS && elapsed() < deadline; ++round, ++rounds )
+        // They stop short of the deadline: nets that never get through would otherwise leave the
+        // improvement below no time at all
+        for( int round = 0; round < MAX_ROUNDS && elapsed() < deadline - timeCap * IMPROVE_SHARE; ++round, ++rounds )
         {
             ripped.clear();
             bool progress = false;
@@ -1871,7 +1955,10 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         nets = bestNets;
     }
 
-    // Improvement: reroute each net against the rest, keep it only when its cost drops
+    // Improvement: reroute each net against the rest, keep it only when its cost drops, fewer vias
+    // first: so a via is priced high here and a longer way round is taken to save one
+    viaScale = IMPROVE_VIA_SCALE;
+
     for( bool gain = true; gain && elapsed() < deadline; )
     {
         gain = false;
@@ -1910,6 +1997,130 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
             failures[code] = had;
             b.GetConnectivity()->RecalculateRatsnest();
+        }
+    }
+
+    viaScale = 1;
+
+    auto taken = [&]( PCB_TRACK* t ) { return mode != "complete" || scratch.Created( t ); };
+
+    auto openOf = [&]( const std::map<int, NETINFO_ITEM*>& aNets )
+    {
+        size_t out = 0;
+
+        for( const auto& [code, net] : aNets )
+            out += edgesOf( code ).size();
+
+        return out;
+    };
+
+    // Takes up the nets of aBeside, runs aFirst for net aOwn and routes them again; everything is put
+    // back unless aFirst succeeds and aKeep likes the result
+    auto elbowRoom = [&]( const std::map<int, NETINFO_ITEM*>& aBeside, int aOwn,
+                          const std::function<bool()>& aFirst, const std::function<bool()>& aKeep )
+    {
+        SNAPSHOT                before = snapshot();
+        auto                    had = failures;
+        std::vector<PCB_TRACK*> own = tracksOf( aOwn, false );
+
+        for( const auto& [code, net] : aBeside )
+        {
+            for( PCB_TRACK* t : tracksOf( code, true ) )
+            {
+                if( taken( t ) )
+                    scratch.Take( t );
+            }
+        }
+
+        bool ok = aFirst();
+
+        for( const auto& [code, net] : aBeside )
+        {
+            std::set<NETINFO_ITEM*> none;
+
+            if( ok )
+                routeNet( net, false, none );
+        }
+
+        b.GetConnectivity()->RecalculateRatsnest();
+
+        if( ok && aKeep() )
+            return true;
+
+        for( PCB_TRACK* t : tracksOf( aOwn, false ) )
+        {
+            if( std::find( own.begin(), own.end(), t ) == own.end() )
+                scratch.Take( t );
+        }
+
+        restore( before );
+        failures = had;
+        b.GetConnectivity()->RecalculateRatsnest();
+        return false;
+    };
+
+    // A connection still open: the signals crowding its two ends come up and it is routed first
+    for( NETINFO_ITEM* net : nets )
+    {
+        int code = net->GetNetCode();
+        b.GetConnectivity()->RecalculateRatsnest();
+
+        for( const CN_EDGE& edge : edgesOf( code ) )
+        {
+            if( elapsed() >= deadline + timeCap * IMPROVE_SHARE )
+                break;
+
+            std::map<int, NETINFO_ITEM*> beside;
+
+            for( PCB_TRACK* t : tracksOf( -1, true ) )
+            {
+                SEG seg( t->GetStart(), t->GetEnd() );
+
+                if( t->GetNetCode() != code && taken( t )
+                    && ( seg.Distance( edge.GetSourcePos() ) <= TIGHT_REACH
+                         || seg.Distance( edge.GetTargetPos() ) <= TIGHT_REACH ) )
+                {
+                    beside[t->GetNetCode()] = t->GetNet();
+                }
+            }
+
+            std::map<int, NETINFO_ITEM*> all = beside;
+            all[code] = net;
+            size_t open = openOf( all );
+
+            // Plane stubs and vias laid by this call come up too: the stitching below puts them back
+            std::vector<PCB_TRACK*> stubs;
+
+            for( PCB_TRACK* t : tracksOf( -1, false ) )
+            {
+                SEG seg( t->GetStart(), t->GetEnd() );
+
+                if( scratch.Created( t ) && poured.count( t->GetNetCode() )
+                    && ( seg.Distance( edge.GetSourcePos() ) <= TIGHT_REACH
+                         || seg.Distance( edge.GetTargetPos() ) <= TIGHT_REACH ) )
+                {
+                    stubs.push_back( t );
+                }
+            }
+
+            for( PCB_TRACK* t : stubs )
+                scratch.Take( t );
+
+            if( elbowRoom(
+                        beside, code,
+                        [&]()
+                        {
+                            std::set<NETINFO_ITEM*> none;
+                            routeNet( net, false, none );
+                            return true;
+                        },
+                        [&]() { return openOf( all ) < open; } ) )
+            {
+                break; // its edges are no longer the ones being walked
+            }
+
+            for( PCB_TRACK* t : stubs )
+                scratch.Put( t );
         }
     }
 
@@ -1964,6 +2175,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
     // Each track was shaped round copper that may since have moved: straighten what now has room,
     // for at most a quarter of the routing time again
+    auto tidy = [&]()
     {
         double     end = elapsed() + timeCap / 4;
         TIDY_EDITS edits;
@@ -1977,7 +2189,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         edits.arcCorners = arcs;
 
         TidyTracks( b, edits );
-    }
+    };
+
+    tidy();
 
     // The pour is filled for a moment to see which patch each plane pad sits on; a pad with no via
     // in reach on its patch gets one, as does a patch with no via at all
@@ -2102,6 +2316,42 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
     b.BuildConnectivity();
 
+    // Takes up the signals beside aPad, gives it its via first and routes them again round it; all is
+    // put back unless each of them still gets through
+    bool madeRoom = false;
+    auto makeRoom = [&]( PAD* aPad, const SHAPE& aShape )
+    {
+        std::map<int, NETINFO_ITEM*> beside; // by net code, so the same board routes the same way each run
+
+        for( PCB_TRACK* t : tracksOf( -1, true ) )
+        {
+            if( taken( t ) && t->IsOnLayer( aPad->GetPrincipalLayer() )
+                && aShape.Collide( SEG( t->GetStart(), t->GetEnd() ), TIGHT_REACH ) )
+            {
+                beside[t->GetNetCode()] = t->GetNet();
+            }
+        }
+
+        if( beside.empty() )
+            return false;
+
+        auto had = failures;
+        int  count = stitched;
+        bool ok = elbowRoom(
+                beside, aPad->GetNetCode(), [&]() { return stitch( aPad, 0, true, std::nullopt ); },
+                [&]()
+                {
+                    return std::all_of( beside.begin(), beside.end(),
+                                        [&]( const auto& n ) { return failures[n.first].size() <= had[n.first].size(); } );
+                } );
+
+        if( !ok )
+            stitched = count;
+
+        madeRoom |= ok;
+        return ok;
+    };
+
     // A pad hemmed in by other copper is routed to the nearest via of its net instead
     std::vector<PAD*> done;
 
@@ -2139,29 +2389,41 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         NET_ROUTER router( b, *pad->GetNet(), arcs, {}, planeLayers );
         bool       routed = false;
 
-        for( size_t i = 0; i < std::min<size_t>( near.size(), 3 ) && !routed; ++i )
+        auto join = [&]( PCB_TRACK& aVia )
         {
-            NET_ROUTE route = router.Route( *pad, pad->GetPosition(), *near[i], near[i]->GetPosition() );
+            NET_ROUTE route = router.Route( *pad, pad->GetPosition(), aVia, aVia.GetPosition() );
 
             // A spoke that changes layer is no spoke
             if( route.built.items.empty()
                 || ( spoke && std::any_of( route.built.items.begin(), route.built.items.end(),
                                            []( const auto& item ) { return item->Type() == PCB_VIA_T; } ) ) )
             {
-                continue;
+                return false;
             }
 
             for( auto& item : route.built.items )
                 scratch.Add( std::move( item ) );
 
-            stitched++;
-            routed = true;
+            return true;
+        };
+
+        for( size_t i = 0; i < std::min<size_t>( near.size(), 3 ) && !routed; ++i )
+        {
+            routed = join( *near[i] );
+            stitched += routed;
         }
 
-        // No via of its own in reach: a new one on a stub
-        if( !routed && !( spoke && stitch( pad, 0, true, std::nullopt ) ) )
+        // No via of its own in reach: a new one on a stub, else one farther off, routed to
+        if( !routed && !( spoke && stitch( pad, 0, true, std::nullopt ) )
+            && !stitch( pad, 0, false, std::nullopt, reach, join ) && !makeRoom( pad, *shape ) )
+        {
             unreached.push_back( itemName( pad ) );
+        }
     }
+
+    // The signals routed again to make room have not been straightened yet
+    if( madeRoom )
+        tidy();
 
     // A track that ended in a pour dangles once the fill is redone round the new copper: off it
     // comes. Poured nets were seen to above, and a plane still to be poured joins nothing yet
