@@ -208,6 +208,43 @@ bool blocked( const BOX2I& aBox, const std::vector<BOX2I>& aObstacles )
 }
 
 
+/// The room chip pins on aSide need to get out: each pad's box stretched 1 mm away from its part,
+/// except pads on a net of aFor, which it connects to.
+std::vector<BOX2I> pinExits( BOARD& aBoard, const FOOTPRINT& aFor )
+{
+    std::vector<BOX2I> out;
+    int                len = pcbIUScale.mmToIU( 1.0 );
+
+    for( FOOTPRINT* fp : aBoard.Footprints() )
+    {
+        if( fp->IsFlipped() != aFor.IsFlipped() || fp == &aFor || fp->Pads().size() <= 2 )
+            continue;
+
+        VECTOR2I centre = keepBox( *fp ).Centre();
+
+        for( PAD* pad : fp->Pads() )
+        {
+            BOX2I    box = pad->GetBoundingBox();
+            VECTOR2I d = pad->GetPosition() - centre;
+            bool     ownNet = std::any_of( aFor.Pads().begin(), aFor.Pads().end(),
+                                           [&]( PAD* p ) { return p->GetNetCode() == pad->GetNetCode(); } );
+
+            // A pad over the middle of its part has no side to leave by
+            if( ownNet || box.Contains( centre ) )
+                continue;
+
+            BOX2I moved = box;
+            moved.Move( std::abs( d.x ) > std::abs( d.y ) ? VECTOR2I( d.x > 0 ? len : -len, 0 )
+                                                          : VECTOR2I( 0, d.y > 0 ? len : -len ) );
+            box.Merge( moved );
+            out.push_back( box );
+        }
+    }
+
+    return out;
+}
+
+
 /// Two footprints on the same side whose keep-outs share area.
 bool keepoutsOverlap( const FOOTPRINT& aA, const FOOTPRINT& aB )
 {
@@ -364,6 +401,36 @@ json placeDecoupling( PCB_EDIT_SESSION& aS, const json& aArgs )
     std::vector<PAIR> pairs;
     json              skipped = json::array();
 
+    // A cap outside the outline has not been placed yet, so where it lies says nothing about its chip
+    SHAPE_POLY_SET outline;
+    bool           hasOutline = b.GetBoardPolygonOutlines( outline, false ) && outline.OutlineCount() > 0;
+    auto           parked = [&]( FOOTPRINT* aCap ) { return hasOutline && !outline.Collide( aCap->GetPosition() ); };
+
+    auto covered = [&]( PAD* aPin )
+    {
+        for( FOOTPRINT* cap : b.Footprints() )
+        {
+            PAD* pad = IsDecouplingCap( *cap ) && !parked( cap ) ? padOnNet( *cap, aPin->GetNetCode() ) : nullptr;
+
+            if( pad && dist( pad->GetPosition(), aPin->GetPosition() ) <= maxDist )
+                return true;
+        }
+
+        return false;
+    };
+
+    // No other part with more than two pads is on the rail, so no later call will want its spare caps
+    auto onlyChip = [&]( PAD* aPin )
+    {
+        for( FOOTPRINT* fp : b.Footprints() )
+        {
+            if( fp != &ic && fp->Pads().size() > 2 && padOnNet( *fp, aPin->GetNetCode() ) )
+                return false;
+        }
+
+        return true;
+    };
+
     for( FOOTPRINT* cap : b.Footprints() )
     {
         if( cap == &ic || !IsDecouplingCap( *cap ) || ( !wanted.empty() && !wanted.count( cap ) ) )
@@ -373,8 +440,8 @@ json placeDecoupling( PCB_EDIT_SESSION& aS, const json& aArgs )
         {
             PAD* capPad = padOnNet( *cap, pin->GetNetCode() );
 
-            // Without an explicit list, a cap belongs to the IC whose pin on that net is nearest
-            if( capPad && ( !wanted.empty() || nearestIcPin( b, *capPad )->GetParentFootprint() == &ic ) )
+            // Without an explicit list, a placed cap belongs to the IC whose pin on that net is nearest
+            if( capPad && ( !wanted.empty() || parked( cap ) || nearestIcPin( b, *capPad )->GetParentFootprint() == &ic ) )
                 pairs.push_back( { cap, pin, dist( capPad->GetPosition(), pin->GetPosition() ) } );
         }
     }
@@ -399,6 +466,10 @@ json placeDecoupling( PCB_EDIT_SESSION& aS, const json& aArgs )
             if( assigned.count( p.cap ) || ( pass == 0 && taken.count( p.pin ) ) )
                 continue;
 
+            // A parked cap only fills a pin that has none: the next chip on the rail may need it
+            if( wanted.empty() && parked( p.cap ) && ( pass == 0 ? covered( p.pin ) : !onlyChip( p.pin ) ) )
+                continue;
+
             assigned[p.cap] = p.pin;
             taken.insert( p.pin );
             order.push_back( p.cap );
@@ -414,7 +485,9 @@ json placeDecoupling( PCB_EDIT_SESSION& aS, const json& aArgs )
                                  < dist( padOnNet( *c, pc->GetNetCode() )->GetPosition(), pc->GetPosition() );
                       } );
 
-    std::vector<VECTOR2I> offsets = searchOffsets( maxDist );
+    // A parked cap left off the board is worse than one a little far: it may take up to twice the distance
+    std::vector<VECTOR2I> near = searchOffsets( maxDist );
+    std::vector<VECTOR2I> wide = searchOffsets( 2 * maxDist );
     const EDA_ANGLE       turns[] = { ANGLE_0, ANGLE_90, ANGLE_180, ANGLE_270 };
     json                  moved = json::array();
     json                  already = json::array();
@@ -445,20 +518,27 @@ json placeDecoupling( PCB_EDIT_SESSION& aS, const json& aArgs )
         VECTOR2I           padOffset = capPad->GetPosition() - from;
         std::optional<std::pair<VECTOR2I, EDA_ANGLE>> spot;
 
-        for( const VECTOR2I& v : offsets )
+        std::vector<BOX2I> exits = pinExits( b, *cap );
+
+        // First a spot that leaves the pins a way out, else any clear one
+        for( bool keepExits : { true, false } )
         {
-            for( const EDA_ANGLE& turn : turns )
+            for( const VECTOR2I& v : parked( cap ) ? wide : near )
             {
-                VECTOR2I off = padOffset;
-                RotatePoint( off, turn );
-
-                VECTOR2I to = pin->GetPosition() + v - off;
-
-                if( !blocked( boxAfter( capBox, from, to, turn ), blocks ) )
+                for( const EDA_ANGLE& turn : turns )
                 {
-                    spot = std::make_pair( to, turn );
-                    break;
+                    VECTOR2I off = padOffset;
+                    RotatePoint( off, turn );
+
+                    VECTOR2I to = pin->GetPosition() + v - off;
+                    BOX2I    box = boxAfter( capBox, from, to, turn );
+
+                    if( !spot && !blocked( box, blocks ) && !( keepExits && blocked( box, exits ) ) )
+                        spot = std::make_pair( to, turn );
                 }
+
+                if( spot )
+                    break;
             }
 
             if( spot )

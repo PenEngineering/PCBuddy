@@ -46,3 +46,8 @@
   - exception: keep fill clear of controlled-impedance traces by the gap the impedance calculation assumes.
   - source: Ott, EMC Engineering (2009) sec 16.3.6
   - check: copper check finds no fill island without a ground connection
+- **id** route-straight-channels: On a long run between far corners, prefer going straight along the rows and columns with 45-degree turns over one long diagonal across the board.
+  - why: a long diagonal cuts the routing channels later traces need and breaks up the copper pours.
+  - exception: crystal, clock and RF connections, and short hops, take the shortest direct path; this is a preference for the ordinary long run, not a rule for every trace.
+  - source: common layout practice; no standard or measured threshold behind it
+  - check: advice

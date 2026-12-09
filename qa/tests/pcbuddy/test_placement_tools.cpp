@@ -192,6 +192,118 @@ BOOST_AUTO_TEST_CASE( DecouplingCapMovesWithinDistance )
 }
 
 
+BOOST_AUTO_TEST_CASE( ParkedCapsAreSharedOutAmongTheChipsOnTheirRail )
+{
+    noOutline();
+
+    auto* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( VECTOR2I( mm( PX - 10 ), mm( PY - 10 ) ) );
+    edge->SetEnd( VECTOR2I( mm( PX + 30 ), mm( PY + 10 ) ) );
+    m_board->Add( edge );
+
+    NETINFO_ITEM* pwr = newNet( wxS( "+9V9" ) );
+    NETINFO_ITEM* gnd = net( netWith( NET_ROLE::GROUND ) );
+
+    // Two chips on one rail, and their caps still piled off the board, both nearer the second chip
+    for( int i = 0; i < 2; ++i )
+    {
+        addPart( wxString::Format( wxS( "U9%d" ), 8 + i ), wxS( "IC" ), VECTOR2I( mm( PX + 20 * i ), mm( PY ) ),
+                 { { "1", pwr, "power_in", { mm( -1 ), 0 } }, { "2", gnd, "power_in", { mm( 1 ), 0 } },
+                   { "3", gnd, "power_in", { 0, mm( 1 ) } } } );
+        addPart( wxString::Format( wxS( "C9%d" ), 8 + i ), wxS( "100n" ), VECTOR2I( mm( PX + 60 ), mm( PY + 5 * i ) ),
+                 { { "1", pwr, "passive", { mm( -0.5 ), 0 } }, { "2", gnd, "passive", { mm( 0.5 ), 0 } } } );
+    }
+
+    json first = call( "place_decoupling", { { "ic_ref", "U98" } } );
+    json second = call( "place_decoupling", { { "ic_ref", "U99" } } );
+
+    BOOST_CHECK_EQUAL( first["moved"].size(), 1u );
+    BOOST_CHECK_EQUAL( second["moved"].size(), 1u );
+}
+
+
+BOOST_AUTO_TEST_CASE( SpareParkedCapsGoToTheOnlyChipOnTheirRail )
+{
+    noOutline();
+
+    auto* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( VECTOR2I( mm( PX - 10 ), mm( PY - 10 ) ) );
+    edge->SetEnd( VECTOR2I( mm( PX + 30 ), mm( PY + 10 ) ) );
+    m_board->Add( edge );
+
+    NETINFO_ITEM* pwr = newNet( wxS( "+9V9" ) );
+    NETINFO_ITEM* gnd = net( netWith( NET_ROLE::GROUND ) );
+
+    addPart( wxS( "U98" ), wxS( "IC" ), VECTOR2I( mm( PX ), mm( PY ) ),
+             { { "1", pwr, "power_in", { mm( -1 ), 0 } }, { "2", gnd, "power_in", { mm( 1 ), 0 } } } );
+
+    for( int i = 0; i < 2; ++i )
+    {
+        addPart( wxString::Format( wxS( "C9%d" ), 8 + i ), wxS( "100n" ), VECTOR2I( mm( PX + 60 ), mm( PY + 5 * i ) ),
+                 { { "1", pwr, "passive", { mm( -0.5 ), 0 } }, { "2", gnd, "passive", { mm( 0.5 ), 0 } } } );
+    }
+
+    json r = call( "place_decoupling", { { "ic_ref", "U98" } } );
+
+    BOOST_CHECK_EQUAL( r["moved"].size(), 2u );
+}
+
+
+BOOST_AUTO_TEST_CASE( ParkedCapComesOnBoardWhenNothingCloseIsFree )
+{
+    noOutline();
+
+    auto* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( VECTOR2I( mm( PX - 10 ), mm( PY - 10 ) ) );
+    edge->SetEnd( VECTOR2I( mm( PX + 30 ), mm( PY + 10 ) ) );
+    m_board->Add( edge );
+
+    NETINFO_ITEM* pwr = newNet( wxS( "+9V9" ) );
+    NETINFO_ITEM* gnd = net( netWith( NET_ROLE::GROUND ) );
+
+    // A chip big enough that no spot within 3 mm of its middle pin is clear of it
+    addPart( wxS( "U98" ), wxS( "IC" ), VECTOR2I( mm( PX ), mm( PY ) ),
+             { { "1", pwr, "power_in", { 0, 0 } }, { "2", gnd, "power_in", { mm( -3 ), mm( -3 ) } },
+               { "3", gnd, "power_in", { mm( 3 ), mm( 3 ) } } } );
+    addPart( wxS( "C98" ), wxS( "100n" ), VECTOR2I( mm( PX + 60 ), mm( PY ) ),
+             { { "1", pwr, "passive", { mm( -0.5 ), 0 } }, { "2", gnd, "passive", { mm( 0.5 ), 0 } } } );
+
+    json r = call( "place_decoupling", { { "ic_ref", "U98" } } );
+
+    BOOST_REQUIRE_EQUAL( r["moved"].size(), 1u );
+    BOOST_CHECK_GT( r["moved"][0]["distance_mm"].get<double>(), 3.0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( DecouplingCapLeavesTheNeighbourPinsAWayOut )
+{
+    noOutline();
+
+    NETINFO_ITEM* pwr = net( netWith( NET_ROLE::POWER ) );
+    NETINFO_ITEM* gnd = net( netWith( NET_ROLE::GROUND ) );
+    NETINFO_ITEM* a = newNet( wxS( "ESC_A" ) );
+    NETINFO_ITEM* c = newNet( wxS( "ESC_B" ) );
+
+    // A fine-pitch pin row: a cap straight in front of the supply pin covers its neighbours' exits
+    addPart( wxS( "U98" ), wxS( "IC" ), VECTOR2I( mm( PX ), mm( PY ) ),
+             { { "1", pwr, "power_in", { mm( -2 ), 0 } }, { "2", a, "output", { mm( -2 ), mm( -0.5 ) } },
+               { "3", c, "output", { mm( -2 ), mm( 0.5 ) } }, { "4", gnd, "power_in", { mm( 2 ), 0 } } } );
+    FOOTPRINT* cap = addPart( wxS( "C98" ), wxS( "100n" ), VECTOR2I( mm( PX + 20 ), mm( PY ) ),
+                              { { "1", pwr, "passive", { mm( -0.5 ), 0 } }, { "2", gnd, "passive", { mm( 0.5 ), 0 } } } );
+
+    BOOST_REQUIRE_EQUAL( call( "place_decoupling", { { "ic_ref", "U98" } } )["moved"].size(), 1u );
+
+    for( double y : { -0.5, 0.5 } )
+    {
+        BOX2I way( VECTOR2I( mm( PX - 3.2 ), mm( PY + y - 0.2 ) ), VECTOR2I( mm( 0.8 ), mm( 0.4 ) ) );
+        BOOST_CHECK( !way.Intersects( cap->GetBoundingBox( false ) ) );
+    }
+}
+
+
 BOOST_AUTO_TEST_CASE( ArrangeLeavesNoOverlaps )
 {
     noOutline();
