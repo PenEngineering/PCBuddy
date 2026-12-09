@@ -21,13 +21,21 @@
 
 #include <board.h>
 #include <board_commit.h>
+#include <connectivity/connectivity_algo.h>
+#include <connectivity/connectivity_data.h>
+#include <connectivity/connectivity_items.h>
+#include <footprint.h>
+#include <pad.h>
 #include <pcb_shape.h>
+#include <pcb_track.h>
 #include <zone.h>
 #include <zone_filler.h>
 
 #include <pcbuddy/agent/tool_progress.h>
 #include <pcbuddy/agent/tool_registry.h>
 #include <pcbuddy/core/proposal.h>
+#include <pcbuddy/pcb/clearance_check.h>
+#include <pcbuddy/pcb/track_builder.h>
 
 #include <algorithm>
 
@@ -256,6 +264,119 @@ json zoneJson( const ZONE& aZone )
     j["thermal_spoke_mm"] = mmOf( aZone.GetThermalReliefSpokeWidth() );
     j["filled"] = aZone.IsFilled();
     return j;
+}
+
+
+/// A via inside both aPiece and the fill of aMain on another layer, clear of pads and of other nets.
+std::unique_ptr<BOARD_CONNECTED_ITEM> stitchVia( BOARD& aBoard, const wxString& aNet, const CN_ZONE_LAYER& aPiece,
+                                                 CN_CLUSTER& aMain )
+{
+    BOX2I box = aPiece.GetOutline().BBox();
+    int   step = iu( 0.3 );
+    int   tries = 200; // each is a clearance check
+
+    for( int x = box.GetLeft() + step; x < box.GetRight() && tries > 0; x += step )
+    {
+        for( int y = box.GetTop() + step; y < box.GetBottom() && tries > 0; y += step )
+        {
+            VECTOR2I at( x, y );
+
+            bool reaches = aPiece.ContainsPoint( at )
+                           && std::any_of( aMain.begin(), aMain.end(),
+                                           [&]( CN_ITEM* aItem )
+                                           {
+                                               auto* fill = dynamic_cast<CN_ZONE_LAYER*>( aItem );
+                                               return fill && fill->GetLayer() != aPiece.GetLayer()
+                                                      && fill->ContainsPoint( at );
+                                           } );
+
+            if( !reaches )
+                continue;
+
+            BUILT built = BuildVia( aBoard, aNet, at, F_Cu, B_Cu, std::nullopt, std::nullopt );
+            int   radius = static_cast<PCB_VIA*>( built.items.front().get() )->GetWidth( F_Cu ) / 2;
+            auto  pads = aBoard.GetPads();
+
+            if( std::any_of( pads.begin(), pads.end(), [&]( PAD* aPad ) { return aPad->HitTest( at, radius ); } ) )
+                continue;
+
+            std::vector<UNCHECKED> unchecked;
+            --tries;
+
+            if( CheckItems( aBoard, { built.items.front().get() }, unchecked ).empty() )
+                return std::move( built.items.front() );
+        }
+    }
+
+    return nullptr;
+}
+
+
+/**
+ * Pieces of aNet's copper the pour leaves apart from the rest: each with its pads, and a via into
+ * aVias where one joins it through another layer.
+ */
+json cutOffPieces( BOARD& aBoard, int aNet, std::vector<std::unique_ptr<BOARD_CONNECTED_ITEM>>& aVias )
+{
+    auto clusters = aBoard.GetConnectivity()->GetConnectivityAlgo()->SearchClusters(
+            CN_CONNECTIVITY_ALGO::CSM_CONNECTIVITY_CHECK, false, aNet );
+
+    auto padCount = []( const std::shared_ptr<CN_CLUSTER>& aCluster )
+    {
+        return std::count_if( aCluster->begin(), aCluster->end(),
+                              []( CN_ITEM* aItem ) { return aItem->Parent()->Type() == PCB_PAD_T; } );
+    };
+
+    auto main = std::max_element( clusters.begin(), clusters.end(),
+                                  [&]( const auto& a, const auto& b ) { return padCount( a ) < padCount( b ); } );
+    json out = json::array();
+
+    for( auto cluster = clusters.begin(); cluster != clusters.end(); ++cluster )
+    {
+        if( cluster == main )
+            continue;
+
+        json                        pads = json::array();
+        std::vector<CN_ZONE_LAYER*> fills;
+
+        for( CN_ITEM* item : **cluster )
+        {
+            if( auto* fill = dynamic_cast<CN_ZONE_LAYER*>( item ) )
+            {
+                fills.push_back( fill );
+            }
+            else if( item->Parent()->Type() == PCB_PAD_T )
+            {
+                PAD* pad = static_cast<PAD*>( item->Parent() );
+                pads.push_back( utf8( pad->GetParentFootprint()->GetReference() + wxS( "." ) + pad->GetNumber() ) );
+            }
+        }
+
+        if( pads.empty() && fills.empty() )
+            continue;
+
+        const wxString name = aBoard.FindNet( aNet )->GetNetname();
+        json           piece = { { "net", utf8( name ) }, { "pads", pads } };
+
+        for( CN_ZONE_LAYER* fill : fills )
+        {
+            VECTOR2I at = fill->GetOutline().CPoint( 0 );
+            piece["layer"] = utf8( aBoard.GetLayerName( fill->GetLayer() ) );
+            piece["at"] = { { "x_mm", mmOf( at.x ) }, { "y_mm", mmOf( at.y ) } };
+
+            if( std::unique_ptr<BOARD_CONNECTED_ITEM> via = stitchVia( aBoard, name, *fill, **main ) )
+            {
+                VECTOR2I placed = via->GetPosition();
+                piece["stitched_at"] = { { "x_mm", mmOf( placed.x ) }, { "y_mm", mmOf( placed.y ) } };
+                aVias.push_back( std::move( via ) );
+                break;
+            }
+        }
+
+        out.push_back( piece );
+    }
+
+    return out;
 }
 
 
@@ -494,7 +615,9 @@ void RegisterZoneTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
     add( aTools, "refill_zones",
          "Refill copper zones in-process and rebuild connectivity, so run_drc afterwards sees the new fill. Fills "
          "all copper zones, or only the zone with id, or the zones of one net. Returns zones_filled, zones_skipped "
-         "(degenerate outlines) and the zones. Filling can take seconds on a large board. In a reviewed run the "
+         "(degenerate outlines) and the zones. A piece of pour cut off from the rest of its net gets a stitching via "
+         "where one fits and is listed in cut_off with its pads; one without stitched_at needs a track moved or a "
+         "route to its pads, never a reshaped zone. Filling can take seconds on a large board. In a reviewed run the "
          "zone's outline and settings are restored on reject; the filled polygons are regenerated, not restored.",
          R"({"type":"object","properties":{"id":{"type":"string"},"net":{"type":"string"}}})", true,
          [&aS]( const json& a )
@@ -543,14 +666,48 @@ void RegisterZoneTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
              aS.push();
              b.BuildConnectivity();
 
-             json list = json::array();
+             json          list = json::array();
+             std::set<int> nets;
 
              for( ZONE* zone : fillable )
+             {
                  list.push_back( zoneJson( *zone ) );
 
-             return json{ { "zones_filled", fillable.size() },
+                 if( zone->GetNetCode() > 0 )
+                     nets.insert( zone->GetNetCode() );
+             }
+
+             json                                               cutOff = json::array();
+             std::vector<std::unique_ptr<BOARD_CONNECTED_ITEM>> vias;
+
+             for( int net : nets )
+             {
+                 for( json& piece : cutOffPieces( b, net, vias ) )
+                     cutOff.push_back( std::move( piece ) );
+             }
+
+             for( std::unique_ptr<BOARD_CONNECTED_ITEM>& via : vias )
+             {
+                 if( aS.proposal )
+                     aS.proposal->Record( via.get(), CHT_ADD, wxS( "stitching via" ) );
+
+                 aS.commit().Add( via.release() );
+             }
+
+             if( !vias.empty() )
+             {
+                 aS.push();
+                 b.BuildConnectivity();
+             }
+
+             json out = { { "zones_filled", fillable.size() },
                           { "zones_skipped", todo.size() - fillable.size() },
                           { "zones", list } };
+
+             if( !cutOff.empty() )
+                 out["cut_off"] = cutOff;
+
+             return out;
          } );
 
     add( aTools, "add_rule_area",
