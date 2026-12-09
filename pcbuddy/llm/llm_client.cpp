@@ -63,8 +63,8 @@ int onProgress( void* aUser, curl_off_t, curl_off_t, curl_off_t, curl_off_t )
 /// an omitted "thinking" already means adaptive, so sending it explicitly changes nothing else.
 bool bindsThinking( const std::string& aModel )
 {
-    for( const char* prefix : { "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2",
-                                "claude-mythos-5-1", "claude-mythos-5-2" } )
+    for( const char* prefix : { "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1",
+                                "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2" } )
     {
         if( aModel.rfind( prefix, 0 ) == 0 )
             return true;
