@@ -105,7 +105,8 @@ public:
         bool                   pad;   ///< another net's pad: vias keep some extra room
         bool                   soft;  ///< rippable copper
         bool                   copper; ///< another net's copper: tracks keep some extra room
-        bool                   under;  ///< another net's non-ground copper: tracks on other layers keep from under it    };
+        bool                   under;  ///< another net's non-ground copper: tracks on other layers keep from under it
+    };
 
 private:
     /// One search in aWindow; aRetry is set when a larger window might find a path.  A path found
