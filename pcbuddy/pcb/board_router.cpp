@@ -60,7 +60,9 @@ namespace
 
 constexpr int    MAX_ROUNDS = 30;     ///< negotiated congestion rounds
 constexpr double IMPROVE_SHARE = 0.3; ///< of time_s, kept from the rounds for rerouting routed nets
-constexpr float  IMPROVE_VIA_SCALE = 3; ///< a via costs this many times as much while rerouting to improve
+constexpr float  FAILED_VIA_SCALE = 0.25;  ///< a net that finds no way pays less for vias, to get through
+constexpr float  IMPROVE_VIA_SCALE = 1.5; ///< a via costs this many times as much while rerouting to improve
+constexpr float  PUSH_VIA_SCALE = 4.0;    ///< and this many times while pushing other nets aside to save one
 constexpr int    LONG_SLANT = 4000000; ///< a longer 45 degree run cuts off the channels beside it (nm)
 constexpr int    CHAMFER = 500000;     ///< each side of the 45 degree cut at a squared corner (nm)
 constexpr int    MAX_PASSES = 6;      ///< whole-board passes, each with the troubled nets earlier
@@ -1931,8 +1933,15 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         // route again
         // They stop short of the deadline: nets that never get through would otherwise leave the
         // improvement below no time at all
+        // Failed nets pay full price for vias until the rounds are nearly out or stop helping: only then
+        // the discount, so what a cheap via lays has to be bought back by few nets
+        bool   cheap = false;
+
         for( int round = 0; round < MAX_ROUNDS && elapsed() < deadline - timeCap * IMPROVE_SHARE; ++round, ++rounds )
         {
+            double began = elapsed();
+            // from half the rounds' time on
+            cheap |= round == MAX_ROUNDS - 1 || began > deadline - timeCap * ( 1 + IMPROVE_SHARE ) / 2;
             ripped.clear();
             bool progress = false;
 
@@ -1948,7 +1957,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 }
 
                 size_t before = failures[net->GetNetCode()].size();
+                viaScale = cheap ? FAILED_VIA_SCALE : 1;
                 routeNet( net, true, ripped );
+                viaScale = 1;
                 progress |= failures[net->GetNetCode()].size() < before;
             }
 
@@ -1969,7 +1980,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 }
             }
 
-            if( !progress && ripped.empty() )
+            if( !progress && ripped.empty() && std::exchange( cheap, true ) )
                 break;
         }
 
@@ -2036,6 +2047,74 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
             failures[code] = had;
             b.GetConnectivity()->RecalculateRatsnest();
+        }
+    }
+
+    // A net that hops layers may push through other nets' copper to stop hopping; they route
+    // again, and the whole is kept only when the board has fewer vias and nothing opened
+    viaScale = PUSH_VIA_SCALE;
+
+    for( bool gain = true; gain && elapsed() < deadline + timeCap * IMPROVE_SHARE; )
+    {
+        gain = false;
+
+        for( NETINFO_ITEM* net : nets )
+        {
+            int                     code = net->GetNetCode();
+            std::vector<PCB_TRACK*> old = tracksOf( code, true );
+
+            if( elapsed() >= deadline + timeCap * IMPROVE_SHARE || mode == "complete" || poured.count( code )
+                || std::get<1>( costOf( code ) ) < 2 )
+            {
+                continue;
+            }
+
+            COST     before = boardCost();
+            SNAPSHOT was = snapshot();
+            auto     had = failures;
+
+            for( PCB_TRACK* t : old )
+                scratch.Take( t );
+
+            std::set<NETINFO_ITEM*> pushed;
+            routeNet( net, true, pushed );
+
+            if( !edgesOf( code ).empty() ) // no path at the push price: finish at the plain one
+            {
+                viaScale = FAILED_VIA_SCALE;
+                routeNet( net, true, pushed );
+                viaScale = PUSH_VIA_SCALE;
+            }
+
+            std::vector<NETINFO_ITEM*> again( pushed.begin(), pushed.end() );
+            std::sort( again.begin(), again.end(),
+                       []( NETINFO_ITEM* x, NETINFO_ITEM* y ) { return x->GetNetCode() < y->GetNetCode(); } );
+
+            for( NETINFO_ITEM* other : again )
+            {
+                std::set<NETINFO_ITEM*> none;
+                routeNet( other, false, none );
+            }
+
+            COST after = boardCost();
+
+            // A poured or uncounted net's lost copper does not show in the cost: not pushed
+            bool unseen = std::any_of( again.begin(), again.end(),
+                                       [&]( NETINFO_ITEM* other )
+                                       {
+                                           return poured.count( other->GetNetCode() )
+                                                  || std::find( nets.begin(), nets.end(), other ) == nets.end();
+                                       } );
+
+            if( !unseen && std::make_pair( std::get<0>( after ), std::get<1>( after ) )
+                < std::make_pair( std::get<0>( before ), std::get<1>( before ) ) )
+            {
+                gain = true;
+                continue;
+            }
+
+            restore( was );
+            failures = had;
         }
     }
 
