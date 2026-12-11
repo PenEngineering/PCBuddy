@@ -1429,11 +1429,26 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         return IsFastNet( b, *aNet ) ? 2 : 3;
     };
 
+    // A supply that feeds no IC pin goes after the signals: it needs no escape room in a pin field
+    std::set<int> icNets;
+
+    for( PAD* pad : b.GetPads() )
+    {
+        if( pad->GetParentFootprint()->Pads().size() > IC_PADS )
+            icNets.insert( pad->GetNetCode() );
+    }
+
+    auto order = [&]( NETINFO_ITEM* aNet )
+    {
+        int r = rank( aNet );
+        return r == 1 && !icNets.count( aNet->GetNetCode() ) ? 4 : r;
+    };
+
     std::stable_sort( nets.begin(), nets.end(),
                       [&]( NETINFO_ITEM* x, NETINFO_ITEM* y )
                       {
-                          return std::make_tuple( rank( x ), length[x->GetNetCode()] )
-                                 < std::make_tuple( rank( y ), length[y->GetNetCode()] );
+                          return std::make_tuple( order( x ), length[x->GetNetCode()] )
+                                 < std::make_tuple( order( y ), length[y->GetNetCode()] );
                       } );
 
     // Route the unrouted connections of one net; with aRipUp, over rippable copper of other
