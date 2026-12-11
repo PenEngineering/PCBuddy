@@ -486,7 +486,7 @@ json placeDecoupling( PCB_EDIT_SESSION& aS, const json& aArgs )
                       } );
 
     // A parked cap left off the board is worse than one a little far: it may take up to twice the distance
-    std::vector<VECTOR2I> near = searchOffsets( maxDist );
+    std::vector<VECTOR2I> tight = searchOffsets( maxDist );
     std::vector<VECTOR2I> wide = searchOffsets( 2 * maxDist );
     const EDA_ANGLE       turns[] = { ANGLE_0, ANGLE_90, ANGLE_180, ANGLE_270 };
     json                  moved = json::array();
@@ -523,7 +523,7 @@ json placeDecoupling( PCB_EDIT_SESSION& aS, const json& aArgs )
         // First a spot that leaves the pins a way out, else any clear one
         for( bool keepExits : { true, false } )
         {
-            for( const VECTOR2I& v : parked( cap ) ? wide : near )
+            for( const VECTOR2I& v : parked( cap ) ? wide : tight )
             {
                 for( const EDA_ANGLE& turn : turns )
                 {
