@@ -135,9 +135,37 @@ struct ROUTE_GRID
         bool  plain = aShape.Type() == SH_RECT && aReach > 0 && static_cast<const SHAPE_RECT&>( aShape ).GetRadius() == 0;
         BOX2I rect = aShape.BBox();
 
+        // A slanted segment fills little of its box: each row is clipped to the band along its line
+        double slope = 0;
+        double span = 0; // half the band's width along a row; 0: no clipping
+        VECTOR2I a;
+
+        if( aShape.Type() == SH_SEGMENT )
+        {
+            const SHAPE_SEGMENT& s = static_cast<const SHAPE_SEGMENT&>( aShape );
+            VECTOR2I             d = s.GetSeg().B - s.GetSeg().A;
+
+            if( d.y != 0 )
+            {
+                a = s.GetSeg().A;
+                slope = double( d.x ) / d.y;
+                span = ( s.GetWidth() / 2 + 1 + aReach ) * std::hypot( 1.0, slope ) + CELL;
+            }
+        }
+
         for( int y = y0; y <= y1; ++y )
         {
-            for( int x = x0; x <= x1; ++x )
+            int xa = x0;
+            int xb = x1;
+
+            if( span > 0 )
+            {
+                double mid = a.x + ( origin.y + y * CELL - a.y ) * slope - origin.x;
+                xa = std::max( x0, int( ( mid - span ) / CELL ) );
+                xb = std::min( x1, int( ( mid + span ) / CELL ) + 1 );
+            }
+
+            for( int x = xa; x <= xb; ++x )
             {
                 if( plain && rect.Contains( At( y * w + x ) ) )
                 {
@@ -1285,21 +1313,27 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         }
 
         // A via of the path itself just behind: their drills would be closer than hole-to-hole
-        bool viaBehind = false;
-
-        for( int n = node, p = parent[node]; p >= 0 && !viaBehind; n = p, p = parent[p] )
+        // Walking the path back is dear, so it is done only for a via that would be taken
+        auto viaBehind = [&]()
         {
-            int64_t d2 = ( map.At( int( p % plane ) ) - map.At( cell ) ).SquaredEuclideanNorm();
+            for( int n = node, p = parent[node]; p >= 0; n = p, p = parent[p] )
+            {
+                if( ( map.At( int( p % plane ) ) - map.At( cell ) ).SquaredEuclideanNorm() > viaGap2 )
+                    break;
 
-            if( d2 > viaGap2 )
-                break;
+                if( p % plane == n % plane )
+                    return true;
+            }
 
-            viaBehind = p % plane == n % plane;
-        }
+            return false;
+        };
 
-        for( size_t l2 = 0; l2 < layers && map.via[cell] != 1 && !viaBehind; ++l2 )
+        for( size_t l2 = 0; l2 < layers && map.via[cell] != 1; ++l2 )
         {
-            if( l2 != l && passable( l2, cell ) )
+            size_t other = l2 * plane + cell;
+
+            if( l2 != l && !closed[other] && cost[node] + VIA_COST * m_viaScale < cost[other] && passable( l2, cell )
+                && !viaBehind() )
             {
                 float rip = 0;
 
