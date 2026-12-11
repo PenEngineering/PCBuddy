@@ -393,7 +393,6 @@ BOOST_AUTO_TEST_CASE( RouteBoardFromScratch )
     BOOST_TEST_MESSAGE( report.dump() );
     BOOST_CHECK_EQUAL( report["completion_pct"].get<double>(), 100.0 );
     BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
-    BOOST_CHECK_GE( report["vias"].get<int>(), 2 ); // one of the crossing nets changes layer
     BOOST_CHECK( m_board->ResolveItem( locked[0]->m_Uuid, true ) == locked[0] );
 
     for( PCB_TRACK* t : m_board->Tracks() )

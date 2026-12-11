@@ -49,15 +49,16 @@ namespace
 {
 
 constexpr int   CELL = 25000;          ///< grid pitch, 0.025 mm: fine enough for 0.4 mm pitch pads
-constexpr int   MARGIN = CELL;         ///< a segment between free cell centres, or landed on a pad, stays clear
+constexpr int   MARGIN = 1000;          ///< 1 um over the rules: pins leave exactly a track and its clearances
 constexpr int   SNAP = 110000;         ///< BuildTrack moves an end this close to a pad or track end
 constexpr int   ROOM = 100000;         ///< tracks keep 0.1 mm more from other nets' copper where they can
 constexpr int   VIA_ROOM = 400000;     ///< vias keep 0.4 mm more from other nets' pads where they can
 constexpr int   NECK_REACH = 1000000;  ///< a track narrows only within 1 mm of its end pads
-constexpr int   ESCAPE_LANE = 500000;  ///< no via within 0.5 mm out from a fine-pitch pin's tip
+constexpr int   ESCAPE_LANE = 1500000; ///< no via within 1.5 mm out from a fine-pitch pin's tip
 constexpr int   ZONE_REACH = 1000000;  ///< a zone is entered within 1 mm of its ratsnest anchor
 constexpr int   WINDOWS[] = { 1500000, 5000000, 12000000 }; ///< search reach round the ends, in turn
-constexpr float VIA_COST = 120; ///< costs are in cells: a via costs 3 mm of track
+constexpr float VIA_COST = 3000; ///< costs are in cells: a via costs 75 mm of track, as the human boards trade it
+constexpr float WIDEN_EXCESS = 180; ///< a path this much dearer than the straight run is tried in a wider window
 constexpr float VIA_ROOM_COST = 400; ///< a via inside another pad's extra room blocks that pad's escape
 constexpr float BEND_COST[] = { 0, 4, 20, 60 }; ///< turning 0, 45, 90 or 135 degrees; never 180
 constexpr float RIP_COST = 30;         ///< per cell over rippable copper: crossing a track costs ~20 mm
@@ -66,7 +67,7 @@ constexpr int   CONGESTION_PITCH = 200000; ///< history is kept per 0.2 mm
 constexpr float GREED = 1.2f;          ///< heuristic weight: paths at most 20% dearer, found far faster
 constexpr float ROOM_COST = 1;         ///< per cell inside another pad's extra room
 constexpr float NECK_COST = 1;         ///< per cell where the track is narrowed
-constexpr float AXIS_COST = 0.15f;     ///< per cell against the layer's preferred direction
+constexpr float DIAG_COST = 0.1f;     ///< per cell of a 45 degree run: long diagonals cost, short corner chamfers barely
 constexpr float PAD_COST = 20;         ///< leaving or entering a pad off its long axis
 constexpr float OFF_CENTRE_COST = 4;   ///< per cell inside an end pad off both its centre lines
 constexpr float UNDER_COST = 3;      ///< per cell over or under another net's copper on another layer
@@ -795,9 +796,16 @@ NET_ROUTE NET_ROUTER::Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromP
                 bestCost = pathCost;
             }
 
-            // A path over a cap-to-IC return strip may only lack the room to go round it: a wider
-            // window is tried, and the cheaper path kept
-            if( !strip )
+            // A path over a cap-to-IC return strip, or one paying well above the
+            // straight run (vias, a pour nick), may only lack the room to go round: a wider window
+            // is tried, and the cheaper path kept. A path found at 5 mm
+            // stands: searching 12 mm again for it was half the run time
+            VECTOR2I d = aToPos - aFromPos;
+            float    straight = float( std::max( std::abs( d.x ), std::abs( d.y ) )
+                                       + 0.414 * std::min( std::abs( d.x ), std::abs( d.y ) ) )
+                             / CELL;
+
+            if( !strip && ( reach >= WINDOWS[1] || pathCost - straight < WIDEN_EXCESS ) )
                 break;
         }
         else if( !retry )
@@ -1272,7 +1280,6 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
 
         int  x = cell % map.w;
         int  y = cell / map.w;
-        bool horizontal = l % 2 == 0; // preferred direction: alternate layers from the top
 
         for( int d = 0; d < 8; ++d )
         {
@@ -1297,9 +1304,8 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                             : map.planeLevel[l][ny * map.w + nx] == 1 ? PLANE_COST
                                                                       : 0 );
 
-            if( d % 2 == 0 && ( d % 4 == 0 ) != horizontal )
-                step += len * AXIS_COST;
-
+            if( d % 2 )
+                step += len * DIAG_COST;
             if( ( parent[node] < 0 && !( fromAxes >> d & 1 ) ) || ( target[next] == 1 && !( toAxes >> d & 1 ) ) )
                 step += PAD_COST;
 
@@ -1351,6 +1357,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                 }
 
                 float crowd = map.via[cell] == 2 ? VIA_ROOM_COST : 0;
+
                 relax( int( l2 * plane + cell ), node, cost[node] + VIA_COST * m_viaScale + rip + crowd, -1 );
             }
         }
