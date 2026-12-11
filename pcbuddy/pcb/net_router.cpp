@@ -78,6 +78,8 @@ constexpr float POWER_RETURN_COST = 512; ///< the same for a supply, which can b
 constexpr int   RETURN_WIDTH = 1000000; ///< width of that cap-to-IC return strip (nm)
 constexpr int   RETURN_REACH = 5000000; ///< a decoupling cap serves an IC with a supply pad this near (nm)
 
+size_t searchSteps = 0; ///< grid cells rastered and searched by every NET_ROUTER so far
+
 const int DX[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
 const int DY[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
 
@@ -289,6 +291,12 @@ void land( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget )
 }
 
 } // namespace
+
+
+size_t SearchSteps()
+{
+    return searchSteps;
+}
 
 
 void AddCongestion( CONGESTION& aCongestion, const std::vector<PCB_LAYER_ID>& aLayers, const BOARD_ITEM& aItem )
@@ -1085,6 +1093,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         }
     }
 
+    searchSteps += plane * layers;
     std::vector<uint8_t> target( plane * layers, 0 );
 
     for( int g : goals )
@@ -1211,6 +1220,8 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     while( !open.empty() )
     {
         // A big board can search for seconds; keep the editor painting and cancellable
+        ++searchSteps;
+
         if( ++popped % 256 == 0 )
             TOOL_PROGRESS::Tick();
 

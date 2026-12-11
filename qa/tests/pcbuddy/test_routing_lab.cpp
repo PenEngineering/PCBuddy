@@ -234,6 +234,113 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
         board->BuildConnectivity();
     }
 
+    // PCBUDDY_LAB_SOLO=1: route every net on its own on the board without tracks; the vias each
+    // needs when nothing is in its way
+    if( std::getenv( "PCBUDDY_LAB_SOLO" ) )
+    {
+        auto clear = [&]()
+        {
+            for( PCB_TRACK* t : std::vector<PCB_TRACK*>( board->Tracks().begin(), board->Tracks().end() ) )
+            {
+                board->Remove( t );
+                delete t;
+            }
+
+            board->BuildConnectivity();
+        };
+
+        for( NETINFO_ITEM* net : board->GetNetInfo() )
+        {
+            if( net->GetNetCode() <= 0 )
+                continue;
+
+            clear();
+            nlohmann::json r = tools.Find( "route_net" )->run( { { "net", net->GetNetname().ToStdString() } } );
+            int            vias = 0;
+
+            for( PCB_TRACK* t : board->Tracks() )
+                vias += t->Type() == PCB_VIA_T;
+
+            BOOST_TEST_MESSAGE( "SOLO " << net->GetNetname() << " vias " << vias << " completed "
+                                        << r.value( "completed", false ) );
+        }
+
+        board->SetProject( nullptr );
+        return;
+    }
+
+    // PCBUDDY_LAB_REROUTE=<net>,...: take up each net's human copper and route it alone, everything
+    // else as the human left it; vias and length before and after
+    if( const char* only = std::getenv( "PCBUDDY_LAB_REROUTE" ) )
+    {
+        for( const wxString& n : wxSplit( wxString::FromUTF8( only ), ',' ) )
+        {
+            auto count = [&]( int& aVias, double& aLen )
+            {
+                aVias = 0;
+                aLen = 0;
+
+                for( PCB_TRACK* t : board->Tracks() )
+                {
+                    if( t->GetNetname() != n )
+                        continue;
+
+                    t->Type() == PCB_VIA_T ? ++aVias : aLen += t->GetLength() / pcbIUScale.IU_PER_MM;
+                }
+            };
+
+            int    hv, rv;
+            double hl, rl;
+            count( hv, hl );
+
+            std::vector<PCB_TRACK*> human;
+
+            for( PCB_TRACK* t : std::vector<PCB_TRACK*>( board->Tracks().begin(), board->Tracks().end() ) )
+            {
+                if( t->GetNetname() == n )
+                {
+                    board->Remove( t );
+                    human.push_back( t );
+                }
+            }
+
+            board->BuildConnectivity();
+            nlohmann::json r = tools.Find( "route_net" )->run( { { "net", n.ToStdString() } } );
+            count( rv, rl );
+            BOOST_TEST_MESSAGE( "REROUTE " << n << " human vias " << hv << " len " << hl << " ours vias " << rv
+                                           << " len " << rl << " completed " << r.value( "completed", false ) );
+
+            // The human copper goes back, so each net is tried against all of it
+            for( PCB_TRACK* t : std::vector<PCB_TRACK*>( board->Tracks().begin(), board->Tracks().end() ) )
+            {
+                if( t->GetNetname() == n )
+                {
+                    board->Remove( t );
+                    delete t;
+                }
+            }
+
+            for( PCB_TRACK* t : human )
+                board->Add( t );
+
+            board->BuildConnectivity();
+        }
+
+        if( const char* zoom = std::getenv( "PCBUDDY_LAB_ZOOM" ) )
+        {
+            nlohmann::json close = tools.Find( "view_board" )->run( { { "width_px", 1600 }, { "ref", zoom } } );
+            wxMemoryBuffer png = wxBase64Decode( wxString( close["_image"]["data"].get<std::string>() ) );
+            wxFileName     out( fn );
+            out.SetName( fn.GetName() + wxS( ".reroute.zoom" ) );
+            out.SetExt( wxS( "png" ) );
+            wxFFile f( out.GetFullPath(), wxS( "wb" ) );
+            f.Write( png.GetData(), png.GetDataLen() );
+        }
+
+        board->SetProject( nullptr );
+        return;
+    }
+
     nlohmann::json report = tools.Find( "route_board" )->run( args );
     BOOST_TEST_MESSAGE( "ROUTE " << report.dump() );
 

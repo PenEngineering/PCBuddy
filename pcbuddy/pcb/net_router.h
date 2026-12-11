@@ -51,6 +51,9 @@ struct NET_ROUTE
 /// History cost of contested places, PathFinder style: per copper layer index and 0.2 mm cell.
 using CONGESTION = std::unordered_map<int64_t, float>;
 
+/// Grid cells rastered and searched by all routing so far: a clock that ignores the machine load
+size_t SearchSteps();
+
 /// Raise the history cost along aItem (a track or via), on the copper layers of aLayers it is on.
 void AddCongestion( CONGESTION& aCongestion, const std::vector<PCB_LAYER_ID>& aLayers, const BOARD_ITEM& aItem );
 

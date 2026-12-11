@@ -865,7 +865,17 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     for( const json& n : aArgs.value( "keep", json::array() ) )
         keep.insert( wxString::FromUTF8( n.get<std::string>() ) );
 
-    auto elapsed = [&]() { return std::chrono::duration<double>( CLOCK::now() - start ).count(); };
+    // PCBUDDY_LAB_STEPS_PER_S=<n>, a lab switch: the clock counts search steps, n to the second,
+    // instead of wall time, so a run gives the same board whatever else loads the machine
+    const char* labSteps = std::getenv( "PCBUDDY_LAB_STEPS_PER_S" );
+    double      stepsPerS = labSteps ? atof( labSteps ) : 0;
+    size_t      steps0 = SearchSteps();
+
+    auto elapsed = [&]()
+    {
+        return stepsPerS > 0 ? ( SearchSteps() - steps0 ) / stepsPerS
+                             : std::chrono::duration<double>( CLOCK::now() - start ).count();
+    };
     auto paired = [&]( NETINFO_ITEM* aNet ) { return partnerOf( b, *aNet ) != nullptr; };
     auto kept = [&]( NETINFO_ITEM* aNet ) { return keep.count( aNet->GetNetname() ) || paired( aNet ); };
 
