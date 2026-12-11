@@ -574,10 +574,39 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
                     int                    joins = 0;
                     bool                   padded = false;
 
+                    // A wider net changes layer through two vias, joined by a stub on both layers:
+                    // the second via and its stubs are part of the hop
+                    std::vector<PCB_TRACK*> run = segs, vias = { v1, v2 };
+
+                    for( PCB_TRACK* v : { v1, v2 } )
+                    {
+                        for( PCB_TRACK* s : b.Tracks() )
+                        {
+                            if( s->Type() == PCB_VIA_T || s->GetNetCode() != t->GetNetCode() )
+                                continue;
+
+                            if( s->GetStart() != v->GetPosition() && s->GetEnd() != v->GetPosition() )
+                                continue;
+
+                            VECTOR2I   far = s->GetStart() == v->GetPosition() ? s->GetEnd() : s->GetStart();
+                            PCB_TRACK* twin = viaAt( far );
+
+                            if( !twin || twin == v1 || twin == v2 || !aEdits.movable( s ) )
+                                continue;
+
+                            if( std::find( vias.begin(), vias.end(), twin ) == vias.end() )
+                                vias.push_back( twin );
+
+                            if( std::find( run.begin(), run.end(), s ) == run.end() )
+                                run.push_back( s );
+                        }
+                    }
+
                     for( PCB_TRACK* o : b.Tracks() )
                     {
                         if( o->Type() != PCB_VIA_T && o->GetNetCode() == t->GetNetCode()
                             && o->GetLayer() != t->GetLayer()
+                            && std::find( run.begin(), run.end(), o ) == run.end()
                             && ( o->HitTest( pts.front(), 1000 ) || o->HitTest( pts.back(), 1000 ) ) )
                         {
                             outer.insert( o->GetLayer() );
@@ -593,7 +622,7 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
                     }
 
                     if( !padded && joins == 2 && outer.size() == 1 && !onPlane( *outer.begin() ) )
-                        changed = tryPath( segs, { v1, v2 }, pts.front(), pts.back(), *outer.begin() );
+                        changed = tryPath( run, vias, pts.front(), pts.back(), *outer.begin() );
                 }
 
                 if( changed )
