@@ -78,6 +78,9 @@ public:
     void SetState( bool aRunning, bool aReview, const std::vector<std::pair<std::string, std::string>>& aChanges, bool aAuto,
                    int aMode, const wxString& aModel, bool aCanRestore, const std::vector<wxString>& aQueue );
 
+    /// Show the simulation bar above the prompt: {"title", "times": seconds of each warm-up frame}; null hides it.
+    void SetSim( const nlohmann::json& aSim );
+
     /// The run was rewound: remove the last message and everything after it and put its text back in the prompt box.
     void Rewind();
 

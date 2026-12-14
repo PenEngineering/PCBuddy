@@ -58,6 +58,7 @@
 #include <pcbuddy/pcb/placement_tools.h>
 #include <pcbuddy/pcb/copper_sim.h>
 #include <pcbuddy/pcb/heat_sim.h>
+#include <pcbuddy/ui/sim_overlay.h>
 #include <pcbuddy/pcb/review_tools.h>
 #include <pcbuddy/pcb/rules/register_first_set.h>
 #include <pcbuddy/core/sourcing_tools.h>
@@ -66,6 +67,8 @@
 #include <pcbuddy/core/datasheet_tools.h>
 
 #include <wx/button.h>
+#include <view/view_controls.h>
+#include <wx/timer.h>
 #include <wx/choice.h>
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
@@ -94,6 +97,32 @@ std::filesystem::path projectDir( PCB_EDIT_FRAME* aFrame )
  * Everything one editor needs to run the agent: the tools, the proposal under review, the
  * dispatcher onto the UI thread, and the worker thread.  Owned by the panel.
  */
+
+/// Calls a function every time it fires, on the UI thread
+class POLL_TIMER : public wxTimer
+{
+public:
+    explicit POLL_TIMER( std::function<void()> aDo ) : m_do( std::move( aDo ) ) {}
+    void Notify() override { m_do(); }
+
+private:
+    std::function<void()> m_do;
+};
+
+
+/// The simulation drawn on the board: kept so Show can redraw it and the mouse can read values off it
+struct SIM_STATE
+{
+    std::shared_ptr<COPPER_SIM_RESULT> copper;
+    std::shared_ptr<HEAT_SIM_RESULT>   heat;
+    double                             ambientC = 25;
+    PCB_LAYER_ID                       layer = F_Cu;
+    std::vector<float>                 blend;      ///< the warm-up temperatures shown, one per cell
+    bool                               busy = false; ///< the map is still being drawn
+    SIM_OVERLAY                        tip;        ///< the values beside the cursor
+    SIM_OVERLAY                        map;
+};
+
 
 class PCBUDDY_HOST
 {
@@ -133,6 +162,48 @@ public:
         m_routing.board = m_frame->GetBoard();
         m_routing.commit = m_edit.commit;
         m_routing.push = m_edit.push;
+
+        // The tools run on the agent thread; the canvas belongs to this one
+        auto onUi = [this]( std::function<void()> aDo )
+        {
+            m_frame->CallAfter(
+                    [aDo, alive = std::weak_ptr<int>( m_alive )]()
+                    {
+                        if( !alive.expired() )
+                            aDo();
+                    } );
+        };
+
+        m_routing.showCopper = [this, onUi]( const COPPER_SIM_RESULT& aResult )
+        {
+            auto result = std::make_shared<COPPER_SIM_RESULT>( aResult );
+
+            onUi( [this, result]()
+                  {
+                      m_sim = SIM_STATE();
+                      m_sim.copper = result;
+                      m_sim.layer = result->hottest.empty() ? F_Cu : result->hottest[0].layer;
+                      drawBusy();
+                  } );
+        };
+        m_routing.showHeat = [this, onUi]( const HEAT_SIM_RESULT& aResult, double aAmbientC )
+        {
+            auto result = std::make_shared<HEAT_SIM_RESULT>( aResult );
+
+            onUi( [this, result, aAmbientC]()
+                  {
+                      m_sim = SIM_STATE();
+                      m_sim.heat = result;
+                      m_sim.ambientC = aAmbientC;
+                      m_sim.layer = result->hottest.empty() ? F_Cu : result->hottest[0].layer;
+                      if( !result->warmup.empty() )
+                          m_sim.blend = result->warmup.back().tempC;
+                      drawBusy();
+                  } );
+        };
+        m_routing.hideSim = [this, onUi]() { onUi( [this]() { CloseSim(); } ); };
+
+        m_poll.Start( 16 );
 
         // A Manual edit of an existing track is rejectable only if its first image is kept
         m_routing.willModify = [this]( BOARD_ITEM* aItem )
@@ -302,6 +373,172 @@ public:
         m_session->CancelDispatchers();
     }
 
+    bool HasSim() const { return m_sim.copper || m_sim.heat; }
+
+    /// Called on the UI thread when a simulation arrives or goes, so the chat's bar can follow
+    void OnSim( std::function<void()> aChanged ) { m_onSim = std::move( aChanged ); }
+
+    /// The simulation bar's content: its title and the seconds of each warm-up frame; null with no simulation
+    nlohmann::json SimBar() const
+    {
+        if( m_sim.busy )
+            return { { "title", m_sim.heat ? "Board temperature" : "Copper current density" }, { "busy", true } };
+
+        if( m_sim.heat )
+        {
+            return { { "title", "Board temperature" }, { "total", m_sim.heat->warmup.empty() ? 0.0 : m_sim.heat->warmup.back().seconds } };
+        }
+
+        if( m_sim.copper )
+            return { { "title", "Copper current density" } };
+
+        return nullptr;
+    }
+
+    /// Show the bar as "rendering", then draw once the web view has had a turn to paint it
+    void drawBusy()
+    {
+        m_sim.busy = true;
+        if( m_onSim )
+            m_onSim();
+
+        m_deferred = [this]()
+        {
+            m_sim.busy = false;
+            drawSim();
+            if( m_onSim )
+                m_onSim();
+        };
+        m_defer.StartOnce( 300 );
+    }
+
+    void CloseSim()
+    {
+        RemoveSimOverlay( m_frame->GetCanvas(), m_sim.tip );
+        RemoveSimOverlay( m_frame->GetCanvas(), m_sim.map );
+        m_sim = SIM_STATE();
+
+        if( m_onSim )
+            m_onSim();
+    }
+
+    /// Show the board as it is aSeconds into the warm-up, blended linearly between the stored steps
+    void SetSimTime( double aSeconds )
+    {
+        if( !m_sim.heat || m_sim.heat->warmup.empty() )
+            return;
+
+        const std::vector<HEAT_FRAME>& w = m_sim.heat->warmup;
+        size_t                          hi = 0;
+
+        while( hi + 1 < w.size() && w[hi].seconds < aSeconds )
+            ++hi;
+
+        const size_t n = w[hi].tempC.size();
+        const double t0 = hi ? w[hi - 1].seconds : 0.0;
+        const double f = std::clamp( ( aSeconds - t0 ) / std::max( 1e-9, w[hi].seconds - t0 ), 0.0, 1.0 );
+
+        m_sim.blend.resize( n );
+
+        for( size_t k = 0; k < n; ++k )
+        {
+            const float from = hi ? w[hi - 1].tempC[k] : float( m_sim.ambientC );
+            m_sim.blend[k] = from + float( f ) * ( w[hi].tempC[k] - from );
+        }
+
+        drawSim();
+    }
+
+    const std::vector<float>* simTemps() const { return m_sim.blend.empty() ? nullptr : &m_sim.blend; }
+
+    void drawSim()
+    {
+        EDA_DRAW_PANEL_GAL* canvas = m_frame->GetCanvas();
+
+        SIM_OVERLAY old = m_sim.map;
+
+        m_sim.map.reset();
+
+        if( m_sim.heat )
+        {
+            m_sim.map = DrawHeatMap( canvas, *m_sim.heat, m_sim.ambientC, m_sim.layer, simTemps() );
+        }
+        else if( m_sim.copper )
+        {
+            double top = 0;
+
+            m_sim.map = DrawCopperMap( canvas, *m_sim.copper, true, m_sim.layer, top );
+        }
+
+        RemoveSimOverlay( canvas, old, true );
+    }
+
+    /// What is under the mouse, drawn beside the cursor
+    void pollMouse()
+    {
+        EDA_DRAW_PANEL_GAL* canvas = m_frame->GetCanvas();
+        VECTOR2D screen = canvas->GetView()->ToScreen( canvas->GetViewControls()->GetRawCursorPosition( false ) );
+        wxPoint  mouse( KiROUND( screen.x ), KiROUND( screen.y ) );
+
+        if( !m_sim.map || !canvas->IsShownOnScreen() )
+        {
+            m_lastMouse = wxPoint( -1, -1 );
+            RemoveSimOverlay( canvas, m_sim.tip );
+            return;
+        }
+
+        const double scale = canvas->GetView()->GetScale();
+
+        if( mouse == m_lastMouse && scale == m_lastScale )
+            return;
+
+        m_lastMouse = mouse;
+        m_lastScale = scale;
+        VECTOR2D at = canvas->GetView()->ToWorld( VECTOR2D( mouse.x, mouse.y ) );
+        VECTOR2I pos( KiROUND( at.x ), KiROUND( at.y ) );
+        std::vector<wxString> lines;
+
+        if( m_sim.heat )
+        {
+            double c = 0;
+
+            if( HeatAt( *m_sim.heat, m_sim.layer, pos, c, simTemps() ) )
+            {
+                lines.push_back( wxString::Format( wxS( "%.1f \u00B0C" ), c ) );
+
+                for( const HEAT_PART& part : m_sim.heat->parts )
+                {
+                    FOOTPRINT* fp = m_frame->GetBoard()->FindFootprintByReference( wxString::FromUTF8( part.ref ) );
+
+                    if( !fp || !fp->GetBoundingBox( false ).Contains( pos ) )
+                        continue;
+
+                    lines.push_back( wxString::Format( wxS( "%s  %.2f W" ), wxString::FromUTF8( part.ref ), part.watts ) );
+                    lines.push_back( wxString::Format( wxS( "board %.1f-%.1f \u00B0C" ), part.boardC[0], part.boardC[1] ) );
+
+                    if( part.rthJb >= 0 )
+                        lines.push_back( wxString::Format( wxS( "junction %.1f-%.1f \u00B0C" ), part.junctionC[0], part.junctionC[1] ) );
+
+                    break;
+                }
+            }
+        }
+        else if( const COPPER_PIECE* p = CopperAt( *m_sim.copper, m_sim.layer, pos ) )
+        {
+            lines.push_back( wxString::Format( wxS( "%.2f A/mm2" ), p->density ) );
+            lines.push_back( wxString::Format( wxS( "%.1f mV drop" ), p->drop * 1000 ) );
+        }
+
+        SIM_OVERLAY old = m_sim.tip;
+
+        m_sim.tip.reset();
+
+        if( !lines.empty() )
+            m_sim.tip = DrawTip( canvas, pos, lines );
+
+        RemoveSimOverlay( canvas, old, true );
+    }
+
     void Shutdown()
     {
         // Only this editor's own run: another editor's run may be the caller (update_pcb_from_schematic
@@ -312,6 +549,10 @@ public:
         join();
 
         // This editor leaves the session; the agent and the other editor's tools stay
+        m_poll.Stop();
+        m_defer.Stop();
+        RemoveSimOverlay( m_frame->GetCanvas(), m_sim.tip );
+        RemoveSimOverlay( m_frame->GetCanvas(), m_sim.map );
         m_session->Unsubscribe( m_subscription );
         m_session->ClearDispatcher( &m_dispatcher );
         m_session->Tools().Unregister( TOOL_DOMAIN::PCB );
@@ -571,6 +812,20 @@ private:
     PCB_EDIT_SESSION               m_edit;
     SETTINGS_CHECKPOINT            m_runSettings; ///< the latest Auto run's settings changes, for undoing the run
     ROUTING_SESSION                m_routing;
+    SIM_STATE                      m_sim; ///< the simulation the agent last ran
+    std::function<void()>          m_onSim;
+    wxPoint                        m_lastMouse;
+    double                         m_lastScale = 0;
+    POLL_TIMER                     m_poll{ [this]() { pollMouse(); } };
+    std::function<void()>          m_deferred;
+    POLL_TIMER                     m_defer{ [this]()
+                                            {
+                                                auto f = std::move( m_deferred );
+                                                m_deferred = nullptr;
+
+                                                if( f )
+                                                    f();
+                                            } };
     OUTPUT_SESSION                 m_output;
     std::unique_ptr<BOARD_COMMIT>  m_commit;
     std::unique_ptr<PCB_REVIEW>    m_review;
@@ -699,6 +954,7 @@ PCBUDDY_PANEL::PCBUDDY_PANEL( PCB_EDIT_FRAME* aFrame ) :
 
     auto* root = new wxBoxSizer( wxVERTICAL );
     root->Add( m_log, 1, wxEXPAND );
+
     SetSizer( root );
 
     // Show the conversation this project left off with, in the mode it was last in
@@ -767,6 +1023,17 @@ void PCBUDDY_PANEL::onAction( const wxString& aAction, const wxString& aArg )
     else if( aAction == wxS( "reject" ) )
     {
         Resolve( false );
+    }
+    else if( aAction == wxS( "simclose" ) )
+    {
+        m_host->CloseSim();
+    }
+    else if( aAction == wxS( "simframe" ) )
+    {
+        double s = -1;
+
+        if( aArg.ToCDouble( &s ) )
+            m_host->SetSimTime( s );
     }
     else if( aAction == wxS( "revert" ) )
     {
@@ -1013,6 +1280,7 @@ void PCBUDDY_PANEL::Attach()
     // The host binds the frame's current board, so a new board needs a new host
     m_host = std::make_unique<PCBUDDY_HOST>( m_frame, [this]( PCBUDDY_CHAT_VIEW::KIND aKind, const wxString& aText ) { m_log->Add( aKind, aText ); },
                                            [this]() { updateButtons(); startQueued(); } );
+    m_host->OnSim( [this]() { m_log->SetSim( m_host->SimBar() ); } );
 }
 
 

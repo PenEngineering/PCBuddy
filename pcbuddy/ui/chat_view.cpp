@@ -473,6 +473,12 @@ void PCBUDDY_CHAT_VIEW::SetState( bool aRunning, bool aReview, const std::vector
 }
 
 
+void PCBUDDY_CHAT_VIEW::SetSim( const nlohmann::json& aSim )
+{
+    run( wxS( "setSim(" ) + wxString::FromUTF8( aSim.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace ) ) + wxS( ");" ) );
+}
+
+
 void PCBUDDY_CHAT_VIEW::SetInput( const wxString& aText )
 {
     run( wxS( "setInput(" )

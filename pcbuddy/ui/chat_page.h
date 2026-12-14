@@ -85,6 +85,14 @@ code { font-family: var(--mono); font-size: 12px; background: var(--code); paddi
 .btn:hover { border-color: var(--accent); }
 .btn.pri { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 .btn.sm { padding: 0 8px; font-size: 12px; }
+#sim { border-top: 1px solid var(--line); background: var(--panel2); padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 6px; } #sim .bar { display: flex; align-items: center; gap: 8px; } #sim b { flex: 1; font-size: 12px; font-weight: 600; letter-spacing: .02em; } #sr .btn { width: 26px; padding: 2px 0; text-align: center; } #sr input, #so input { flex: 1; min-width: 0; accent-color: var(--accent, #4a8cff); } #st { min-width: 96px; text-align: right; font: 11px var(--mono); color: var(--muted); white-space: nowrap; } #sim[hidden], #sr[hidden] { display: none; }
+#so[hidden] { display: none; }
+#so { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+#so .opt { width: 40px; }
+.seg { display: flex; flex-wrap: wrap; gap: 3px; }
+.seg button { font: 11px var(--mono); padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--code); color: var(--fg); cursor: pointer; }
+.seg button:hover { border-color: var(--accent); }
+.seg button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 #chg { border-top: 1px solid var(--line); background: var(--panel2); padding: 6px 10px; }
 #chg .bar, .file { display: flex; align-items: center; gap: 6px; }
 #chg b { flex: 1; font-weight: 600; }
@@ -133,6 +141,7 @@ code { font-family: var(--mono); font-size: 12px; background: var(--code); paddi
 <div class="head"><svg class="logo" width="18" height="18" viewBox="0 0 64 64"><rect x="6" y="6" width="52" height="52" rx="12" fill="none" stroke="currentColor" stroke-width="5"/><circle class="eye" cx="23" cy="26" r="5" fill="currentColor"/><circle class="eye" cx="41" cy="26" r="5" fill="currentColor"/><path d="M21 41l5 5h12l5-5" fill="none" stroke="var(--accent)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg><b>PCBuddy</b><small id="tok" hidden></small><span id="ring" title="" hidden></span><button class="ico" id="hist" title="Chat history"><svg width="15" height="15" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.5V8l2.5 1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button><button class="ico" id="new" title="New chat">+</button></div>
 <div id="hl" hidden></div>
 <div id="m"></div>
+<div id="sim" hidden><div class="bar"><b id="sn"></b><button class="btn sm" id="sx" title="Remove the map from the board">&#10005;</button></div><div class="bar" id="sr"><button class="btn sm" id="sp" title="Play the warm-up">&#9654;</button><input type="range" id="ss" min="0" max="1000" value="1000"><span id="st"></span></div><div id="so"><div class="bar"><span class="opt">Span</span><div class="seg" id="sc"></div></div><div class="bar"><span class="opt">Speed</span><input type="range" id="sv" min="-100" max="100" value="0" title="Play speed, 0.1x to 10x"><span id="sw">1x</span></div></div></div>
 <div id="chg" hidden><div class="bar"><b id="cn"></b><button class="btn sm" id="rej">Undo all</button><button class="btn sm pri" id="acc">Keep all</button></div><div id="files"></div></div>
 <div id="rev" hidden><button class="link" id="rv">Revert run</button></div>
 <div id="stat" hidden><svg class="logo" width="16" height="16" viewBox="0 0 64 64"><rect x="6" y="6" width="52" height="52" rx="12" fill="none" stroke="currentColor" stroke-width="5"/><circle class="eye" cx="23" cy="26" r="5" fill="currentColor"/><circle class="eye" cx="41" cy="26" r="5" fill="currentColor"/><path d="M21 41l5 5h12l5-5" fill="none" stroke="var(--accent)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><circle r="3.5" fill="#a8f0cf"><animateMotion dur="1.8s" repeatCount="indefinite" path="M21 41l5 5h12l5-5"/></circle></svg><span></span></div>
@@ -299,6 +308,34 @@ function sync() {
   const stop = st.running && !inp.value.trim() && !imgs.length;
   $('send').innerHTML = stop ? STOP : SEND; $('send').title = stop ? 'Stop' : (st.running ? 'Add to queue' : 'Send');
 }
+const fmtT = s => s < 60 ? s.toFixed(s < 10 ? 1 : 0) + " s" : (s / 60).toFixed(1) + " min";
+let simTotal = 0, simCap = 0, simSpeed = 1, simTimer = 0;
+const CAPS = [10, 60, 300, 1800, 7200, 43200];
+function simStop() { clearInterval(simTimer); simTimer = 0; $("sp").textContent = "▶"; }
+function simAt() { return +$("ss").value / 1000 * simCap; }
+function simShow() { $("st").textContent = fmtT(simAt()) + " / " + fmtT(simCap); post("simframe", simAt().toFixed(2)); }
+function seg(id, items, cur, pick) {
+  const el = $(id); el.innerHTML = "";
+  items.forEach(([v, l]) => { const b = document.createElement("button"); b.textContent = l; b.className = v === cur ? "on" : ""; b.onclick = () => { pick(v); seg(id, items, v, pick); }; el.appendChild(b); });
+}
+function setSpan(v) { simCap = v; $("ss").value = 1000; simShow(); }
+function setSim(o) {
+  simStop(); $("sim").hidden = !o; if (!o) return;
+  $("sn").textContent = o.title + (o.busy ? " — rendering…" : ""); simTotal = o.total || 0; $("sr").hidden = $("so").hidden = !simTotal;
+  if (!simTotal) return;
+  simCap = simTotal; $("ss").value = 1000; $("st").textContent = fmtT(simCap) + " / " + fmtT(simCap);
+  seg("sc", CAPS.filter(c => c < simTotal * 0.95).map(c => [c, fmtT(c)]).concat([[simTotal, "Full"]]), simTotal, setSpan);
+  $("sv").oninput = () => { simSpeed = Math.pow(10, +$("sv").value / 100); $("sw").textContent = (simSpeed < 1 ? simSpeed.toFixed(2) : simSpeed.toFixed(1)).replace(/\.?0+$/, "") + "x"; };
+}
+$("sx").onclick = () => post("simclose");
+$("ss").oninput = simShow;
+$("sp").onclick = () => {
+  if (simTimer) { simStop(); return; }
+  if (+$("ss").value >= 1000) $("ss").value = 0;
+  $("sp").textContent = "❚❚";
+  // 1x runs the whole span in 20 s
+  simTimer = setInterval(() => { const v = Math.min(1000, +$("ss").value + 1000 / 20 / 7 * simSpeed); $("ss").value = v; simShow(); if (v >= 1000) simStop(); }, 143);
+};
 function setState(s) {
   if (!s.running) entries.forEach(e => { if (e.k === 'ask' && e.a === 0) e.a = 2; });
   st = s; const n = s.changes.length; $('chg').hidden = !(s.review && n > 0);
