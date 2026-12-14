@@ -45,6 +45,7 @@
 #include <pcbuddy/agent/tool_registry.h>
 #include <pcbuddy/pcb/copper_sim.h>
 #include <pcbuddy/pcb/heat_sim.h>
+#include <pcbuddy/ui/sim_overlay.h>
 
 #include <algorithm>
 #include <cmath>
@@ -56,7 +57,6 @@ namespace
 {
 
 const wxString WINDOW_NAME = wxS( "PCBuddyCopperSim" );
-constexpr int  SHADES = 32;
 
 enum COLUMN
 {
@@ -64,16 +64,6 @@ enum COLUMN
     COL_AMPS,
     COL_DROP
 };
-
-
-/// Blue, through green, to red.
-KIGFX::COLOR4D shade( int aShade )
-{
-    double t = double( aShade ) / ( SHADES - 1 );
-
-    return KIGFX::COLOR4D( std::clamp( 2 * t - 1, 0.0, 1.0 ), 1 - std::abs( 2 * t - 1 ),
-                           std::clamp( 1 - 2 * t, 0.0, 1.0 ), 0.85 );
-}
 
 
 /// A number as typed, with either decimal mark.
@@ -138,62 +128,14 @@ public:
     ~HEAT_PAGE() override { Erase(); }
 
     /// Take the heatmap off the board.
-    void Erase()
-    {
-        if( m_overlay && m_canvas )
-        {
-            m_overlay->Clear();
-            m_canvas->GetView()->Remove( m_overlay.get() );
-            m_canvas->Refresh();
-        }
-
-        m_overlay.reset();
-    }
+    void Erase() { RemoveSimOverlay( m_canvas, m_overlay ); }
 
     void Draw()
     {
         Erase();
 
-        if( m_layer->GetSelection() == wxNOT_FOUND )
-            return;
-
-        const PCB_LAYER_ID layer = m_layers[m_layer->GetSelection()];
-        const double       low = m_ambientC;
-        const double       span = std::max( m_result.hottest.front().tempC - low, 1e-9 );
-
-        auto shadeOf = [&]( const HEAT_CELL& c )
-        { return std::clamp( int( ( c.tempC - low ) / span * SHADES ), 0, SHADES - 1 ); };
-
-        m_overlay = m_canvas->GetView()->MakeOverlay();
-        m_overlay->SetIsFill( true );
-        m_overlay->SetIsStroke( false );
-
-        const auto& cells = m_result.cells;
-
-        // Cells come in rows, so a run of one colour is one rectangle
-        for( size_t i = 0; i < cells.size(); ++i )
-        {
-            const HEAT_CELL& c = cells[i];
-
-            if( c.layer != layer )
-                continue;
-
-            size_t last = i;
-
-            while( last + 1 < cells.size() && cells[last + 1].layer == layer && cells[last + 1].pos.y == c.pos.y
-                   && cells[last + 1].pos.x == cells[last].pos.x + c.side && shadeOf( cells[last + 1] ) == shadeOf( c ) )
-            {
-                ++last;
-            }
-
-            VECTOR2I half( c.side / 2, c.side / 2 );
-            m_overlay->SetFillColor( shade( shadeOf( c ) ) );
-            m_overlay->Rectangle( c.pos - half, cells[last].pos + half );
-            i = last;
-        }
-
-        m_canvas->GetView()->Update( m_overlay.get() );
-        m_canvas->Refresh();
+        if( m_layer->GetSelection() != wxNOT_FOUND )
+            m_overlay = DrawHeatMap( m_canvas, m_result, m_ambientC, m_layers[m_layer->GetSelection()] );
     }
 
 private:
@@ -516,18 +458,7 @@ private:
         m_status->GetParent()->Layout();
     }
 
-    void removeOverlay()
-    {
-        // At exit the canvas can go before this window
-        if( m_overlay && m_canvas )
-        {
-            m_overlay->Clear();
-            m_canvas->GetView()->Remove( m_overlay.get() );
-            m_canvas->Refresh();
-        }
-
-        m_overlay.reset();
-    }
+    void removeOverlay() { RemoveSimOverlay( m_canvas, m_overlay ); } // the canvas can go before this window
 
     void clearResult()
     {
@@ -622,71 +553,13 @@ private:
         if( m_layer->GetSelection() == wxNOT_FOUND )
             return;
 
-        const PCB_LAYER_ID  layer = m_layers[m_layer->GetSelection()];
-        const bool          density = m_show->GetSelection() == 0;
-        std::vector<double> values;
+        const bool density = m_show->GetSelection() == 0;
+        double     top = 0;
 
-        auto valueOf = [&]( const COPPER_PIECE& p ) { return density ? p.density : p.drop; };
+        m_overlay = DrawCopperMap( m_canvas, m_result, density, m_layers[m_layer->GetSelection()], top );
 
-        // One scale for every layer.  The hottest 1 % share the top colour, or a single corner would
-        // leave the rest of the board blue.
-        for( const COPPER_PIECE& p : m_result.pieces )
-        {
-            if( valueOf( p ) >= 0 )
-                values.push_back( valueOf( p ) );
-        }
-
-        if( values.empty() )
+        if( !m_overlay )
             return;
-
-        size_t rank = ( values.size() - 1 ) * ( density ? 0.99 : 1.0 );
-        std::nth_element( values.begin(), values.begin() + rank, values.end() );
-
-        const double top = std::max( values[rank], 1e-12 );
-
-        auto shadeOf = [&]( const COPPER_PIECE& p )
-        { return std::clamp( int( valueOf( p ) / top * SHADES ), 0, SHADES - 1 ); };
-
-        m_overlay = m_canvas->GetView()->MakeOverlay();
-        m_overlay->SetIsFill( true );
-        m_overlay->SetIsStroke( false );
-
-        // Cells come in rows, so a run of one colour is one rectangle
-        const auto& pieces = m_result.pieces;
-
-        for( size_t i = 0; i < pieces.size(); ++i )
-        {
-            const COPPER_PIECE& p = pieces[i];
-
-            if( p.layer != layer || valueOf( p ) < 0 )
-                continue;
-
-            m_overlay->SetFillColor( shade( shadeOf( p ) ) );
-            m_overlay->SetStrokeColor( shade( shadeOf( p ) ) );
-
-            if( p.a != p.b )
-            {
-                m_overlay->Segment( p.a, p.b, p.width );
-                continue;
-            }
-
-            size_t last = i;
-
-            while( last + 1 < pieces.size() && pieces[last + 1].layer == layer
-                   && pieces[last + 1].a == pieces[last + 1].b && pieces[last + 1].a.y == p.a.y
-                   && pieces[last + 1].a.x == pieces[last].a.x + p.width && valueOf( pieces[last + 1] ) >= 0
-                   && shadeOf( pieces[last + 1] ) == shadeOf( p ) )
-            {
-                ++last;
-            }
-
-            VECTOR2I half( p.width / 2, p.width / 2 );
-            m_overlay->Rectangle( p.a - half, pieces[last].a + half );
-            i = last;
-        }
-
-        m_canvas->GetView()->Update( m_overlay.get() );
-        m_canvas->Refresh();
 
         wxString text = density ? wxString::Format( _( "Blue is 0, red is %.1f A/mm² or more." ), top )
                                 : wxString::Format( _( "Blue is 0, red is %.2f mV lost." ), top * 1e3 );

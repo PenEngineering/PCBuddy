@@ -848,6 +848,9 @@ json simulate( ROUTING_SESSION& aS, const json& aArgs )
 
     COPPER_SIM_RESULT r = SimulateCopper( *aS.board, in );
 
+    if( aS.showCopper )
+        aS.showCopper( r );
+
     json out = { { "loads", json::array() }, { "hottest", json::array() },          { "vias", json::array() },
                  { "assumed", r.assumed },   { "loss_mw", rounded( r.lossW * 1e3 ) }, { "grid_mm", rounded( r.gridMm ) } };
 
@@ -924,4 +927,20 @@ void RegisterCopperSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
     };
 
     aTools.Register( std::move( tool ) );
+
+    PCBUDDY_TOOL hide;
+
+    hide.name = "hide_simulation_map";
+    hide.description = "Take the heatmap that simulate_copper or simulate_heat drew off the board.";
+    hide.inputSchema = json::parse( R"({"type":"object","properties":{}})" );
+    hide.domain = TOOL_DOMAIN::PCB;
+    hide.run = [&aS]( const json& )
+    {
+        if( aS.hideSim )
+            aS.hideSim();
+
+        return json{ { "hidden", true } };
+    };
+
+    aTools.Register( std::move( hide ) );
 }

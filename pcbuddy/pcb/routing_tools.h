@@ -30,6 +30,8 @@ class BOARD;
 class BOARD_ITEM;
 class BOARD_COMMIT;
 class TOOL_REGISTRY;
+struct COPPER_SIM_RESULT;
+struct HEAT_SIM_RESULT;
 
 
 /// What the routing tools need from the editor: the board, the current call's commit and a way to push it.
@@ -39,6 +41,9 @@ struct ROUTING_SESSION
     std::function<BOARD_COMMIT&()> commit; ///< the call's commit; edit tools stage into it
     std::function<void()>          push;   ///< applies the commit, so connectivity is current after it
     std::function<void( BOARD_ITEM* )> willModify; ///< called with an item just before the tools Modify() it; null when unused
+    std::function<void( const COPPER_SIM_RESULT& )>       showCopper; ///< draws a copper simulation on the board; null when unused
+    std::function<void( const HEAT_SIM_RESULT&, double )> showHeat;   ///< the same for heat, with the air temperature
+    std::function<void()>                                  hideSim;    ///< takes the simulation off the board
     FINDING_STORE                  findings;
     RULE_ENGINE                    engine;
 };
