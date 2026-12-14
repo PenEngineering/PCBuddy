@@ -814,6 +814,25 @@ NET_ROUTE NET_ROUTER::Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromP
         }
     }
 
+    // The windows above stop short of a way round that leaves the ends' neighbourhood: a path
+    // that still hops layers gets one try over the whole board, and the cheaper path is kept
+    if( best && m_wide
+        && std::any_of( best->built.items.begin(), best->built.items.end(),
+                        []( const auto& i ) { return i->Type() == PCB_VIA_T; } ) )
+    {
+        bool  retry = false;
+        float pathCost = 0;
+        bool  strip = false;
+        out = routeIn( aFrom, aFromPos, aTo, aToPos, m_board.GetBoardEdgesBoundingBox(), neck, aCongestion, retry,
+                       pathCost, strip );
+
+        if( out.failure.empty() && pathCost < bestCost )
+        {
+            out.strip = strip;
+            best = std::move( out );
+        }
+    }
+
     return best ? std::move( *best ) : std::move( out );
 }
 

@@ -1458,6 +1458,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     std::map<int, std::map<std::string, std::string>>    failures; ///< net -> "from -> to" -> reason
 
     float viaScale = 1; ///< what a via costs, against the usual: raised while improving
+    bool  wideSearch = false; ///< a hopping path is searched again over the whole board
 
     auto routeNet = [&]( NETINFO_ITEM* aNet, bool aRipUp, std::set<NETINFO_ITEM*>& aRipped )
     {
@@ -1493,6 +1494,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
                 router = std::make_unique<NET_ROUTER>( b, *aNet, arcs, soft, planeLayers );
                 router->SetViaScale( viaScale );
+                router->SetWide( wideSearch );
             }
 
             NET_ROUTE route = router->Route( *from, aFromPos, *to, aToPos, aRipUp ? &congestion : nullptr );
@@ -2063,7 +2065,13 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             failures[code] = had;
             b.GetConnectivity()->RecalculateRatsnest();
         }
+
+        // The plain sweeps are spent: hopping nets look over the whole board for a way round
+        if( !gain && !wideSearch )
+            gain = wideSearch = true;
     }
+
+    wideSearch = false;
 
     // A net that hops layers may push through other nets' copper to stop hopping; they route
     // again, and the whole is kept only when the board has fewer vias and nothing opened
@@ -2131,7 +2139,12 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             restore( was );
             failures = had;
         }
+
+        if( !gain && !wideSearch )
+            gain = wideSearch = true;
     }
+
+    wideSearch = false;
 
     viaScale = 1;
 
