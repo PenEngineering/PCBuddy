@@ -40,6 +40,8 @@ add_executable( qa_pcbuddy
     test_output_tools.cpp
     test_view_tools.cpp
     test_zone_tools.cpp
+    test_copper_sim.cpp
+    test_heat_sim.cpp
     test_pcb_review.cpp
     test_routing_acceptance.cpp
     test_routing_lab.cpp

@@ -56,6 +56,8 @@
 #include <pcbuddy/pcb/output_tools.h>
 #include <pcbuddy/pcb/routing_tools.h>
 #include <pcbuddy/pcb/placement_tools.h>
+#include <pcbuddy/pcb/copper_sim.h>
+#include <pcbuddy/pcb/heat_sim.h>
 #include <pcbuddy/pcb/review_tools.h>
 #include <pcbuddy/pcb/rules/register_first_set.h>
 #include <pcbuddy/core/sourcing_tools.h>
@@ -157,6 +159,8 @@ public:
         // The routing reports and review_design run the coded rules; without this the engine holds none
         RegisterFirstSet( m_routing.engine );
         RegisterReviewTools( m_session->Tools(), m_routing );
+        RegisterCopperSimTools( m_session->Tools(), m_routing );
+        RegisterHeatSimTools( m_session->Tools(), m_routing );
         RegisterSourcingTools( m_session->Tools() );
         RegisterWebTools( m_session->Tools() );
 

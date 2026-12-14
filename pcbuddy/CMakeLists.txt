@@ -89,6 +89,8 @@ add_library( pcbuddy_pcb STATIC
     pcb/rules/register_first_set.cpp
     pcb/placement_tools.cpp
     pcb/review_tools.cpp
+    pcb/copper_sim.cpp
+    pcb/heat_sim.cpp
 )
 set_target_properties( pcbuddy_pcb PROPERTIES POSITION_INDEPENDENT_CODE ON )
 target_compile_definitions( pcbuddy_pcb PRIVATE PCBNEW )
@@ -99,7 +101,7 @@ target_include_directories( pcbuddy_pcb PUBLIC
     ${CMAKE_SOURCE_DIR}/thirdparty/nlohmann_json
     $<TARGET_PROPERTY:kicommon,INTERFACE_INCLUDE_DIRECTORIES>
 )
-target_link_libraries( pcbuddy_pcb PUBLIC pcbuddy_model kipcbuddy )
+target_link_libraries( pcbuddy_pcb PUBLIC pcbuddy_model kipcbuddy eigen )
 
 # Schematic tools: need SCHEMATIC, so they link into the eeschema kiface (and qa_pcbuddy_sch)
 add_library( pcbuddy_sch STATIC
