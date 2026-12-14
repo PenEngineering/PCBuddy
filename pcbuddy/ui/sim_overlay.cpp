@@ -20,6 +20,7 @@
 
 #include <pcbuddy/ui/sim_overlay.h>
 
+#include <base_units.h>
 #include <class_draw_panel_gal.h>
 #include <geometry/seg.h>
 #include <gal/graphics_abstraction_layer.h>
@@ -288,6 +289,23 @@ SIM_OVERLAY DrawCopperMap( EDA_DRAW_PANEL_GAL* aCanvas, const COPPER_SIM_RESULT&
         VECTOR2I half( p.width / 2, p.width / 2 );
         overlay->Rectangle( p.a - half, pieces[last].a + half );
         i = last;
+    }
+
+    // Red outlines on what carries more than its IPC-2221 rating: tracks on this layer, vias on any
+    overlay->SetIsFill( false );
+    overlay->SetStrokeColor( KIGFX::COLOR4D( 1.0, 0.0, 0.0, 1.0 ) );
+    overlay->SetLineWidth( pcbIUScale.mmToIU( 0.1 ) );
+
+    for( const COPPER_PIECE& p : pieces )
+    {
+        if( p.layer == aLayer && p.a != p.b && p.rated > 0 && p.amps > p.rated )
+            overlay->Segment( p.a, p.b, p.width + pcbIUScale.mmToIU( 0.2 ) );
+    }
+
+    for( const COPPER_VIA& via : aResult.vias )
+    {
+        if( via.rated > 0 && via.amps > via.rated )
+            overlay->Circle( via.pos, pcbIUScale.mmToIU( 0.5 ) );
     }
 
     aCanvas->GetView()->Update( overlay.get() );
