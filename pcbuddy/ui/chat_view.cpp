@@ -30,6 +30,7 @@
 #include <math/util.h>
 
 #include <fstream>
+#include <sstream>
 #include <wx/base64.h>
 #include <wx/filedlg.h>
 #include <wx/image.h>
@@ -411,7 +412,7 @@ wxString PCBUDDY_CHAT_VIEW::ToolStatus( const nlohmann::json& aCall )
 
 void PCBUDDY_CHAT_VIEW::Add( KIND aKind, const wxString& aText, const std::vector<AGENT_IMAGE>& aImages )
 {
-    static const char* names[] = { "user", "text", "tool", "err", "note", "end", "ask", "usage", "live" };
+    static const char* names[] = { "user", "text", "tool", "err", "note", "end", "ask", "usage", "live", "fail" };
 
     // The thumbnails travel with the message, so a queued message shows its own pictures
     nlohmann::json thumbs = nlohmann::json::array();
@@ -516,6 +517,36 @@ void PCBUDDY_CHAT_VIEW::ShowTranscript( const nlohmann::json& aMessages )
 }
 
 
+void PCBUDDY_CHAT_VIEW::ShowUsage( PCBUDDY_SESSION& aSession )
+{
+    std::string usage = aSession.Usage();
+
+    if( usage.empty() )
+        return;
+
+    // "used/window/compact_at" with a trailing "/e" when estimated
+    long        used = 0, window = 0, compactAt = 0;
+    std::string estimated;
+    char        slash = 0;
+    std::istringstream in( usage );
+
+    in >> used >> slash >> window >> slash >> compactAt;
+    std::getline( in, estimated );
+
+    if( aSession.HasAgent() )
+    {
+        window = aSession.Agent().Window();
+        compactAt = aSession.Agent().CompactAt();
+    }
+    else
+    {
+        compactAt = PCBuddyAutoCompact();
+    }
+
+    Add( USAGE, wxString::Format( wxS( "%ld/%ld/%ld%s" ), used, window, compactAt, estimated ) );
+}
+
+
 bool PCBUDDY_CHAT_VIEW::HandleHistory( const wxString& aAction, const wxString& aArg, PCBUDDY_SESSION& aSession,
                                      bool aRunning )
 {
@@ -544,7 +575,10 @@ bool PCBUDDY_CHAT_VIEW::HandleHistory( const wxString& aAction, const wxString& 
             nlohmann::json messages = aSession.OpenChat( aArg.utf8_string() );
 
             if( !messages.is_null() )
+            {
                 ShowTranscript( messages );
+                ShowUsage( aSession );
+            }
         }
     }
     else if( aAction == wxS( "compact" ) )
@@ -573,6 +607,7 @@ bool PCBUDDY_CHAT_VIEW::HandleHistory( const wxString& aAction, const wxString& 
 
         Add( NOTE, tokens > 0 ? wxString::Format( _( "Auto-compress at %ldk tokens." ), tokens / 1000 )
                               : wxString( _( "Auto-compress is off." ) ) );
+        ShowUsage( aSession );
     }
     else if( aAction == wxS( "export" ) )
     {

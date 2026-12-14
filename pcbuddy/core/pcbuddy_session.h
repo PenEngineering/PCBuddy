@@ -137,6 +137,13 @@ public:
     /// The file the current chat is saved to, for CreateAgent().
     std::filesystem::path ActiveChatFile() const { return m_chatFile; }
 
+    /// Keep the provider's latest "used/window/compact_at" token report beside the current chat.
+    void SaveUsage( const std::string& aUsage ) const;
+
+    /// What the context ring shows for the current chat: the saved report, else an estimate from the
+    /// saved messages marked with a trailing "/e"; empty for an empty chat.
+    std::string Usage() const;
+
     /// Saved chats, newest first.  Empty ones are not listed.
     std::vector<CHAT_INFO> Chats() const;
 

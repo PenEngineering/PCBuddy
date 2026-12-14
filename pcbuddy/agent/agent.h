@@ -88,6 +88,12 @@ public:
     /// when asked with CompactNext().
     void SetAutoCompact( long aTokens ) { m_autoCompact = aTokens; }
 
+    /// The model's context window in tokens.
+    long Window() const;
+
+    /// Where auto-compress starts, in tokens; 0 when it is off.
+    long CompactAt() const;
+
 private:
     void runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::vector<AGENT_IMAGE>& aImages );
     void emit( const nlohmann::json& aEvent ) { m_sink( aEvent ); }

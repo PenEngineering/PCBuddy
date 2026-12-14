@@ -556,6 +556,18 @@ void AGENT::rollbackTo( size_t aSize )
 }
 
 
+long AGENT::Window() const
+{
+    return contextWindow( m_backend );
+}
+
+
+long AGENT::CompactAt() const
+{
+    return m_autoCompact > 0 ? compactPoint() : 0;
+}
+
+
 long AGENT::compactPoint() const
 {
     long most = static_cast<long>( SUMMARIZE_SHARE * contextWindow( m_backend ) );

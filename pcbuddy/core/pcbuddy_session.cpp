@@ -130,6 +130,14 @@ std::filesystem::path summaryFile( const std::filesystem::path& aChat )
 }
 
 
+/// Beside a chat file, the provider's last token report: chat-20261202-181530.usage
+std::filesystem::path usageFile( const std::filesystem::path& aChat )
+{
+    std::filesystem::path file = aChat;
+    return file.replace_extension( ".usage" );
+}
+
+
 std::time_t modified( const std::filesystem::path& aFile )
 {
     std::error_code ec;
@@ -301,9 +309,39 @@ void PCBUDDY_SESSION::DeleteChat( const std::string& aId )
     std::error_code       ec;
     std::filesystem::remove( file, ec );
     std::filesystem::remove( summaryFile( file ), ec );
+    std::filesystem::remove( usageFile( file ), ec );
 
     if( file == m_chatFile )
         NewChat();
+}
+
+
+void PCBUDDY_SESSION::SaveUsage( const std::string& aUsage ) const
+{
+    if( m_chatFile.empty() )
+        return;
+
+    std::error_code ec;
+    std::filesystem::create_directories( m_chatFile.parent_path(), ec );
+    std::ofstream( usageFile( m_chatFile ), std::ios::binary | std::ios::trunc ) << aUsage;
+}
+
+
+std::string PCBUDDY_SESSION::Usage() const
+{
+    std::ifstream in( usageFile( m_chatFile ), std::ios::binary );
+    std::string   saved;
+
+    if( in && std::getline( in, saved ) && !saved.empty() )
+        return saved;
+
+    nlohmann::json messages = CHAT_STORE::DropLargeImages( CHAT_STORE::Load( m_chatFile ) );
+
+    if( !messages.is_array() || messages.empty() )
+        return std::string();
+
+    // About four characters to a token
+    return std::to_string( messages.dump().size() / 4 ) + "/0/0/e";
 }
 
 

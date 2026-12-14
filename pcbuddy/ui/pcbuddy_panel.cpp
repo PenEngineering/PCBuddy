@@ -764,6 +764,9 @@ private:
             m_log( PCBUDDY_CHAT_VIEW::LIVE, wxString::FromUTF8( aEvent.value( "line", "" ) ) );
         else if( type == "tool_result" )
         {
+            if( !aEvent.value( "ok", true ) )
+                m_log( PCBUDDY_CHAT_VIEW::FAIL, wxEmptyString );
+
             m_log( PCBUDDY_CHAT_VIEW::LIVE, wxEmptyString ); // back to thinking
             m_changed();                                  // the review list, live while the run goes on
         }
@@ -790,8 +793,12 @@ private:
                         + usage.value( "cache_creation_input_tokens", 0 ) + usage.value( "output_tokens", 0 );
 
             if( used > 0 )
-                m_log( PCBUDDY_CHAT_VIEW::USAGE, wxString::Format( wxS( "%ld/%ld/%ld" ), used, aEvent.value( "window", 0L ),
-                                                                  aEvent.value( "compact_at", 0L ) ) );
+            {
+                wxString report = wxString::Format( wxS( "%ld/%ld/%ld" ), used, aEvent.value( "window", 0L ),
+                                                    aEvent.value( "compact_at", 0L ) );
+                m_session->SaveUsage( report.ToStdString() );
+                m_log( PCBUDDY_CHAT_VIEW::USAGE, report );
+            }
         }
     }
 
@@ -962,6 +969,8 @@ PCBUDDY_PANEL::PCBUDDY_PANEL( PCB_EDIT_FRAME* aFrame ) :
     // Show the conversation this project left off with, in the mode it was last in
     nlohmann::json messages = CHAT_STORE::Load( sessionOf( m_frame )->ActiveChatFile() );
     m_log->ShowTranscript( messages );
+
+    m_log->ShowUsage( *sessionOf( m_frame ) );
 
     if( int mode = CHAT_STORE::LastMode( messages ); mode >= 0 )
         m_mode = mode;

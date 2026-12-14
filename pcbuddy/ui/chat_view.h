@@ -56,7 +56,8 @@ public:
         END,   ///< the agent finished a reply; the next TEXT starts a new message
         ASK,   ///< the agent waits for Allow once or Skip before a tool; the text describes the call
         USAGE, ///< tokens now in the conversation, as decimal text, for the context ring
-        LIVE   ///< what the agent is doing right now, for the status line: its latest thought or tool
+        LIVE,  ///< what the agent is doing right now, for the status line: its latest thought or tool
+        FAIL   ///< the latest TOOL failed; the text is unused
     };
 
     explicit PCBUDDY_CHAT_VIEW( wxWindow* aParent );
@@ -83,6 +84,10 @@ public:
 
     /// The run was rewound: remove the last message and everything after it and put its text back in the prompt box.
     void Rewind();
+
+    /// Show the context ring for \a aSession's current chat, with the window and auto-compress point as
+    /// they are now.  Nothing is shown for an empty chat.
+    void ShowUsage( PCBUDDY_SESSION& aSession );
 
     /// Replace the page's conversation with a saved one.
     void ShowTranscript( const nlohmann::json& aMessages );
