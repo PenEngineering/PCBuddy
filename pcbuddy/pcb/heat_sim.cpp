@@ -46,6 +46,8 @@ namespace
 
 constexpr double K_COPPER = 390;    // W/mK
 constexpr double K_LAMINATE = 0.3;  // W/mK
+constexpr double C_COPPER = 3.45e6; // J/m3K
+constexpr double C_LAMINATE = 1.9e6;
 constexpr double AIR[] = { 12, 10, 8 }; // W/m2K per face: cool, middle, warm
 constexpr double PLATING_MM = 0.02;
 constexpr int    POLY_ERROR = 5000;
@@ -320,6 +322,7 @@ private:
         std::vector<Eigen::Triplet<double>> entries;
         Eigen::VectorXd                     face = Eigen::VectorXd::Zero( rows ); // m2 open to the air
         Eigen::VectorXd                     watts = Eigen::VectorXd::Zero( rows );
+        Eigen::VectorXd                     capacity = Eigen::VectorXd::Zero( rows ); // J/K
 
         auto join = [&]( int aA, int aB, double aG )
         {
@@ -359,6 +362,9 @@ private:
 
                 if( l + 1 < layers )
                     join( row, row + m_cells, K_LAMINATE * side * side * board / m_gap[l] + m_barrels[l][i] );
+
+                capacity[row] = side * side * ( C_COPPER * m_thick[l] * std::min( 1.0f, m_copper[l].cover[i] )
+                                                + C_LAMINATE * laminate * board );
 
                 // Both outside faces
                 if( l == 0 || l == layers - 1 )
@@ -401,6 +407,7 @@ private:
             {
                 m_out.outW = AIR[run] * face.dot( rise );
                 keepCells( rise );
+                warmUp( conduction, AIR[run] * face, capacity, watts, rise );
                 continue;
             }
 
@@ -456,6 +463,61 @@ private:
         }
     }
 
+    /**
+     * The board heating up from ambient with the parts on, by implicit Euler steps: small ones first, where the
+     * parts' own corner heats in seconds, then larger ones for the board as a whole.  The time constant is the
+     * board's heat capacity over its loss to the air, which sizes the first steps.
+     */
+    void warmUp( const Eigen::SparseMatrix<double>& aConduction, const Eigen::VectorXd& aAir,
+                 const Eigen::VectorXd& aCapacity, const Eigen::VectorXd& aWatts, const Eigen::VectorXd& aSteady )
+    {
+        const int    rows = static_cast<int>( aWatts.size() );
+        const double tau = aCapacity.sum() / aAir.sum();
+
+        m_out.timeConstantS = tau;
+        m_out.assumed.push_back( "the warm-up leaves out the parts' own mass, so a real board heats up a little slower" );
+
+        // Steps grow eightfold with every stage, ten to a stage, until the hottest cell is within 1 % of steady
+        const double    steadyTop = aSteady.maxCoeff();
+        Eigen::VectorXd rise = Eigen::VectorXd::Zero( rows );
+        double          now = 0;
+        bool            settled = false;
+
+        for( int stage = 0; stage < 8 && !settled; ++stage )
+        {
+            const double dt = tau / 400 * std::pow( 8.0, stage );
+            Eigen::SparseMatrix<double> matrix = aConduction;
+
+            for( int i = 0; i < rows; ++i )
+                matrix.coeffRef( i, i ) += aAir[i] + aCapacity[i] / dt;
+
+            Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver( matrix );
+
+            if( solver.info() != Eigen::Success )
+                throw TOOL_ERROR( "the warm-up could not be solved" );
+
+            for( int step = 0; step < 10 && !settled; ++step )
+            {
+                rise = solver.solve( aWatts + aCapacity.cwiseProduct( rise ) / dt );
+                now += dt;
+                settled = rise.maxCoeff() >= 0.99 * steadyTop;
+
+                HEAT_FRAME frame{ now, {} };
+
+                for( size_t l = 0; l < m_layers.size(); ++l )
+                {
+                    for( size_t i = 0; i < m_row.size(); ++i )
+                    {
+                        if( m_row[i] >= 0 )
+                            frame.tempC.push_back( float( m_in.ambientC + rise[l * m_cells + m_row[i]] ) );
+                    }
+                }
+
+                m_out.warmup.push_back( std::move( frame ) );
+            }
+        }
+    }
+
     BOARD&                m_board;
     const HEAT_SIM_INPUT& m_in;
     HEAT_SIM_RESULT       m_out;
@@ -495,7 +557,12 @@ json simulate( ROUTING_SESSION& aS, const json& aArgs )
     }
 
     HEAT_SIM_RESULT r = SimulateHeat( *aS.board, in );
-    json            out = { { "parts", json::array() }, { "hottest", json::array() }, { "assumed", r.assumed } };
+
+    if( aS.showHeat )
+        aS.showHeat( r, in.ambientC );
+
+    json            out = { { "parts", json::array() }, { "hottest", json::array() }, { "assumed", r.assumed },
+                            { "time_constant_s", std::round( r.timeConstantS ) } };
 
     for( const HEAT_PART& p : r.parts )
     {

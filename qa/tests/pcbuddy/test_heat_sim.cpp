@@ -20,6 +20,8 @@
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
+#include <algorithm>
+
 #include <board.h>
 #include <board_design_settings.h>
 #include <board_stackup_manager/board_stackup.h>
@@ -249,6 +251,39 @@ BOOST_AUTO_TEST_CASE( ExposedPad )
         BOOST_CHECK_GT( rise, count == 4 ? 15 : 27 );
         BOOST_CHECK_LT( rise, count == 4 ? 35 : 63 );
     }
+}
+
+
+BOOST_AUTO_TEST_CASE( WarmUp )
+{
+    outline( 0, 0, 30, 30 );
+    pad( part( wxS( "U1" ) ), 10, 10, 2, 2 );
+
+    HEAT_SIM_RESULT r = run( { { "U1", 1.0, -1 } } );
+
+    BOOST_REQUIRE( r.warmup.size() > 10 );
+    BOOST_CHECK_GT( r.timeConstantS, 0 );
+
+    float hottest = 0, steady = 0;
+
+    for( const HEAT_CELL& c : r.cells )
+        steady = std::max( steady, float( c.tempC ) );
+
+    float previous = 25;
+
+    for( const HEAT_FRAME& f : r.warmup )
+    {
+        BOOST_REQUIRE_EQUAL( f.tempC.size(), r.cells.size() );
+        hottest = *std::max_element( f.tempC.begin(), f.tempC.end() );
+        BOOST_CHECK_GE( hottest, previous ); // heating, never cooling
+        previous = hottest;
+    }
+
+    BOOST_CHECK_LT( r.warmup.front().seconds, r.timeConstantS / 10 );
+    BOOST_CHECK_LT( *std::max_element( r.warmup.front().tempC.begin(), r.warmup.front().tempC.end() ), steady - 1 );
+
+    // Five time constants on, the rise is within 3 % of the steady rise (25 C ambient)
+    BOOST_CHECK_CLOSE( hottest - 25, steady - 25, 3 );
 }
 
 

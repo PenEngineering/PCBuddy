@@ -60,11 +60,21 @@ struct HEAT_CELL
 };
 
 
+/// The board some time after the parts switch on; tempC follows HEAT_SIM_RESULT::cells.
+struct HEAT_FRAME
+{
+    double             seconds;
+    std::vector<float> tempC;
+};
+
+
 struct HEAT_SIM_RESULT
 {
     std::vector<HEAT_PART>   parts;
     std::vector<HEAT_CELL>   cells;
     std::vector<HEAT_CELL>   hottest; ///< worst 5, at least 1 mm apart
+    std::vector<HEAT_FRAME>  warmup;  ///< from switch-on, the last one near the steady state
+    double                   timeConstantS = 0;
     double                   outW = 0; ///< heat leaving to the air, which must equal the watts put in
     std::vector<std::string> assumed;
 };
