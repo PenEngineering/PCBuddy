@@ -44,6 +44,7 @@ add_executable( qa_pcbuddy
     test_heat_sim.cpp
     test_power_sim.cpp
     test_topo_mesh.cpp
+    test_topo_plan.cpp
     test_pcb_review.cpp
     test_routing_acceptance.cpp
     test_routing_lab.cpp

@@ -276,7 +276,7 @@ std::vector<TOPO_CROSSING> TOPO_MESH::Crossings() const
             if( u >= 0 && u < 1 && t > radius( m_edges[i].a, dir, layer ) / len
                 && t < 1 - radius( m_edges[i].b, dir, layer ) / len )
             {
-                result.push_back( { i, layer, track->GetNetCode(), track->GetWidth() } );
+                result.push_back( { i, layer, track->GetNetCode(), track->GetWidth(), t } );
             }
         }
     }

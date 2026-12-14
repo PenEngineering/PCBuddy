@@ -50,6 +50,7 @@ struct TOPO_CROSSING
     int layer; ///< index into the copper stack
     int net;
     int width;
+    double along; ///< where the track crosses, 0 at the edge's first node and 1 at its second
 };
 
 
@@ -67,6 +68,8 @@ public:
     const std::vector<TOPO_NODE>& Nodes() const { return m_nodes; }
     const std::vector<TOPO_EDGE>& Edges() const { return m_edges; }
     const std::vector<std::array<int, 3>>& Triangles() const { return m_triangles; }
+
+    int LayerCount() const { return int( m_layers.size() ); }
 
     /// Free length of an edge on a layer: its length less the obstacles at its ends.
     int Gap( int aEdge, int aLayer ) const;

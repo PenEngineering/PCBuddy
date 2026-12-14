@@ -1,0 +1,79 @@
+/*
+ * This program source code file is part of PCBuddy, a fork of KiCad.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef PCBUDDY_TOPO_PLAN_H
+#define PCBUDDY_TOPO_PLAN_H
+
+#include <math/vector2d.h>
+
+#include <vector>
+
+class BOARD;
+class TOPO_MESH;
+
+
+/// Nets that run side by side between two parts, in pin order.
+struct BUNDLE
+{
+    std::vector<int>      nets;  ///< ordered by place along the start end, right to left of the way to the finish
+    std::vector<VECTOR2I> from;  ///< each net's pin at the start end
+    std::vector<VECTOR2I> to;    ///< each net's pin at the finish end
+    std::vector<int>      width; ///< track width of each net
+};
+
+
+/// The plan of one bundle: the mesh edges it crosses, in order, and the nets in order on each.
+struct TOPO_PLAN
+{
+    struct STEP
+    {
+        int              edge;
+        int              layer;
+        std::vector<int> nets; ///< in order along the edge, from its first node to its second
+    };
+
+    /// Two neighbouring nets trade places in a triangle.
+    struct VIA_AT
+    {
+        int              triangle;
+        int              fromLayer;
+        int              toLayer;
+        std::vector<int> nets;
+    };
+
+    std::vector<STEP>   steps;
+    std::vector<VIA_AT> vias;
+};
+
+
+/**
+ * Groups of 3 or more nets whose links (a net's pads joined by a spanning tree, at least aMinLink long)
+ * have both ends within aReach of the longest link's ends.  Nets that have a zone are left out: a plane
+ * connects them.
+ */
+std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach = 4000000, int aMinLink = 3000000 );
+
+/**
+ * One plan per bundle: a path of mesh edges with room for the whole bundle, found by a negotiated
+ * search so bundles do not fill the same edge, then the ordered nets for each edge it crosses.
+ * A bundle with no path gets an empty plan.
+ */
+std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aBundles, int aClearance );
+
+#endif

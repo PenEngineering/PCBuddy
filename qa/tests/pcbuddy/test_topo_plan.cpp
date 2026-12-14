@@ -1,0 +1,113 @@
+/*
+ * This program source code file is part of PCBuddy, a fork of KiCad.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/**
+ * The bundle plan checked on the board named by PCBUDDY_MESH_BOARD (a hand-routed one, whose own
+ * tracks give the order to expect).  Without the variable the cases do nothing.
+ */
+
+#include <qa_utils/wx_utils/unit_test_utils.h>
+#include <pcbnew_utils/board_file_utils.h>
+
+#include <board.h>
+#include <board_design_settings.h>
+#include <pcbuddy/pcb/topo/plan.h>
+#include <pcbuddy/pcb/topo/topo_mesh.h>
+
+#include <iostream>
+
+
+static std::unique_ptr<BOARD> labBoard()
+{
+    const char* path = std::getenv( "PCBUDDY_MESH_BOARD" );
+    return path ? KI_TEST::ReadBoardFromFileOrStream( path ) : nullptr;
+}
+
+
+BOOST_AUTO_TEST_SUITE( TopoPlan )
+
+
+BOOST_AUTO_TEST_CASE( ThreeNetsMinimum )
+{
+    std::unique_ptr<BOARD> board = labBoard();
+
+    if( !board )
+        return;
+
+    std::vector<BUNDLE> bundles = FindBundles( *board );
+
+    std::cout << "BUNDLES " << bundles.size() << std::endl;
+    BOOST_CHECK( !bundles.empty() );
+
+    for( const BUNDLE& b : bundles )
+    {
+        BOOST_CHECK_GE( b.nets.size(), 3u );
+        BOOST_CHECK_EQUAL( b.nets.size(), b.from.size() );
+        BOOST_CHECK_EQUAL( b.nets.size(), b.to.size() );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( NoCrossingsWithoutSwap )
+{
+    std::unique_ptr<BOARD> board = labBoard();
+
+    if( !board )
+        return;
+
+    TOPO_MESH              mesh( *board );
+    std::vector<BUNDLE>    bundles = FindBundles( *board );
+    std::vector<TOPO_PLAN> plans = PlanBundles( mesh, bundles, board->GetDesignSettings().m_MinClearance );
+
+    BOOST_REQUIRE_EQUAL( plans.size(), bundles.size() );
+
+    for( size_t i = 0; i < plans.size(); ++i )
+    {
+        std::vector<int> forward = bundles[i].nets;
+        std::vector<int> backward( forward.rbegin(), forward.rend() );
+
+        for( const TOPO_PLAN::STEP& s : plans[i].steps )
+        {
+            // Without a swap, the nets keep the order they start in; an edge is read either way round
+            if( plans[i].vias.empty() )
+                BOOST_CHECK( s.nets == forward || s.nets == backward );
+            else
+                BOOST_CHECK_EQUAL( s.nets.size(), forward.size() );
+        }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( EveryBundleIsPlanned )
+{
+    std::unique_ptr<BOARD> board = labBoard();
+
+    if( !board )
+        return;
+
+    TOPO_MESH              mesh( *board );
+    std::vector<BUNDLE>    bundles = FindBundles( *board );
+    std::vector<TOPO_PLAN> plans = PlanBundles( mesh, bundles, board->GetDesignSettings().m_MinClearance );
+
+    for( const TOPO_PLAN& plan : plans )
+        BOOST_CHECK( !plan.steps.empty() );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
