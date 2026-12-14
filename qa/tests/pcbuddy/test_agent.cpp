@@ -840,6 +840,7 @@ BOOST_AUTO_TEST_CASE( OnlyLastTwoImagesSent )
 
 BOOST_AUTO_TEST_CASE( LongHistoryIsSummarized )
 {
+    agent.SetAutoCompact( 300000 );
     backend.window = 3000;
     agent.SetMessages( longHistory( 6, 3000 ) );
 
@@ -990,6 +991,7 @@ BOOST_AUTO_TEST_CASE( HistoryOverTheWindowIsNeverSent )
 
 BOOST_AUTO_TEST_CASE( SummaryRestoresAfterReload )
 {
+    agent.SetAutoCompact( 300000 );
     backend.window = 3000;
     agent.SetMessages( longHistory( 6, 3000 ) );
     backend.script = { { textMessage( "Summary of the board." ) }, { textMessage( "ok" ) } };
@@ -1025,7 +1027,7 @@ BOOST_AUTO_TEST_CASE( UsageAfterEveryModelCall )
         {
             usage++;
             BOOST_CHECK_EQUAL( e["window"], 1000000 );
-            BOOST_CHECK_EQUAL( e["compact_at"], 300000 );
+            BOOST_CHECK_EQUAL( e["compact_at"], 0 );
         }
     }
 
@@ -1036,6 +1038,7 @@ BOOST_AUTO_TEST_CASE( UsageAfterEveryModelCall )
 BOOST_AUTO_TEST_CASE( ResultsCutBeforeAutoCompact )
 {
     // ~255k tokens: far under a 1M window, but past 80% of the default 300k auto-compress point
+    agent.SetAutoCompact( 300000 );
     backend.window = 1000000;
     agent.SetMessages( longHistory( 6, 170000 ) );
     backend.script = { { textMessage( "ok" ) } };

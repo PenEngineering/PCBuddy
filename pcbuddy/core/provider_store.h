@@ -36,7 +36,7 @@ struct PROVIDER_SETTINGS
     std::vector<PROVIDER> providers;
     std::string           selectedId;
     std::string           selectedModel;
-    long                  autoCompact = 300000; ///< Tokens a request may carry before the chat is summarized; 0: never
+    long                  autoCompact = 0; ///< Tokens a request may carry before the chat is summarized; 0: never
 
     const PROVIDER* Find( const std::string& aId ) const
     {

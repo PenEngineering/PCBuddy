@@ -123,7 +123,7 @@ private:
     std::string        m_systemPrompt;
     std::atomic<bool>  m_cancel{ false };
     std::atomic<bool>  m_forceCompact{ false };
-    std::atomic<long>  m_autoCompact{ 300000 }; ///< Tokens; 0: no automatic summary
+    std::atomic<long>  m_autoCompact{ 0 }; ///< Tokens; 0: no automatic summary
     std::atomic<long>  m_lastUsed{ 0 };         ///< The model's own count at the last reply; 0: unknown
     mutable std::mutex m_mutex;
     nlohmann::json     m_messages = nlohmann::json::array();
