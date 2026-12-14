@@ -57,6 +57,8 @@ struct COPPER_PIECE
     int          width;
     double       drop;    ///< volts
     double       density; ///< A/mm2; negative where it was not calculated (under a pad or via)
+    double       amps = 0;  ///< a track's current; 0 for a zone cell
+    double       rated = 0; ///< a track's IPC-2221 rating for a 10 C rise; 0 for a zone cell
 };
 
 
@@ -64,7 +66,12 @@ struct COPPER_VIA
 {
     VECTOR2I pos;
     double   amps; ///< the most any part of the barrel carries
+    double   rated = 0; ///< the barrel's IPC-2221 rating for a 10 C rise
 };
+
+
+/// IPC-2221 current for a rise of aRiseC in a conductor of aAreaMm2 cross-section: an inner one, or an outer one
+double IpcRatedAmps( double aAreaMm2, bool aOuter, double aRiseC = 10 );
 
 
 struct COPPER_SIM_RESULT

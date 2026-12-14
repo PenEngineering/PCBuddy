@@ -93,6 +93,7 @@ add_library( pcbuddy_pcb STATIC
     pcb/review_tools.cpp
     pcb/copper_sim.cpp
     pcb/heat_sim.cpp
+    pcb/power_sim.cpp
 )
 set_target_properties( pcbuddy_pcb PROPERTIES POSITION_INDEPENDENT_CODE ON )
 target_compile_definitions( pcbuddy_pcb PRIVATE PCBNEW )

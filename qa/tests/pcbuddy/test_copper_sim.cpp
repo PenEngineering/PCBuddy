@@ -227,6 +227,23 @@ BOOST_AUTO_TEST_CASE( ViaBarrel )
 }
 
 
+BOOST_AUTO_TEST_CASE( IpcRatings )
+{
+    // 1 mm of 35 um copper on an outer layer: about 2.4 A for a 10 C rise
+    BOOST_CHECK_CLOSE( IpcRatedAmps( 0.035, true ), 2.39, 2 );
+    BOOST_CHECK_CLOSE( IpcRatedAmps( 0.035, false ), 1.195, 2 );
+
+    pad( wxS( "J1" ), { 0, 0 } );
+    pad( wxS( "U1" ), { mm( 20 ), 0 } );
+    track( { 0, 0 }, { mm( 20 ), 0 }, 1.0, F_Cu );
+
+    auto r = run();
+    BOOST_REQUIRE( !r.pieces.empty() );
+    BOOST_CHECK_CLOSE( r.pieces[0].amps, 2.0, 1 );
+    BOOST_CHECK_CLOSE( r.pieces[0].rated, 2.39, 5 );
+}
+
+
 BOOST_AUTO_TEST_CASE( PourIsASheet )
 {
     // A pad across the whole of each end makes it a plain strip, off the cell grid on purpose

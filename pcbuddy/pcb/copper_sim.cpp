@@ -161,6 +161,7 @@ private:
     {
         VECTOR2I              pos;
         std::vector<RESISTOR> parts;
+        double                rated = 0; ///< see COPPER_VIA
     };
 
     struct SAMPLE
@@ -298,6 +299,8 @@ private:
             double   area = std::numbers::pi * ( drill + PLATING_MM ) * PLATING_MM;
             int      last = -1;
 
+            barrel.rated = IpcRatedAmps( area, false );
+
             for( size_t l = 0; l < m_layers.size(); ++l )
             {
                 if( !via->IsOnLayer( m_layers[l] ) )
@@ -321,7 +324,7 @@ private:
         }
 
         if( !m_barrels.empty() )
-            m_out.assumed.push_back( "20 um via plating" );
+            m_out.assumed.push_back( "20 um via plating, rated by IPC-2221 as inner copper for a 10 C rise" );
 
         // A via in a pad, or a thermal hole in a bigger pad
         for( const BODY& a : m_bodies )
@@ -733,9 +736,13 @@ private:
         {
             if( live( part.r.a ) )
             {
+                const double amps = std::abs( current( part.r ) );
+                const double area = mmOf( part.width ) * m_thick[part.layer];
+                const bool   outer = m_layers[part.layer] == F_Cu || m_layers[part.layer] == B_Cu;
+
                 m_out.pieces.push_back( { m_layers[part.layer], part.a, part.b, part.width,
-                                          ( drop( part.r.a ) + drop( part.r.b ) ) / 2,
-                                          std::abs( current( part.r ) ) / mmOf( part.width ) / m_thick[part.layer] } );
+                                          ( drop( part.r.a ) + drop( part.r.b ) ) / 2, amps / area, amps,
+                                          IpcRatedAmps( area, outer ) } );
             }
         }
 
@@ -746,7 +753,7 @@ private:
             for( const RESISTOR& r : barrel.parts )
                 most = std::max( most, std::abs( live( r.a ) ? current( r ) : 0.0 ) );
 
-            m_out.vias.push_back( { barrel.pos, most } );
+            m_out.vias.push_back( { barrel.pos, most, barrel.rated } );
         }
 
         for( size_t l = 0; l < m_layers.size(); ++l )
@@ -877,9 +884,45 @@ json simulate( ROUTING_SESSION& aS, const json& aArgs )
         {
             out["vias"].push_back( { { "x_mm", rounded( mmOf( via.pos.x ) ) },
                                      { "y_mm", rounded( mmOf( via.pos.y ) ) },
-                                     { "amps", rounded( via.amps ) } } );
+                                     { "amps", rounded( via.amps ) },
+                                     { "rated_a", rounded( via.rated ) } } );
         }
     }
+
+    // What carries more than its IPC-2221 rating, worst overload first
+    struct OVER { double ratio; json item; };
+    std::vector<OVER> over;
+
+    for( const COPPER_VIA& via : r.vias )
+    {
+        if( via.rated > 0 && via.amps > via.rated )
+        {
+            over.push_back( { via.amps / via.rated,
+                              { { "what", "via" }, { "x_mm", rounded( mmOf( via.pos.x ) ) },
+                                { "y_mm", rounded( mmOf( via.pos.y ) ) }, { "amps", rounded( via.amps ) },
+                                { "rated_a", rounded( via.rated ) } } } );
+        }
+    }
+
+    for( const COPPER_PIECE& p : r.pieces )
+    {
+        if( p.rated > 0 && p.amps > p.rated )
+        {
+            over.push_back( { p.amps / p.rated,
+                              { { "what", "track" }, { "layer", std::string( LSET::Name( p.layer ).utf8_string() ) },
+                                { "x_mm", rounded( mmOf( p.a.x ) ) }, { "y_mm", rounded( mmOf( p.a.y ) ) },
+                                { "width_mm", rounded( mmOf( p.width ) ) }, { "amps", rounded( p.amps ) },
+                                { "rated_a", rounded( p.rated ) } } } );
+        }
+    }
+
+    std::sort( over.begin(), over.end(), []( const OVER& a, const OVER& b ) { return a.ratio > b.ratio; } );
+    out["over_rating"] = json::array();
+
+    for( size_t i = 0; i < over.size() && i < 8; ++i )
+        out["over_rating"].push_back( over[i].item );
+
+    out["over_rating_count"] = over.size();
 
     if( !r.skipped.empty() )
         out["skipped"] = r.skipped;
@@ -888,6 +931,14 @@ json simulate( ROUTING_SESSION& aS, const json& aArgs )
 }
 
 } // namespace
+
+
+double IpcRatedAmps( double aAreaMm2, bool aOuter, double aRiseC )
+{
+    constexpr double MIL2_PER_MM2 = 1550.0031;
+
+    return ( aOuter ? 0.048 : 0.024 ) * std::pow( aRiseC, 0.44 ) * std::pow( aAreaMm2 * MIL2_PER_MM2, 0.725 );
+}
 
 
 COPPER_SIM_RESULT SimulateCopper( BOARD& aBoard, const COPPER_SIM_INPUT& aInput )
