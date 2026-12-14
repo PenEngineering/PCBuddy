@@ -67,6 +67,7 @@
 #include <pcb_track.h>
 #include <project_pcb.h>
 #include <view/view_controls.h>
+#include <pcbuddy/ui/dialog_copper_sim.h>
 
 
 BOARD_INSPECTION_TOOL::BOARD_INSPECTION_TOOL() :
@@ -162,6 +163,13 @@ int BOARD_INSPECTION_TOOL::ShowBoardStatistics( const TOOL_EVENT& aEvent )
 {
     DIALOG_BOARD_STATISTICS dialog( m_frame );
     dialog.ShowModal();
+    return 0;
+}
+
+
+int BOARD_INSPECTION_TOOL::ShowCopperSimulation( const TOOL_EVENT& aEvent )
+{
+    ShowCopperSimDialog( m_frame );
     return 0;
 }
 
@@ -3303,6 +3311,7 @@ void BOARD_INSPECTION_TOOL::setTransitions()
     Go( &BOARD_INSPECTION_TOOL::UpdateLocalRatsnest, PCB_ACTIONS::updateLocalRatsnest.MakeEvent() );
 
     Go( &BOARD_INSPECTION_TOOL::ShowBoardStatistics, PCB_ACTIONS::boardStatistics.MakeEvent() );
+    Go( &BOARD_INSPECTION_TOOL::ShowCopperSimulation, PCB_ACTIONS::copperSimulation.MakeEvent() );
     Go( &BOARD_INSPECTION_TOOL::InspectClearance,    PCB_ACTIONS::inspectClearance.MakeEvent() );
     Go( &BOARD_INSPECTION_TOOL::InspectConstraints,  PCB_ACTIONS::inspectConstraints.MakeEvent() );
     Go( &BOARD_INSPECTION_TOOL::DiffFootprint,       PCB_ACTIONS::diffFootprint.MakeEvent() );

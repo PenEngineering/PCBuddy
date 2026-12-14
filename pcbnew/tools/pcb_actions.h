@@ -618,6 +618,7 @@ public:
     static TOOL_ACTION drillSetOrigin;
     static TOOL_ACTION showEeschema;
     static TOOL_ACTION boardStatistics;
+    static TOOL_ACTION copperSimulation;
     static TOOL_ACTION boardReannotate;
     static TOOL_ACTION repairBoard;
     static TOOL_ACTION repairFootprint;

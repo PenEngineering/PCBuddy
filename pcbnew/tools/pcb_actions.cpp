@@ -2670,6 +2670,12 @@ TOOL_ACTION PCB_ACTIONS::boardStatistics( TOOL_ACTION_ARGS()
         .Tooltip( _( "Shows board statistics" ) )
         .Icon( BITMAPS::editor ) );
 
+TOOL_ACTION PCB_ACTIONS::copperSimulation( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InspectionTool.CopperSimulation" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Simulation..." ) )
+        .Tooltip( _( "Voltage drop on a routed net, and board temperatures" ) ) );
+
 TOOL_ACTION PCB_ACTIONS::inspectClearance( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InspectionTool.InspectClearance" )
         .Scope( AS_GLOBAL )

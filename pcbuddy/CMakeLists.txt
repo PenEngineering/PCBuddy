@@ -68,6 +68,7 @@ add_library( pcbuddy_pcb STATIC
     pcb/rules/plane_rules.cpp
     pcb/report.cpp
     ui/pcbuddy_panel.cpp
+    ui/dialog_copper_sim.cpp
     pcb/board_tools.cpp
     pcb/rules_edit_tools.cpp
     pcb/feature_tools.cpp

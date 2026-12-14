@@ -49,6 +49,9 @@ public:
      */
     int ShowBoardStatistics( const TOOL_EVENT& aEvent );
 
+    /// Show the copper simulation window.
+    int ShowCopperSimulation( const TOOL_EVENT& aEvent );
+
     /// Highlight net belonging to the item under the cursor.
     int HighlightNet( const TOOL_EVENT& aEvent );
     int HighlightNetChain( const TOOL_EVENT& aEvent );
