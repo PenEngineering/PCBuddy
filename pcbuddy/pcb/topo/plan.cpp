@@ -76,7 +76,7 @@ std::vector<int> byPlace( const std::vector<int>& aNets, const std::vector<VECTO
 } // namespace
 
 
-std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink )
+std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t aMinGroup )
 {
     std::set<int> planes;
 
@@ -164,7 +164,7 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink )
             }
         }
 
-        if( group.size() < 3 )
+        if( group.size() < aMinGroup )
             continue;
 
         for( int m : member )

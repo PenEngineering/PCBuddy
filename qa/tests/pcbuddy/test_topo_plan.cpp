@@ -27,6 +27,7 @@
 
 #include <board.h>
 #include <board_design_settings.h>
+#include <pad.h>
 #include <pcbuddy/pcb/topo/plan.h>
 #include <pcbuddy/pcb/topo/topo_mesh.h>
 
@@ -112,6 +113,52 @@ BOOST_AUTO_TEST_CASE( BundlesWithSharedLayerArePlanned )
         planned += !plan.steps.empty();
 
     BOOST_CHECK_GT( planned, 0 );
+}
+
+
+// With every link a bundle of its own, the share of links the plan finds a channel for
+BOOST_AUTO_TEST_CASE( EveryLinkCoverage )
+{
+    std::unique_ptr<BOARD> board = labBoard();
+
+    if( !board )
+        return;
+
+    TOPO_MESH              mesh( *board );
+    std::vector<BUNDLE>    bundles = FindBundles( *board, 4000000, 3000000, 1 );
+    std::vector<TOPO_PLAN> plans = PlanBundles( mesh, bundles, board->GetDesignSettings().m_MinClearance );
+
+    size_t planned = 0, links = 0, plannedLinks = 0, noLayer = 0;
+
+    auto layersAt = [&]( const VECTOR2I& aAt )
+    {
+        LSET set;
+
+        for( PAD* pad : board->GetPads() )
+        {
+            if( pad->GetPosition() == aAt )
+                set |= pad->GetLayerSet() & LSET::AllCuMask();
+        }
+
+        return set;
+    };
+
+    for( size_t i = 0; i < plans.size(); ++i )
+    {
+        links += bundles[i].nets.size();
+
+        if( plans[i].steps.empty() && ( layersAt( bundles[i].from[0] ) & layersAt( bundles[i].to[0] ) ).none() )
+            ++noLayer;
+
+        if( !plans[i].steps.empty() )
+        {
+            ++planned;
+            plannedLinks += bundles[i].nets.size();
+        }
+    }
+
+    std::cout << "COVER bundles " << bundles.size() << " planned " << planned << " links " << links
+              << " planned links " << plannedLinks << " unplanned without a shared layer " << noLayer << std::endl;
 }
 
 
