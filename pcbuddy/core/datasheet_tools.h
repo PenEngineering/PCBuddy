@@ -52,6 +52,10 @@ struct DATASHEET_HOOKS
     /// Without it aFn runs in place.
     std::function<nlohmann::json( std::function<nlohmann::json()> aFn )> onUi;
 
+    /// Whether Docling's torch should be the default build, which uses an NVIDIA GPU, instead of the
+    /// much smaller CPU build.  Read when the converter is installed, which happens on first use.
+    std::function<bool()> doclingGpu;
+
     /// Folder shared by all projects: downloads and their Markdown live here, as does any file the user
     /// drops in.  Empty keeps everything in the project.
     std::filesystem::path library = DefaultDatasheetLibrary();

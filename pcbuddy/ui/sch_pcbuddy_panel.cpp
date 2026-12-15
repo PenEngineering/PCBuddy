@@ -42,6 +42,7 @@
 #include <pcbuddy/core/pcbuddy_session.h>
 #include <pcbuddy/editor/frame_dispatcher.h>
 #include <pcbuddy/ui/chat_view.h>
+#include <pcbuddy/core/provider_store.h>
 #include <pcbuddy/ui/model_picker.h>
 #include <pcbuddy/ui/mentions.h>
 #include <pcbuddy/sch/sch_review.h>
@@ -226,6 +227,7 @@ public:
 
             return std::string();
         };
+        datasheets.doclingGpu = []() { return LoadProviderSettings( PCBuddyProvidersFile() ).doclingGpu; };
         datasheets.onUi = [this]( std::function<nlohmann::json()> aFn )
         { return m_dispatcher.Run( std::move( aFn ), std::chrono::seconds( 30 ) ); };
         RegisterDatasheetTools( m_session->Tools(), std::string( m_frame->Prj().GetProjectPath().ToUTF8() ),

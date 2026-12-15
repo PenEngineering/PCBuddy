@@ -37,6 +37,7 @@ struct PROVIDER_SETTINGS
     std::string           selectedId;
     std::string           selectedModel;
     long                  autoCompact = 0; ///< Tokens a request may carry before the chat is summarized; 0: never
+    bool                  doclingGpu = false; ///< Install the default torch, which uses an NVIDIA GPU, not the CPU build
 
     const PROVIDER* Find( const std::string& aId ) const
     {
@@ -78,6 +79,7 @@ inline PROVIDER_SETTINGS LoadProviderSettings( const std::filesystem::path& aFil
         }
 
         s.autoCompact = std::max( 0L, j.value( "autoCompact", s.autoCompact ) );
+        s.doclingGpu = j.value( "doclingGpu", s.doclingGpu );
 
         if( j.contains( "selected" ) )
         {
@@ -123,7 +125,8 @@ inline bool SaveProviderSettings( const std::filesystem::path& aFile, const PROV
 
     nlohmann::json j = { { "providers", list },
                          { "selected", { { "id", aSettings.selectedId }, { "model", aSettings.selectedModel } } },
-                         { "autoCompact", aSettings.autoCompact } };
+                         { "autoCompact", aSettings.autoCompact },
+                         { "doclingGpu", aSettings.doclingGpu } };
 
     std::error_code ec;
     std::filesystem::create_directories( aFile.parent_path(), ec );

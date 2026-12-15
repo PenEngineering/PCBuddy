@@ -26,6 +26,7 @@
 #include <pcbuddy/core/provider_store.h>
 
 #include <wx/button.h>
+#include <wx/checkbox.h>
 #include <wx/dialog.h>
 #include <wx/listbox.h>
 #include <wx/menu.h>
@@ -182,6 +183,11 @@ public:
                       wxALIGN_CENTER_VERTICAL );
         right->Add( compact, 0, wxTOP, 12 );
 
+        // Datasheet conversion installs Docling on first use; the GPU build is several GB larger
+        m_gpu = new wxCheckBox( this, wxID_ANY, _( "Docling on an NVIDIA GPU (several GB larger; CPU build by default)" ) );
+        m_gpu->SetValue( m_settings.doclingGpu );
+        right->Add( m_gpu, 0, wxTOP, 8 );
+
         auto* body = new wxBoxSizer( wxHORIZONTAL );
         body->Add( left, 0, wxEXPAND | wxALL, 8 );
         body->Add( right, 1, wxEXPAND | wxALL, 8 );
@@ -286,6 +292,7 @@ private:
     {
         flush();
         m_settings.autoCompact = 1000L * m_compact->GetValue();
+        m_settings.doclingGpu = m_gpu->GetValue();
 
         for( const PROVIDER& p : m_settings.providers )
         {
@@ -333,6 +340,7 @@ private:
     wxTextCtrl*                        m_key;
     wxStaticText*                      m_keyState;
     wxSpinCtrl*                        m_compact;
+    wxCheckBox*                        m_gpu;
 };
 
 } // namespace

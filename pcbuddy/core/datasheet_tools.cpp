@@ -97,6 +97,73 @@ std::string installHint()
 }
 
 
+fs::path doclingVenv()
+{
+    return fs::path( wxGetHomeDir().ToStdString() ) / ".local/share/pcbuddy/docling-venv";
+}
+
+
+/// Creates the Docling environment in the background on first use, or again when the CPU/GPU choice
+/// changed.  Returns the status to hand back while it runs, or null when Docling is ready (or the user
+/// named their own python).  The marker file holds the flavor that was installed; it is written last.
+json ensureDocling( const DATASHEET_HOOKS& aHooks )
+{
+    static long s_pid = 0;
+
+    if( const char* env = std::getenv( "PCBUDDY_DOCLING_PYTHON" ); env && *env )
+        return nullptr;
+
+    fs::path    venv = doclingVenv();
+    fs::path    log = venv.parent_path() / "docling-install.log";
+    std::string flavor = aHooks.doclingGpu && aHooks.doclingGpu() ? "gpu" : "cpu";
+
+    if( s_pid > 0 && wxProcess::Exists( s_pid ) )
+        return { { "status", "installing" }, { "note", "Docling is still being installed.  Tell the user and call again later." } };
+
+    s_pid = 0;
+
+    std::string installed;
+    std::ifstream( venv / ".docling-ready" ) >> installed;
+
+    if( installed == flavor )
+        return nullptr;
+
+    // Paths and the flavor are arguments of the script, never part of it
+    const char* script = R"(exec >"$3" 2>&1
+set -e
+python3 -m venv "$1"
+py="$1/bin/python"
+"$py" -m pip install --upgrade pip
+if [ "$2" = gpu ]; then "$py" -m pip install --force-reinstall torch torchvision
+else "$py" -m pip install --force-reinstall torch torchvision --index-url https://download.pytorch.org/whl/cpu; fi
+"$py" -m pip install docling
+printf %s "$2" > "$1/.docling-ready"
+)";
+
+    std::error_code ec;
+    fs::create_directories( venv.parent_path(), ec );
+    fs::remove( venv / ".docling-ready", ec );
+
+    std::vector<std::string> args = { "sh", "-c", script, "sh", venv.string(), flavor, log.string() };
+    std::vector<char*>       argv;
+
+    for( std::string& a : args )
+        argv.push_back( a.data() );
+
+    argv.push_back( nullptr );
+    s_pid = wxExecute( argv.data(), wxEXEC_ASYNC | wxEXEC_HIDE_CONSOLE );
+
+    if( s_pid <= 0 )
+        throw TOOL_ERROR( "could not start the Docling install.  " + installHint() );
+
+    return { { "status", "installing" },
+             { "note", std::string( "Docling is not installed; installing it now (" )
+                               + ( flavor == "gpu" ? "GPU build, several GB" : "CPU build, about 1 GB" )
+                               + ", a few minutes, once).  Tell the user and call ingest_datasheet again later.  Log: "
+                               + log.string() } };
+}
+
+
 /// A conversion running in the background, keyed by its Markdown path.
 struct JOB
 {
@@ -460,6 +527,9 @@ json ingest( const fs::path& aProject, const json& aArgs, const DATASHEET_HOOKS&
                      { "note", "Still converting.  Do other work or tell the user, then call ingest_datasheet again "
                                "with the same arguments." } };
         }
+
+        if( json installing = ensureDocling( aHooks ); !installing.is_null() )
+            return installing;
 
         fs::remove( err );
         startConversion( src, md, err );
