@@ -1244,7 +1244,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             for( const auto& s : plans[i].steps )
                 oneLayer &= viaPlan || s.layer == plans[i].steps.front().layer;
 
-            PCB_LAYER_ID layer = oneLayer ? mesh.LayerId( plans[i].steps.front().layer ) : UNDEFINED_LAYER;
+            bool         early = viaPlan && plans[i].changeAt.front() == 0;
+            PCB_LAYER_ID layer = oneLayer ? mesh.LayerId( early ? plans[i].changes.front().fromLayer : plans[i].steps.front().layer ) : UNDEFINED_LAYER;
             PCB_LAYER_ID endLayer = viaPlan ? mesh.LayerId( plans[i].changes.back().toLayer ) : layer;
 
             auto padAt = [&]( int aNet, const VECTOR2I& aAt, PCB_LAYER_ID aLayer )

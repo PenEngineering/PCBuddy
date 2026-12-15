@@ -228,8 +228,9 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
     // the ribbon close to a pad that is not at one of them.  Push such stretches away, whole, so the lanes
     // stay parallel; a ribbon that cannot get clear is not laid.
     const double need = ( ( nets - 1 ) / 2.0 + 0.75 ) * aPitch;
-    PCB_LAYER_ID layer = aMesh.LayerId( aPlan.steps.front().layer );
-    PCB_LAYER_ID endLayer = aMesh.LayerId( aPlan.steps.back().layer );
+    bool         early = !aPlan.changes.empty() && aBundle.nets.size() == 1 && aPlan.changeAt.front() == 0;
+    PCB_LAYER_ID layer = aMesh.LayerId( early ? aPlan.changes.front().fromLayer : aPlan.steps.front().layer );
+    PCB_LAYER_ID endLayer = aMesh.LayerId( !aPlan.changes.empty() && aBundle.nets.size() == 1 ? aPlan.changes.back().toLayer : aPlan.steps.back().layer );
     std::map<int, std::vector<const TOPO_NODE*>> nearBy; ///< per plan layer
 
     for( const TOPO_PLAN::STEP& s : aPlan.steps )
