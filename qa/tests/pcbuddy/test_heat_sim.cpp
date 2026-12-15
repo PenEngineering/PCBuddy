@@ -331,4 +331,65 @@ BOOST_AUTO_TEST_CASE( Errors )
 }
 
 
+BOOST_AUTO_TEST_CASE( CouplingAddsUp )
+{
+    outline( 0, 0, 60, 60 );
+    zone( 0, 0, 60, 60, B_Cu );
+    pad( part( wxS( "U1" ) ), 5, 5, 4, 4 );
+    pad( part( wxS( "U2" ) ), 50, 50, 4, 4 );
+
+    const double watts[] = { 2.0, 0.5 };
+    auto         r = run( { { "U1", watts[0] }, { "U2", watts[1] } } );
+
+    BOOST_REQUIRE_EQUAL( r.coupling.size(), 2u );
+
+    // A part warms its own pads more than a distant one's, and heat flows the same way both ways
+    BOOST_CHECK_GT( r.coupling[0][0], r.coupling[0][1] );
+    BOOST_CHECK_GT( r.coupling[1][1], r.coupling[1][0] );
+    BOOST_CHECK_CLOSE( r.coupling[0][1], r.coupling[1][0], 0.01 );
+
+    // The middle air figure lies between the cool and warm ends
+    for( size_t q = 0; q < 2; ++q )
+    {
+        double rise = watts[0] * r.coupling[q][0] + watts[1] * r.coupling[q][1];
+
+        BOOST_CHECK_GE( rise, r.parts[q].boardC[0] - 25 - 1e-9 );
+        BOOST_CHECK_LE( rise, r.parts[q].boardC[1] - 25 + 1e-9 );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( HeatLeavesThroughTheTop )
+{
+    outline( 0, 0, 50, 50 );
+    FOOTPRINT* u1 = part( wxS( "U1" ) );
+    pad( u1, 0, 0, 50, 50, F_Cu );
+    pad( u1, 0, 0, 50, 50, B_Cu );
+
+    auto r = run( { { "U1", 1.0, 8, 20 } } );
+
+    // Junction to air through the top, beside junction to board then both faces of the board (warm end)
+    double air = 2 * 8 * 0.0025;
+    double viaBoard = 1 / ( 8 + 1 / air );
+    double junction = 1 / ( 1 / 20.0 + viaBoard );
+
+    BOOST_CHECK_CLOSE( r.parts[0].junctionC[1] - 25, junction, 1 );
+    BOOST_CHECK_CLOSE( r.parts[0].boardC[1] - 25, junction * viaBoard / air, 1 );
+    BOOST_CHECK_CLOSE( r.outW, 1.0, 0.1 );
+
+    // The top path is only defined next to the board path
+    BOOST_CHECK_THROW( run( { { "U1", 1.0, -1, 20 } } ), TOOL_ERROR );
+}
+
+
+BOOST_AUTO_TEST_CASE( CellSizeFollowsTheBoard )
+{
+    outline( 0, 0, 20, 20 );
+    pad( part( wxS( "U1" ) ), 5, 5, 4, 4 );
+
+    BOOST_CHECK_CLOSE( run( { { "U1", 1.0 } }, 0 ).gridMm, 0.25, 0.01 );
+    BOOST_CHECK_CLOSE( run( { { "U1", 1.0 } }, 0.4 ).gridMm, 0.4, 0.01 );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

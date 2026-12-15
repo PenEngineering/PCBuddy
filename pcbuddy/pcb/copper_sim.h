@@ -59,6 +59,7 @@ struct COPPER_PIECE
     double       density; ///< A/mm2; negative where it was not calculated (under a pad or via)
     double       amps = 0;  ///< a track's current; 0 for a zone cell
     double       rated = 0; ///< a track's IPC-2221 rating for a 10 C rise; 0 for a zone cell
+    std::string  id;        ///< the track's id for edit_track; empty for a zone cell
 };
 
 

@@ -37,6 +37,8 @@ struct HEAT_PART
     std::string ref;
     double      watts = 0;
     double      rthJb = -1;         ///< junction to board, C/W; negative when unknown
+    double      rthJt = -1;         ///< junction to the air through the package top, C/W; negative: the top loses
+                                    ///< no heat.  Needs rthJb, which then carries only the rest of the heat.
     double      boardC[2] = {};     ///< under the part, cool and warm end (result)
     double      junctionC[2] = {};  ///< the same at the junction, when rthJb >= 0 (result)
 };
@@ -46,7 +48,7 @@ struct HEAT_SIM_INPUT
 {
     double                 ambientC = 25;
     std::vector<HEAT_PART> parts;
-    double                 gridMm = 0.5;
+    double                 gridMm = 0; ///< cell size; 0 picks one from the board size
 };
 
 
@@ -74,6 +76,10 @@ struct HEAT_SIM_RESULT
     std::vector<HEAT_CELL>   cells;
     std::vector<HEAT_CELL>   hottest; ///< worst 5, at least 1 mm apart
     std::vector<HEAT_FRAME>  warmup;  ///< from switch-on, the last one near the steady state
+    double                   gridMm = 0;  ///< the cell size used
+    /// coupling[q][p]: C of rise under part q per watt in part p, at the middle air figure, in the order of
+    /// parts.  The rise under q for any watts is the sum of watts[p] * coupling[q][p].
+    std::vector<std::vector<double>> coupling;
     double                   timeConstantS = 0;
     double                   outW = 0; ///< heat leaving to the air, which must equal the watts put in
     std::vector<std::string> assumed;

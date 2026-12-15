@@ -52,6 +52,7 @@ constexpr double AIR[] = { 12, 10, 8 }; // W/m2K per face: cool, middle, warm
 constexpr double PLATING_MM = 0.02;
 constexpr int    POLY_ERROR = 5000;
 constexpr double MAX_CELLS = 1e6;
+constexpr double AUTO_CELLS = 4e4; // per layer, when the cell size is left to us
 
 
 double metres( double aIU )
@@ -95,6 +96,9 @@ private:
             if( !( part.watts > 0 ) || !std::isfinite( part.watts ) )
                 throw TOOL_ERROR( "the watts of " + part.ref + " must be above 0" );
 
+            if( part.rthJt >= 0 && !( part.rthJt > 0 && part.rthJb > 0 ) )
+                throw TOOL_ERROR( "rth_jt of " + part.ref + " needs rth_jb, and both must be above 0" );
+
             if( !seen.insert( part.ref ).second )
                 throw TOOL_ERROR( part.ref + " is given twice" );
 
@@ -102,8 +106,8 @@ private:
                 throw TOOL_ERROR( "no part " + part.ref );
         }
 
-        if( !( m_in.gridMm >= 0.1 && m_in.gridMm <= 5 ) )
-            throw TOOL_ERROR( "grid_mm must be from 0.1 to 5" );
+        if( m_in.gridMm != 0 && !( m_in.gridMm >= 0.1 && m_in.gridMm <= 5 ) )
+            throw TOOL_ERROR( "grid_mm must be from 0.1 to 5, or left out" );
     }
 
     void readStackup()
@@ -157,7 +161,19 @@ private:
             throw TOOL_ERROR( "the board has no closed outline on Edge.Cuts" );
 
         BOX2I box = m_outline.BBox();
-        m_h = pcbIUScale.mmToIU( m_in.gridMm );
+
+        m_gridMm = m_in.gridMm;
+
+        if( m_gridMm == 0 )
+        {
+            double areaMm2 = m_outline.Area() / pcbIUScale.IU_PER_MM / pcbIUScale.IU_PER_MM;
+
+            m_gridMm = std::clamp( std::sqrt( areaMm2 / AUTO_CELLS ), 0.25, 2.0 );
+            m_out.assumed.push_back( "the cell size follows the board size (grid_mm in the result)" );
+        }
+
+        m_out.gridMm = m_gridMm;
+        m_h = pcbIUScale.mmToIU( m_gridMm );
 
         if( double( box.GetWidth() / m_h + 1 ) * ( box.GetHeight() / m_h + 1 ) * m_layers.size() > MAX_CELLS )
             throw TOOL_ERROR( "the board is too large for this grid; make grid_mm larger" );
@@ -316,8 +332,18 @@ private:
     void solve()
     {
         const int    layers = static_cast<int>( m_layers.size() );
-        const int    rows = layers * m_cells;
+        const int    boardRows = layers * m_cells;
         const double side = metres( m_h );
+
+        // A part with a path through its top gets a junction row of its own, after the board's
+        std::vector<int> junction( m_sinks.size(), -1 );
+        int              rows = boardRows;
+
+        for( size_t p = 0; p < m_sinks.size(); ++p )
+        {
+            if( m_in.parts[p].rthJt > 0 )
+                junction[p] = rows++;
+        }
 
         std::vector<Eigen::Triplet<double>> entries;
         Eigen::VectorXd                     face = Eigen::VectorXd::Zero( rows ); // m2 open to the air
@@ -375,11 +401,35 @@ private:
             }
         }
 
+        // Junction to board, spread over the pads, and junction to air through the top
         for( size_t p = 0; p < m_sinks.size(); ++p )
         {
+            if( junction[p] < 0 )
+                continue;
+
+            entries.emplace_back( junction[p], junction[p], 1 / m_in.parts[p].rthJt );
+
             for( const auto& [row, share] : m_sinks[p].cells )
-                watts[row] += m_in.parts[p].watts * share;
+                join( junction[p], row, share / m_in.parts[p].rthJb );
+
+            m_out.assumed.push_back( m_in.parts[p].ref + " also loses heat through its top, by rth_jt" );
         }
+
+        // Where a part's watts enter: its junction, or straight into the board under its pads
+        auto inject = [&]( size_t aPart, double aWatts, Eigen::VectorXd& aInto )
+        {
+            if( junction[aPart] >= 0 )
+            {
+                aInto[junction[aPart]] += aWatts;
+                return;
+            }
+
+            for( const auto& [row, share] : m_sinks[aPart].cells )
+                aInto[row] += aWatts * share;
+        };
+
+        for( size_t p = 0; p < m_sinks.size(); ++p )
+            inject( p, m_in.parts[p].watts, watts );
 
         Eigen::SparseMatrix<double> conduction( rows, rows );
         conduction.setFromTriplets( entries.begin(), entries.end() );
@@ -406,6 +456,31 @@ private:
             if( run == 1 )
             {
                 m_out.outW = AIR[run] * face.dot( rise );
+
+                for( size_t p = 0; p < m_sinks.size(); ++p )
+                {
+                    if( junction[p] >= 0 )
+                        m_out.outW += rise[junction[p]] / m_in.parts[p].rthJt;
+                }
+
+                // One watt in each part in turn, on the same factorization
+                const size_t n = m_sinks.size();
+
+                m_out.coupling.assign( n, std::vector<double>( n, 0.0 ) );
+
+                for( size_t p = 0; p < n; ++p )
+                {
+                    Eigen::VectorXd unit = Eigen::VectorXd::Zero( rows );
+                    inject( p, 1.0, unit );
+                    Eigen::VectorXd response = solver.solve( unit );
+
+                    for( size_t q = 0; q < n; ++q )
+                    {
+                        for( const auto& [row, share] : m_sinks[q].cells )
+                            m_out.coupling[q][p] += response[row] * share;
+                    }
+                }
+
                 keepCells( rise );
                 warmUp( conduction, AIR[run] * face, capacity, watts, rise );
                 continue;
@@ -423,7 +498,9 @@ private:
 
                 part.boardC[end] = m_in.ambientC + mean;
 
-                if( part.rthJb >= 0 )
+                if( junction[p] >= 0 )
+                    part.junctionC[end] = m_in.ambientC + rise[junction[p]];
+                else if( part.rthJb >= 0 )
                     part.junctionC[end] = part.boardC[end] + part.watts * part.rthJb;
             }
         }
@@ -526,6 +603,7 @@ private:
     std::vector<double>       m_thick;  ///< m
     std::vector<double>       m_gap;    ///< m between layer i and i + 1
 
+    double                           m_gridMm = 0;
     int                              m_h = 0;     ///< cell side
     int                              m_cells = 0; ///< cells inside the outline, per layer
     SHAPE_POLY_SET                   m_outline;
@@ -553,7 +631,7 @@ json simulate( ROUTING_SESSION& aS, const json& aArgs )
     for( const json& part : aArgs.at( "parts" ) )
     {
         in.parts.push_back( { part.at( "ref" ).get<std::string>(), part.at( "watts" ).get<double>(),
-                              part.value( "rth_jb", -1.0 ) } );
+                              part.value( "rth_jb", -1.0 ), part.value( "rth_jt", -1.0 ) } );
     }
 
     HEAT_SIM_RESULT r = SimulateHeat( *aS.board, in );
@@ -562,7 +640,18 @@ json simulate( ROUTING_SESSION& aS, const json& aArgs )
         aS.showHeat( r, in.ambientC );
 
     json            out = { { "parts", json::array() }, { "hottest", json::array() }, { "assumed", r.assumed },
-                            { "time_constant_s", std::round( r.timeConstantS ) } };
+                            { "time_constant_s", std::round( r.timeConstantS ) },
+                            { "grid_mm", std::round( r.gridMm * 100 ) / 100 }, { "coupling_c_per_w", json::array() } };
+
+    for( const std::vector<double>& row : r.coupling )
+    {
+        json line = json::array();
+
+        for( double c : row )
+            line.push_back( std::round( c * 1000 ) / 1000 );
+
+        out["coupling_c_per_w"].push_back( std::move( line ) );
+    }
 
     for( const HEAT_PART& p : r.parts )
     {
@@ -603,13 +692,16 @@ void RegisterHeatSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "Estimate the steady temperature of the board and of the parts that give off heat, through this board's "
             "copper, vias and laminate in still air, without changing the board. Take each part's watts from its "
             "datasheet, a calculation or the user; never guess them. rth_jb is the datasheet's junction-to-board "
-            "figure and adds junction temperatures. Temperatures come as [low, high] for the unknown airflow: a "
-            "screening estimate, not a measurement. Zones must be filled and the board outline closed.";
+            "figure and adds junction temperatures; rth_jt, the junction-to-air figure through the package top, "
+            "needs rth_jb and lets part of the heat leave through the top. Temperatures come as [low, high] for the "
+            "unknown airflow: a screening estimate, not a measurement. coupling_c_per_w[q][p] is the rise in C under "
+            "part q per watt in part p, in the order of parts, so a new power for any part needs no new run. Zones "
+            "must be filled and the board outline closed.";
     tool.inputSchema = json::parse( R"({"type":"object","required":["parts"],"properties":{
             "ambient_c":{"type":"number","description":"Air temperature, 25 if left out"},
             "parts":{"type":"array","items":{"type":"object","required":["ref","watts"],"properties":{
-                "ref":{"type":"string"},"watts":{"type":"number"},"rth_jb":{"type":"number"}}}},
-            "grid_mm":{"type":"number","description":"Cell size, 0.5 if left out"}}})" );
+                "ref":{"type":"string"},"watts":{"type":"number"},"rth_jb":{"type":"number"},"rth_jt":{"type":"number"}}}},
+            "grid_mm":{"type":"number","description":"Cell size; leave out to pick one from the board size"}}})" );
     tool.domain = TOOL_DOMAIN::PCB;
     tool.run = [&aS]( const json& aArgs )
     {

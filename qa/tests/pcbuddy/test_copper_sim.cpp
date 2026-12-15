@@ -241,6 +241,9 @@ BOOST_AUTO_TEST_CASE( IpcRatings )
     BOOST_REQUIRE( !r.pieces.empty() );
     BOOST_CHECK_CLOSE( r.pieces[0].amps, 2.0, 1 );
     BOOST_CHECK_CLOSE( r.pieces[0].rated, 2.39, 5 );
+
+    // Each piece names its track, so a fix can be made with edit_track
+    BOOST_CHECK_EQUAL( r.pieces[0].id, m_board.Tracks().front()->m_Uuid.AsStdString() );
 }
 
 

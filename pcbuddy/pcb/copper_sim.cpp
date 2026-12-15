@@ -178,13 +178,15 @@ private:
         int                 width;
         BOX2I               box;
         std::vector<SAMPLE> samples;
+        std::string         id;
     };
 
     struct TRACE_PART
     {
-        int      layer, width;
-        VECTOR2I a, b;
-        RESISTOR r;
+        int         layer, width;
+        VECTOR2I    a, b;
+        RESISTOR    r;
+        std::string id;
     };
 
     int newNode()
@@ -470,7 +472,8 @@ private:
                 pts = arc.ConvertToPolyline( POLY_ERROR ).CPoints();
             }
 
-            TRACE trace{ layerIndex( t->GetLayer() ), t->GetWidth(), t->GetBoundingBox(), {} };
+            TRACE trace{ layerIndex( t->GetLayer() ), t->GetWidth(), t->GetBoundingBox(), {},
+                         t->m_Uuid.AsStdString() };
 
             for( size_t i = 0; i + 1 < pts.size(); ++i )
             {
@@ -519,7 +522,7 @@ private:
                 continue;
 
             m_parts.push_back( { aTrace.layer, aTrace.width, a.pt, b.pt,
-                                 { a.node, b.node, aTrace.width / length / sheet( aTrace.layer ) } } );
+                                 { a.node, b.node, aTrace.width / length / sheet( aTrace.layer ) }, aTrace.id } );
 
             for( const SAMPLE* s : { &a, &b } )
             {
@@ -742,7 +745,7 @@ private:
 
                 m_out.pieces.push_back( { m_layers[part.layer], part.a, part.b, part.width,
                                           ( drop( part.r.a ) + drop( part.r.b ) ) / 2, amps / area, amps,
-                                          IpcRatedAmps( area, outer ) } );
+                                          IpcRatedAmps( area, outer ), part.id } );
             }
         }
 
@@ -900,20 +903,37 @@ json simulate( ROUTING_SESSION& aS, const json& aArgs )
             over.push_back( { via.amps / via.rated,
                               { { "what", "via" }, { "x_mm", rounded( mmOf( via.pos.x ) ) },
                                 { "y_mm", rounded( mmOf( via.pos.y ) ) }, { "amps", rounded( via.amps ) },
-                                { "rated_a", rounded( via.rated ) } } } );
+                                { "rated_a", rounded( via.rated ) },
+                                { "extra_vias_at_least", static_cast<int>( std::ceil( via.amps / via.rated ) ) - 1 } } } );
         }
     }
+
+    // A track is listed once, at its worst piece.  The rating grows with the 0.725 power of the cross-section,
+    // so the width that carries the current is the present one times (amps / rated) ^ (1 / 0.725).
+    std::map<std::string, const COPPER_PIECE*> worst;
 
     for( const COPPER_PIECE& p : r.pieces )
     {
         if( p.rated > 0 && p.amps > p.rated )
         {
-            over.push_back( { p.amps / p.rated,
-                              { { "what", "track" }, { "layer", std::string( LSET::Name( p.layer ).utf8_string() ) },
-                                { "x_mm", rounded( mmOf( p.a.x ) ) }, { "y_mm", rounded( mmOf( p.a.y ) ) },
-                                { "width_mm", rounded( mmOf( p.width ) ) }, { "amps", rounded( p.amps ) },
-                                { "rated_a", rounded( p.rated ) } } } );
+            const COPPER_PIECE*& at = worst[p.id];
+
+            if( !at || p.amps / p.rated > at->amps / at->rated )
+                at = &p;
         }
+    }
+
+    for( const auto& [id, p] : worst )
+    {
+        const double ratio = p->amps / p->rated;
+        const double needed = std::ceil( mmOf( p->width ) * std::pow( ratio, 1 / 0.725 ) * 20 ) / 20;
+
+        over.push_back( { ratio,
+                          { { "what", "track" }, { "id", id },
+                            { "layer", std::string( LSET::Name( p->layer ).utf8_string() ) },
+                            { "x_mm", rounded( mmOf( p->a.x ) ) }, { "y_mm", rounded( mmOf( p->a.y ) ) },
+                            { "width_mm", rounded( mmOf( p->width ) ) }, { "amps", rounded( p->amps ) },
+                            { "rated_a", rounded( p->rated ) }, { "width_mm_needed", needed } } } );
     }
 
     std::sort( over.begin(), over.end(), []( const OVER& a, const OVER& b ) { return a.ratio > b.ratio; } );
@@ -957,7 +977,10 @@ void RegisterCopperSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "without changing the board. source is the pad the current comes from and loads are the pads that draw it, "
             "as reference.number (\"J1.1\"). Take each load's current from its datasheet or the user; never guess it. "
             "Returns each load's drop, the worst current densities and the vias carrying most, with what was assumed "
-            "or skipped. Zones must be filled. The return path through ground is a separate run on the ground net.";
+            "or skipped. over_rating lists what carries more than its IPC-2221 rating: a track comes with its id and "
+            "width_mm_needed, which edit_track takes as width_mm (it reports any clearance it breaks; run this again "
+            "to confirm the fix), and a via with how many more would share the current. Zones must be filled. The "
+            "return path through ground is a separate run on the ground net.";
     tool.inputSchema = json::parse( R"({"type":"object","required":["net","source","loads"],"properties":{
             "net":{"type":"string"},
             "source":{"type":"string"},
