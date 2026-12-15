@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
 
 namespace
 {
@@ -115,7 +116,7 @@ std::vector<BEND> pull( const std::vector<PORTAL>& aPortals )
 
 
 std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh, const TOPO_PLAN& aPlan,
-                                                         const BUNDLE& aBundle, int aPitch )
+                                                         const BUNDLE& aBundle, int aPitch, std::vector<VECTOR2I>* aVias )
 {
     std::map<int, std::vector<std::vector<SEG>>> lanes;
 
@@ -228,7 +229,15 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
     // stay parallel; a ribbon that cannot get clear is not laid.
     const double need = ( ( nets - 1 ) / 2.0 + 0.75 ) * aPitch;
     PCB_LAYER_ID layer = aMesh.LayerId( aPlan.steps.front().layer );
-    std::vector<const TOPO_NODE*> near;
+    PCB_LAYER_ID endLayer = aMesh.LayerId( aPlan.steps.back().layer );
+    std::map<int, std::vector<const TOPO_NODE*>> nearBy; ///< per plan layer
+
+    for( const TOPO_PLAN::STEP& s : aPlan.steps )
+        nearBy[s.layer];
+
+    for( auto& [planLayer, near] : nearBy )
+    {
+    PCB_LAYER_ID onLayer = aMesh.LayerId( planLayer );
 
     for( const TOPO_NODE& n : aMesh.Nodes() )
     {
@@ -244,8 +253,9 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
                                std::max( 0.0, std::abs( aFrom.y - n.pos.y ) - n.half.y ) );
         };
 
-        if( !bundled && n.layers.Contains( layer ) && away( start ) > 2000000 && away( finish ) > 2000000 )
+        if( !bundled && n.layers.Contains( onLayer ) && away( start ) > 2000000 && away( finish ) > 2000000 )
             near.push_back( &n );
+    }
     }
 
     for( int pass = 0; pass < 60; ++pass )
@@ -256,7 +266,7 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
         {
             SEG ribbon( VECTOR2I( line[v].at ), VECTOR2I( line[v + 1].at ) );
 
-            for( const TOPO_NODE* n : near )
+            for( const TOPO_NODE* n : nearBy[aPlan.steps[portals[line[v + 1].portal].step].layer] )
             {
                 VECTOR2I lo = n->pos - n->half;
                 VECTOR2I hi = n->pos + n->half;
@@ -313,7 +323,7 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
 
     // A lane leaves its pad straight out along the pad's long side, past its end, before it turns: that is
     // how it gets by the neighbouring pads of the same part
-    auto stub = [&]( const VECTOR2I& aPin, const VECTOR2I& aTowards )
+    auto stub = [&]( const VECTOR2I& aPin, const VECTOR2I& aTowards, PCB_LAYER_ID aLayer )
     {
         for( const TOPO_NODE& n : aMesh.Nodes() )
         {
@@ -335,7 +345,7 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
 
                 for( const TOPO_NODE& o : aMesh.Nodes() )
                 {
-                    if( &o == &n || !o.layers.Contains( layer ) )
+                    if( &o == &n || !o.layers.Contains( aLayer ) )
                         continue;
 
                     best = std::min( best, std::hypot( std::max( 0.0, std::abs( double( aTip.x - o.pos.x ) ) - o.half.x ),
@@ -360,12 +370,34 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
         std::vector<VECTOR2I> pts = { aBundle.from[k] };
         VECTOR2I              towards = line.size() > 2 ? VECTOR2I( line[1].at ) : VECTOR2I( finish );
 
-        pts.push_back( stub( aBundle.from[k], towards ) );
+        pts.push_back( stub( aBundle.from[k], towards, layer ) );
         bool                  placed = true;
+        size_t                change = 0;
+
+        // A layer change is a point at the middle of its triangle, between the bends before and after it
+        auto viaPoint = [&]()
+        {
+            const std::array<int, 3>& tri = aMesh.Triangles()[aPlan.changes[change].triangle];
+            VECTOR2D                  at;
+
+            for( int node : tri )
+                at += VECTOR2D( aMesh.Nodes()[node].pos ) / 3.0;
+
+            pts.emplace_back( at );
+
+            if( aVias )
+                aVias->emplace_back( at );
+
+            ++change;
+        };
 
         for( size_t v = 1; v + 1 < line.size() && placed; ++v )
         {
             const PORTAL&           portal = portals[line[v].portal];
+
+            while( nets == 1 && change < aPlan.changes.size() && portal.step >= aPlan.changeAt[change] )
+                viaPoint();
+
             const std::vector<int>& order = aPlan.steps[portal.step].nets;
             auto                    at = std::find( order.begin(), order.end(), aBundle.nets[k] );
 
@@ -395,7 +427,10 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
         if( !placed )
             continue;
 
-        pts.push_back( stub( aBundle.to[k], line.size() > 2 ? VECTOR2I( line[line.size() - 2].at ) : VECTOR2I( start ) ) );
+        while( nets == 1 && change < aPlan.changes.size() )
+            viaPoint();
+
+        pts.push_back( stub( aBundle.to[k], line.size() > 2 ? VECTOR2I( line[line.size() - 2].at ) : VECTOR2I( start ), endLayer ) );
         pts.push_back( aBundle.to[k] );
 
         std::vector<SEG> lane;

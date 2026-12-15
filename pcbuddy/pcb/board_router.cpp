@@ -1186,7 +1186,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         TOPO_MESH           mesh( b );
         std::vector<BUNDLE> bundles = FindBundles( b, 4000000, 3000000, 1 );
         int                 clearance = b.GetDesignSettings().m_MinClearance;
-        auto                plans = PlanBundles( mesh, bundles, clearance );
+        auto                plans = PlanBundles( mesh, bundles, clearance, b.GetDesignSettings().GetCurrentViaSize() );
         bool                place = aArgs.value( "place_lanes", false );
 
         for( size_t i = 0; i < bundles.size(); ++i )
@@ -1201,7 +1201,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 pitch = std::max( pitch, b.GetDesignSettings().GetCurrentViaSize() / 2 + clearance + track / 2 );
             }
 
-            auto lanes = BuildLanes( mesh, plans[i], bundles[i], pitch );
+            std::vector<VECTOR2I> viaPts;
+            auto                  lanes = BuildLanes( mesh, plans[i], bundles[i], pitch, &viaPts );
 
             // A lane far longer than its pins are apart wanders round obstacles: its nets are routed like any other
             for( const auto& [net, list] : lanes )
@@ -1236,18 +1237,21 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             // swap two nets is laid as far as its lanes stay clear); the pins at both
             // ends must have copper there. A lane whose tracks break a clearance is not laid: its net
             // is routed like any other.
+            // A net alone may change layer where its plan does
+            bool viaPlan = bundles[i].nets.size() == 1 && !plans[i].changes.empty();
             bool oneLayer = !plans[i].steps.empty();
 
             for( const auto& s : plans[i].steps )
-                oneLayer &= s.layer == plans[i].steps.front().layer;
+                oneLayer &= viaPlan || s.layer == plans[i].steps.front().layer;
 
             PCB_LAYER_ID layer = oneLayer ? mesh.LayerId( plans[i].steps.front().layer ) : UNDEFINED_LAYER;
+            PCB_LAYER_ID endLayer = viaPlan ? mesh.LayerId( plans[i].changes.back().toLayer ) : layer;
 
-            auto padAt = [&]( int aNet, const VECTOR2I& aAt )
+            auto padAt = [&]( int aNet, const VECTOR2I& aAt, PCB_LAYER_ID aLayer )
             {
                 for( PAD* pad : b.GetPads() )
                 {
-                    if( pad->GetNetCode() == aNet && pad->GetPosition() == aAt && pad->IsOnLayer( layer ) )
+                    if( pad->GetNetCode() == aNet && pad->GetPosition() == aAt && pad->IsOnLayer( aLayer ) )
                         return true;
                 }
 
@@ -1298,7 +1302,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 if( at == lanes.end() || planeNetCodes.count( net ) )
                     continue;
 
-                if( !oneLayer || !padAt( net, bundles[i].from[k] ) || !padAt( net, bundles[i].to[k] ) )
+                if( !oneLayer || !padAt( net, bundles[i].from[k], layer ) || !padAt( net, bundles[i].to[k], endLayer ) )
                 {
                     ++lanesFallback;
                     continue;
@@ -1344,6 +1348,25 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                             }
                         }
 
+                        PCB_LAYER_ID current = layer;
+
+                        for( const VECTOR2I& at : viaPts )
+                        {
+                            if( !viaPlan )
+                                break;
+
+                            auto via = std::make_unique<PCB_VIA>( &b );
+
+                            via->SetPosition( at );
+                            via->SetViaType( VIATYPE::THROUGH );
+                            via->SetLayerPair( F_Cu, B_Cu );
+                            via->SetWidth( PADSTACK::ALL_LAYERS, b.GetDesignSettings().GetCurrentViaSize() );
+                            via->SetDrill( b.GetDesignSettings().GetCurrentViaDrill() );
+                            via->SetNetCode( net );
+                            items.push_back( via.get() );
+                            scratch.Add( std::move( via ) );
+                        }
+
                         for( size_t v = 0; v + 1 < pts.size(); ++v )
                         {
                             auto t = std::make_unique<PCB_TRACK>( &b );
@@ -1352,7 +1375,12 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                             t->SetStart( pts[v] );
                             t->SetEnd( pts[v + 1] );
                             t->SetWidth( bundles[i].width[k] );
-                            t->SetLayer( inside ? otherLayer : layer );
+                            t->SetLayer( viaPlan ? current : inside ? otherLayer : layer );
+                            auto crossed = std::find( viaPts.begin(), viaPts.end(), pts[v + 1] );
+
+                            if( viaPlan && crossed != viaPts.end() )
+                                current = mesh.LayerId( plans[i].changes[crossed - viaPts.begin()].toLayer );
+
                             inside &= !( hop && pts[v + 1] == hopOut );
                             t->SetNetCode( net );
                             items.push_back( t.get() );
@@ -1450,7 +1478,12 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                             }
                         }
 
+                        auto movedVia = std::find( viaPts.begin(), viaPts.end(), pts[at] );
+
                         pts[at] += VECTOR2I( away * amount );
+
+                        if( viaPlan && movedVia != viaPts.end() )
+                            *movedVia = pts[at];
                     }
 
                     if( laid )

@@ -32,9 +32,11 @@
  * runs through the middles of the mesh edges its plan crosses, simplified so that it does not zigzag
  * across the triangles; lane k of n is that line moved sideways by (k - (n - 1) / 2) times aPitch
  * (k its place in the order at that point).  Each lane starts at its net's first pin and ends at its
- * last.  A net in several bundles has a polyline per bundle.
+ * last.  A net in several bundles has a polyline per bundle.  For a plan with layer changes (one net)
+ * the lane passes through the via points in order, and aVias, if given, receives them.
  */
 std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh, const TOPO_PLAN& aPlan,
-                                                         const BUNDLE& aBundle, int aPitch );
+                                                         const BUNDLE& aBundle, int aPitch,
+                                                         std::vector<VECTOR2I>* aVias = nullptr );
 
 #endif
