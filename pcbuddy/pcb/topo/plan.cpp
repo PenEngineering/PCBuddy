@@ -286,6 +286,7 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
         }
 
         int64_t need = needOf( bundle );
+        std::set<int> ownNets( bundle.nets.begin(), bundle.nets.end() );
 
         for( int layer = 0; layer < layers; ++layer )
         {
@@ -331,7 +332,7 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
                     bool free = pinNodes.count( edges[e].a ) || pinNodes.count( edges[e].b );
                     int  gap = aMesh.Gap( e, layer );
 
-                    if( aMesh.Blocked( e, layer ) )
+                    if( aMesh.Blocked( e, layer, ownNets ) )
                         continue;
 
                     size_t slot = size_t( e ) * layers + layer;

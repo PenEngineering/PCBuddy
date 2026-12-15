@@ -24,6 +24,7 @@
 #include <math/vector2d.h>
 
 #include <array>
+#include <set>
 #include <vector>
 
 class BOARD;
@@ -81,6 +82,9 @@ public:
     /// centre is far from the edge but whose body is not.
     bool Blocked( int aEdge, int aLayer ) const { return m_blocked[aEdge] >> aLayer & 1; }
 
+    /// As above, for nets aNets: an obstacle of one of them does not block.
+    bool Blocked( int aEdge, int aLayer, const std::set<int>& aNets ) const;
+
     /// Where the board's own tracks cross the mesh.
     std::vector<TOPO_CROSSING> Crossings() const;
 
@@ -100,6 +104,8 @@ private:
     std::vector<TOPO_EDGE>          m_edges;
     std::vector<std::array<int, 3>> m_triangles;
     std::vector<uint32_t>           m_blocked; ///< per edge, a bit per copper layer: see Blocked
+    std::vector<uint32_t>           m_trackBlocked; ///< the part of m_blocked from the board's tracks
+    std::vector<std::vector<int>>   m_blockers;     ///< per edge, the obstacles lying across it
 };
 
 #endif

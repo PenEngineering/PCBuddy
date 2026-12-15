@@ -192,6 +192,7 @@ TOPO_MESH::TOPO_MESH( BOARD& aBoard, int aSample ) :
     }
 
     m_blocked.assign( m_edges.size(), 0 );
+    m_blockers.assign( m_edges.size(), {} );
 
     for( size_t e = 0; e < m_edges.size(); ++e )
     {
@@ -209,14 +210,38 @@ TOPO_MESH::TOPO_MESH( BOARD& aBoard, int aSample ) :
             if( !reach.Intersects( body ) || !body.Intersects( m_nodes[m_edges[e].a].pos, m_nodes[m_edges[e].b].pos ) )
                 continue;
 
+            m_blockers[e].push_back( n );
+
             for( size_t l = 0; l < m_layers.size(); ++l )
                 m_blocked[e] |= uint32_t( node.layers.Contains( m_layers[l] ) ) << l;
         }
     }
 
     // A track already on the board cannot be crossed on its layer either
+    m_trackBlocked.assign( m_edges.size(), 0 );
+
     for( const TOPO_CROSSING& c : Crossings() )
+    {
         m_blocked[c.edge] |= uint32_t( 1 ) << c.layer;
+        m_trackBlocked[c.edge] |= uint32_t( 1 ) << c.layer;
+    }
+}
+
+
+bool TOPO_MESH::Blocked( int aEdge, int aLayer, const std::set<int>& aNets ) const
+{
+    if( m_trackBlocked[aEdge] >> aLayer & 1 )
+        return true;
+
+    for( int n : m_blockers[aEdge] )
+    {
+        const TOPO_NODE& node = m_nodes[n];
+
+        if( node.layers.Contains( m_layers[aLayer] ) && !( node.net > 0 && aNets.count( node.net ) ) )
+            return true;
+    }
+
+    return false;
 }
 
 
