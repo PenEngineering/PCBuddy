@@ -817,9 +817,6 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
             for( auto& m : made )
                 check.push_back( m.get() );
 
-            if( !clear( b, check ) )
-                continue;
-
             int                      net = v->GetNetCode();
             size_t                   before = missing( net );
             auto                     stubs = loose( net );
@@ -835,7 +832,8 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
             for( auto& m : made )
                 aEdits.add( std::move( m ) );
 
-            if( missing( net ) > before || loose( net ) > stubs )
+            // The old via is off the board for this check: a short slide would hit its own hole
+            if( !clear( b, check ) || missing( net ) > before || loose( net ) > stubs )
             {
                 for( BOARD_ITEM* item : check )
                     aEdits.take( item );
@@ -1186,7 +1184,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     if( aArgs.value( "plan_lanes", false ) || aArgs.value( "place_lanes", false ) )
     {
         TOPO_MESH           mesh( b );
-        std::vector<BUNDLE> bundles = FindBundles( b );
+        std::vector<BUNDLE> bundles = FindBundles( b, 4000000, 3000000, 1 );
         int                 clearance = b.GetDesignSettings().m_MinClearance;
         auto                plans = PlanBundles( mesh, bundles, clearance );
         bool                place = aArgs.value( "place_lanes", false );
