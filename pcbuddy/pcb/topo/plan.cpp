@@ -289,6 +289,15 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
 
         for( int layer = 0; layer < layers; ++layer )
         {
+            // The bundle runs on a layer its pins have copper on, so its lanes can start and end there
+            bool reachable = true;
+
+            for( int n : pinNodes )
+                reachable &= nodes[n].layers.Contains( aMesh.LayerId( layer ) );
+
+            if( !reachable )
+                continue;
+
             std::vector<double> cost( tris.size(), std::numeric_limits<double>::max() );
             std::vector<int>    prevTri( tris.size(), -1 ), prevEdge( tris.size(), -1 );
 
@@ -322,7 +331,7 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
                     bool free = pinNodes.count( edges[e].a ) || pinNodes.count( edges[e].b );
                     int  gap = aMesh.Gap( e, layer );
 
-                    if( !free && gap < need )
+                    if( aMesh.Blocked( e, layer ) || ( !free && gap < need ) )
                         continue;
 
                     size_t slot = size_t( e ) * layers + layer;

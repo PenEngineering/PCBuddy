@@ -70,6 +70,9 @@ constexpr float NECK_COST = 1;         ///< per cell where the track is narrowed
 constexpr float DIAG_COST = 0.1f;     ///< per cell of a 45 degree run: long diagonals cost, short corner chamfers barely
 constexpr float PAD_COST = 20;         ///< leaving or entering a pad off its long axis
 constexpr float OFF_CENTRE_COST = 4;   ///< per cell inside an end pad off both its centre lines
+constexpr float TUBE_COST = 0.05f;     ///< per cell step, per cell beyond the lane tube, up to TUBE_REACH
+constexpr int   TUBE_RADIUS = 24;      ///< cells (0.6 mm) either side of a lane that cost nothing
+constexpr int   TUBE_REACH = 80;       ///< cells beyond the tube at which the cost stops growing
 constexpr float UNDER_COST = 3;      ///< per cell over or under another net's copper on another layer
 constexpr float PLANE_COST = 1;        ///< per cell on another net's plane layer: cuts in the plane cost
 constexpr float POUR_COST = 4;         ///< per cell over another net's local pour: a nick beats two vias
@@ -874,6 +877,52 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     map.offCentre.assign( plane, 0 );
     map.planeLevel.assign( layers, std::vector<uint8_t>( plane, 0 ) );
 
+    // How far each cell lies beyond the tube of the planned lane this connection belongs to
+    std::vector<uint8_t> tube;
+
+    for( const std::vector<SEG>& lane : m_lanes )
+    {
+        double reach = 1500000;
+
+        if( ( lane.front().A - aFromPos ).EuclideanNorm() < reach && ( lane.back().B - aToPos ).EuclideanNorm() < reach
+            || ( lane.front().A - aToPos ).EuclideanNorm() < reach && ( lane.back().B - aFromPos ).EuclideanNorm() < reach )
+        {
+            // Beyond the reach of the lane the cost is the same everywhere: only its surroundings are measured
+            tube.assign( plane, TUBE_REACH );
+
+            BOX2I near( lane.front().A );
+
+            for( const SEG& s : lane )
+            {
+                near.Merge( s.A );
+                near.Merge( s.B );
+            }
+
+            near.Inflate( ( TUBE_RADIUS + TUBE_REACH ) * CELL );
+
+            for( int y = 0; y < map.h; ++y )
+            {
+                for( int x = 0; x < map.w; ++x )
+                {
+                    VECTOR2I p = map.At( y * map.w + x );
+
+                    if( !near.Contains( p ) )
+                        continue;
+
+                    int64_t best = INT64_MAX;
+
+                    for( const SEG& s : lane )
+                        best = std::min<int64_t>( best, s.SquaredDistance( p ) );
+
+                    int cells = int( std::sqrt( double( best ) ) / CELL ) - TUBE_RADIUS;
+                    tube[y * map.w + x] = uint8_t( std::clamp( cells, 0, TUBE_REACH ) );
+                }
+            }
+
+            break;
+        }
+    }
+
     for( const PLANE_AREA& a : m_planeAreas )
     {
         if( a.area->Type() == SH_RECT && static_cast<const SHAPE_RECT&>( *a.area ).GetRadius() == 0
@@ -1316,6 +1365,10 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
 
             step += len * ( state == ROOM_CELL ? ROOM_COST : state == NECK_CELL ? NECK_COST : 0 );
             step += len * ( map.under[l][ny * map.w + nx] ? UNDER_COST : 0 );
+
+            if( !tube.empty() )
+                step += len * TUBE_COST * tube[ny * map.w + nx];
+
             step += len * ( map.offCentre[ny * map.w + nx] >> l & 1 ? OFF_CENTRE_COST : 0 );
             step += len * ( map.planeLevel[l][ny * map.w + nx] == 4   ? m_returnCost
                             : map.planeLevel[l][ny * map.w + nx] == 3 ? PLANE_IC_COST

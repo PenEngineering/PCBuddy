@@ -25,8 +25,10 @@
 #include <connectivity/connectivity_data.h>
 #include <footprint.h>
 #include <math/util.h>
+#include <netclass.h>
 #include <pad.h>
 #include <pcb_track.h>
+#include <project/net_settings.h>
 #include <zone.h>
 #include <cleanup_item.h>
 #include <tool/tool_manager.h>
@@ -39,6 +41,9 @@
 #include <pcbuddy/pcb/net_roles.h>
 #include <pcbuddy/pcb/net_router.h>
 #include <pcbuddy/pcb/routing_tools.h>
+#include <pcbuddy/pcb/topo/lanes.h>
+#include <pcbuddy/pcb/topo/plan.h>
+#include <pcbuddy/pcb/topo/topo_mesh.h>
 
 #include <algorithm>
 #include <chrono>
@@ -657,6 +662,195 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
         tryPath( { t }, {}, t->GetStart(), t->GetEnd(), t->GetLayer(), true );
     }
 
+    // A via with a neighbour of another net in reach slides onto a 0, 45 or 90 degree line from it,
+    // the tracks into it re-laid, so vias stand in rows
+    constexpr int VIA_REACH = 2500000;
+    constexpr int VIA_SLIDE = 1500000;
+
+    auto onLine = []( VECTOR2I aA, VECTOR2I aB )
+    {
+        double deg = std::fmod( std::atan2( double( aB.y - aA.y ), double( aB.x - aA.x ) ) * 180 / M_PI + 360, 45 );
+        return std::min( deg, 45 - deg ) < 1;
+    };
+
+    for( PCB_TRACK* v : std::vector<PCB_TRACK*>( b.Tracks().begin(), b.Tracks().end() ) )
+    {
+        if( aEdits.expired() )
+            break;
+
+        if( v->Type() != PCB_VIA_T || gone.count( v ) || !aEdits.movable( v ) )
+            continue;
+
+        VECTOR2I                at = v->GetPosition();
+        std::vector<PCB_TRACK*> own;
+        std::vector<VECTOR2I>   near;
+        bool                    free = true;
+        bool                    lined = false;
+
+        for( PCB_TRACK* o : b.Tracks() )
+        {
+            if( o == v )
+                continue;
+
+            if( o->Type() == PCB_VIA_T && o->GetNetCode() != v->GetNetCode()
+                && ( o->GetPosition() - at ).EuclideanNorm() <= VIA_REACH )
+            {
+                near.push_back( o->GetPosition() );
+                lined |= onLine( at, o->GetPosition() );
+            }
+
+            if( o->GetNetCode() != v->GetNetCode() || !o->HitTest( at, 1000 ) )
+                continue;
+
+            if( o->Type() == PCB_TRACE_T && ( o->GetStart() == at || o->GetEnd() == at ) && eligible( o ) )
+                own.push_back( o );
+            else
+                free = false;
+        }
+
+        for( FOOTPRINT* fp : b.Footprints() )
+        {
+            for( PAD* p : fp->Pads() )
+                free &= p->GetNetCode() != v->GetNetCode() || !p->HitTest( at );
+        }
+
+        if( lined || !free || own.size() < 2 || near.empty() )
+            continue;
+
+        // Points on a line through a neighbour, nearest the via first
+        std::vector<VECTOR2I> spots;
+
+        for( const VECTOR2I& w : near )
+        {
+            VECTOR2D d = VECTOR2D( at - w );
+
+            for( VECTOR2D axis : { VECTOR2D( 1, 0 ), VECTOR2D( 0, 1 ), VECTOR2D( 1, 1 ), VECTOR2D( 1, -1 ) } )
+            {
+                VECTOR2I p = w + KiROUND( axis * ( d.Dot( axis ) / axis.Dot( axis ) ) );
+                int      slide = ( p - at ).EuclideanNorm();
+
+                if( slide > 0 && slide <= VIA_SLIDE && ( p - w ).EuclideanNorm() <= VIA_REACH )
+                    spots.push_back( p );
+            }
+        }
+
+        std::sort( spots.begin(), spots.end(), [&]( const VECTOR2I& a, const VECTOR2I& b2 )
+                   { return ( a - at ).SquaredEuclideanNorm() < ( b2 - at ).SquaredEuclideanNorm(); } );
+
+        PCB_VIA* via = static_cast<PCB_VIA*>( v );
+
+        for( const VECTOR2I& p : spots )
+        {
+            if( aEdits.expired() )
+                break;
+
+            std::vector<std::unique_ptr<BOARD_CONNECTED_ITEM>> made;
+            double                                             was = 0, now = 0;
+            bool                                               ok = true;
+
+            for( PCB_TRACK* t : own )
+            {
+                VECTOR2I far = t->GetStart() == at ? t->GetEnd() : t->GetStart();
+                was += t->GetLength();
+                ok &= far != p;
+
+                bool laid = false;
+
+                for( const std::vector<VECTOR2I>& pts : ok ? doglegs( far, p ) : std::vector<std::vector<VECTOR2I>>() )
+                {
+                    bool out = true;
+
+                    for( size_t i = 1; i < pts.size(); ++i )
+                    {
+                        out &= keepsOut( SEG( pts[i - 1], pts[i] ), *t, t->GetLayer() );
+                        out &= ( pts[i] - pts[i - 1] ).EuclideanNorm() > 100000; // no stub under 0.1 mm
+                    }
+
+                    if( !out )
+                        continue;
+
+                    TRACK_REQUEST req;
+                    req.net = t->GetNetname();
+                    req.layer = t->GetLayer();
+                    req.widthMm = pcbIUScale.IUTomm( t->GetWidth() );
+                    req.points = pts;
+                    req.snap45 = false;
+                    req.arcCorners = aEdits.arcCorners;
+
+                    BUILT                    built = BuildTrack( b, req );
+                    std::vector<BOARD_ITEM*> check;
+
+                    for( auto& m : built.items )
+                        check.push_back( m.get() );
+
+                    if( !clear( b, check ) )
+                        continue;
+
+                    for( size_t i = 1; i < pts.size(); ++i )
+                        now += ( pts[i] - pts[i - 1] ).EuclideanNorm();
+
+                    for( auto& m : built.items )
+                        made.push_back( std::move( m ) );
+
+                    laid = true;
+                    break;
+                }
+
+                ok &= laid;
+
+                if( !ok )
+                    break;
+            }
+
+            if( !ok || now > was + 1000000 )
+                continue;
+
+            BUILT hole = BuildVia( b, v->GetNetname(), p, via->TopLayer(), via->BottomLayer(),
+                                   pcbIUScale.IUTomm( via->GetWidth( PADSTACK::ALL_LAYERS ) ),
+                                   pcbIUScale.IUTomm( via->GetDrillValue() ) );
+
+            std::vector<BOARD_ITEM*> check;
+
+            for( auto& m : hole.items )
+                check.push_back( m.get() );
+
+            for( auto& m : made )
+                check.push_back( m.get() );
+
+            if( !clear( b, check ) )
+                continue;
+
+            int                      net = v->GetNetCode();
+            size_t                   before = missing( net );
+            auto                     stubs = loose( net );
+            std::vector<BOARD_ITEM*> old( own.begin(), own.end() );
+            old.push_back( v );
+
+            for( BOARD_ITEM* item : old )
+                aEdits.take( item );
+
+            for( auto& m : hole.items )
+                aEdits.add( std::move( m ) );
+
+            for( auto& m : made )
+                aEdits.add( std::move( m ) );
+
+            if( missing( net ) > before || loose( net ) > stubs )
+            {
+                for( BOARD_ITEM* item : check )
+                    aEdits.take( item );
+
+                for( BOARD_ITEM* item : old )
+                    aEdits.put( item );
+
+                continue;
+            }
+
+            gone.insert( old.begin(), old.end() );
+            break;
+        }
+    }
+
     b.BuildConnectivity();
 }
 
@@ -826,7 +1020,12 @@ bool ShoveAside( BOARD& aBoard, const std::vector<BOARD_ITEM*>& aPath, const std
                             return false;
 
                         VECTOR2D hit = VECTOR2D( far ) + w * t;
-                        to = VECTOR2I( KiROUND( hit.x ), KiROUND( hit.y ) );
+
+                        // A near-parallel neighbour meets the shifted line far off the board
+                        if( std::abs( hit.x ) > 1e9 || std::abs( hit.y ) > 1e9 )
+                            return false;
+
+                        to =VECTOR2I( KiROUND( hit.x ), KiROUND( hit.y ) );
                         moveEnd( next, end, to );
                     }
 
@@ -971,6 +1170,322 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     }
 
     b.GetConnectivity()->RecalculateRatsnest();
+
+    // Where each net's planned lanes run: the bundles of nets that travel together, spread side by side
+    std::map<int, std::vector<std::vector<SEG>>> plannedLanes;
+
+    int lanesPlaced = 0, lanesFallback = 0;
+    std::set<int> planeNetCodes; ///< nets the caller pours: a plane joins them
+
+    for( const json& n : aArgs.value( "plane_nets", json::array() ) )
+    {
+        if( NETINFO_ITEM* net = b.FindNet( wxString::FromUTF8( n.get<std::string>() ) ) )
+            planeNetCodes.insert( net->GetNetCode() );
+    }
+
+    if( aArgs.value( "plan_lanes", false ) || aArgs.value( "place_lanes", false ) )
+    {
+        TOPO_MESH           mesh( b );
+        std::vector<BUNDLE> bundles = FindBundles( b );
+        int                 clearance = b.GetDesignSettings().m_MinClearance;
+        auto                plans = PlanBundles( mesh, bundles, clearance );
+        bool                place = aArgs.value( "place_lanes", false );
+
+        for( size_t i = 0; i < bundles.size(); ++i )
+        {
+            int pitch = b.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth() + clearance;
+
+            // Lanes that swap by a via are spaced for it: the via and the track beside it need their clearance
+            if( !plans[i].vias.empty() )
+            {
+                int track = b.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth();
+
+                pitch = std::max( pitch, b.GetDesignSettings().GetCurrentViaSize() / 2 + clearance + track / 2 );
+            }
+
+            auto lanes = BuildLanes( mesh, plans[i], bundles[i], pitch );
+
+            // A lane far longer than its pins are apart wanders round obstacles: its nets are routed like any other
+            for( const auto& [net, list] : lanes )
+            {
+                for( const std::vector<SEG>& line : list )
+                {
+                    double length = 0;
+
+                    for( const SEG& s : line )
+                        length += s.Length();
+
+                    if( !line.empty() && length > 1.3 * ( line.back().B - line.front().A ).EuclideanNorm() + 3000000 )
+                    {
+                        lanes.clear();
+                        break;
+                    }
+                }
+
+                if( lanes.empty() )
+                    break;
+            }
+
+            if( !place )
+            {
+                for( auto& [net, list] : lanes )
+                    plannedLanes[net].insert( plannedLanes[net].end(), list.begin(), list.end() );
+
+                continue;
+            }
+
+            // The lanes become tracks only when the whole plan stays on one layer (a bundle that has to
+            // swap two nets is laid as far as its lanes stay clear); the pins at both
+            // ends must have copper there. A lane whose tracks break a clearance is not laid: its net
+            // is routed like any other.
+            bool oneLayer = !plans[i].steps.empty();
+
+            for( const auto& s : plans[i].steps )
+                oneLayer &= s.layer == plans[i].steps.front().layer;
+
+            PCB_LAYER_ID layer = oneLayer ? mesh.LayerId( plans[i].steps.front().layer ) : UNDEFINED_LAYER;
+
+            auto padAt = [&]( int aNet, const VECTOR2I& aAt )
+            {
+                for( PAD* pad : b.GetPads() )
+                {
+                    if( pad->GetNetCode() == aNet && pad->GetPosition() == aAt && pad->IsOnLayer( layer ) )
+                        return true;
+                }
+
+                return false;
+            };
+
+            // A bundle that swaps nets keeps the nets that would cross on the other layer between its
+            // two ends: its nets in start order carry their finish place, and two runs each rising in it
+            // cross nobody on their own layer
+            std::set<int> hopped;
+            PCB_LAYER_ID  otherLayer = UNDEFINED_LAYER;
+
+            if( oneLayer && !plans[i].vias.empty() )
+            {
+                const std::vector<int>& finishOrder = plans[i].vias.front().nets;
+                std::vector<int>        tails[2];
+                bool                    possible = true;
+
+                for( int net : plans[i].steps.front().nets )
+                {
+                    int place = int( std::find( finishOrder.begin(), finishOrder.end(), net ) - finishOrder.begin() );
+                    int run = !tails[0].empty() && place < tails[0].back() ? 1 : 0;
+
+                    if( run == 1 && !tails[1].empty() && place < tails[1].back() )
+                        possible = false;
+
+                    tails[run].push_back( place );
+
+                    if( run == 1 )
+                        hopped.insert( net );
+                }
+
+                otherLayer = mesh.LayerId( plans[i].vias.front().toLayer );
+
+                if( !possible || otherLayer == layer )
+                    hopped.clear();
+            }
+
+            std::vector<BOARD_ITEM*> bundleItems;
+            int                      bundleFallback = 0;
+            int                      bundlePlaced = 0;
+
+            for( size_t k = 0; k < bundles[i].nets.size(); ++k )
+            {
+                int  net = bundles[i].nets[k];
+                auto at = lanes.find( net );
+
+                if( at == lanes.end() || planeNetCodes.count( net ) )
+                    continue;
+
+                if( !oneLayer || !padAt( net, bundles[i].from[k] ) || !padAt( net, bundles[i].to[k] ) )
+                {
+                    ++lanesFallback;
+                    continue;
+                }
+
+                for( const std::vector<SEG>& lane : at->second )
+                {
+                    std::vector<VECTOR2I> pts = { lane.front().A };
+
+                    for( const SEG& s : lane )
+                        pts.push_back( s.B );
+
+                    // Lay the lane, and while it breaks a clearance or touches a pad, move the bend nearest
+                    // the break away from it (or add a bend there) and look again
+                    bool                     hasHop = hopped.count( net ) && pts.size() >= 6;
+                    VECTOR2I                 hopIn = hasHop ? pts[2] : VECTOR2I();
+                    VECTOR2I                 hopOut = hasHop ? pts[pts.size() - 3] : VECTOR2I();
+                    bool                     laid = false;
+                    std::vector<BOARD_ITEM*> items;
+
+                    for( int pass = 0; pass < 24 && !laid; ++pass )
+                    {
+                        items.clear();
+
+                        // A hopping net changes layer at the ends of its two stubs and runs between there
+                        bool     hop = hasHop;
+                        bool     inside = false;
+
+                        if( hop )
+                        {
+                            for( const VECTOR2I& at : { hopIn, hopOut } )
+                            {
+                                auto via = std::make_unique<PCB_VIA>( &b );
+
+                                via->SetPosition( at );
+                                via->SetViaType( VIATYPE::THROUGH );
+                                via->SetLayerPair( F_Cu, B_Cu );
+                                via->SetWidth( PADSTACK::ALL_LAYERS, b.GetDesignSettings().GetCurrentViaSize() );
+                                via->SetDrill( b.GetDesignSettings().GetCurrentViaDrill() );
+                                via->SetNetCode( net );
+                                items.push_back( via.get() );
+                                scratch.Add( std::move( via ) );
+                            }
+                        }
+
+                        for( size_t v = 0; v + 1 < pts.size(); ++v )
+                        {
+                            auto t = std::make_unique<PCB_TRACK>( &b );
+
+                            inside |= hop && pts[v] == hopIn;
+                            t->SetStart( pts[v] );
+                            t->SetEnd( pts[v + 1] );
+                            t->SetWidth( bundles[i].width[k] );
+                            t->SetLayer( inside ? otherLayer : layer );
+                            inside &= !( hop && pts[v + 1] == hopOut );
+                            t->SetNetCode( net );
+                            items.push_back( t.get() );
+                            scratch.Add( std::move( t ) );
+                        }
+
+                        std::vector<UNCHECKED> unchecked;
+                        const DRC_HIT*         hit = nullptr;
+                        std::vector<DRC_HIT>   hits = CheckItems( b, items, unchecked );
+
+                        for( const DRC_HIT& h : hits )
+                        {
+                            if( !h.kind.EndsWith( wxS( "_margin" ) ) )
+                            {
+                                hit = &h;
+                                break;
+                            }
+                        }
+
+                        if( !hit )
+                        {
+                            laid = true;
+                            break;
+                        }
+
+                        for( BOARD_ITEM* item : items )
+                            scratch.Take( item );
+
+                        items.clear();
+
+                        // A lane across another net's track is not for a nudge to fix
+                        if( hit->kind == wxS( "crossing" ) )
+                            break;
+
+                        double best = std::numeric_limits<double>::max();
+                        size_t seg = 0;
+
+                        for( size_t v = 0; v + 1 < pts.size(); ++v )
+                        {
+                            double d = ( SEG( pts[v], pts[v + 1] ).NearestPoint( hit->at ) - hit->at ).EuclideanNorm();
+
+                            if( d < best )
+                            {
+                                best = d;
+                                seg = v;
+                            }
+                        }
+
+                        VECTOR2I q = SEG( pts[seg], pts[seg + 1] ).NearestPoint( hit->at );
+                        VECTOR2D away( q - hit->at );
+
+                        if( away.EuclideanNorm() < 1 )
+                        {
+                            VECTOR2D d( pts[seg + 1] - pts[seg] );
+
+                            away = VECTOR2D( -d.y, d.x );
+                        }
+
+                        away = away.Resize( 1.0 );
+
+                        int amount = std::min( 300000, std::max( hit->required - hit->actual, 0 ) + 20000 );
+
+                        // The nearest bend takes the move when it is close; the pins at the ends stay put
+                        size_t at = seg;
+                        bool   bend = false;
+
+                        for( size_t v : { seg, seg + 1 } )
+                        {
+                            if( v > 0 && v + 1 < pts.size() && !( hasHop && ( pts[v] == hopIn || pts[v] == hopOut ) )
+                                && ( pts[v] - q ).EuclideanNorm() < 500000
+                                && ( !bend || ( pts[v] - q ).EuclideanNorm() < ( pts[at] - q ).EuclideanNorm() ) )
+                            {
+                                at = v;
+                                bend = true;
+                            }
+                        }
+
+                        if( !bend )
+                        {
+                            pts.insert( pts.begin() + seg + 1, q );
+                            at = seg + 1;
+                        }
+
+                        // The top of a pad's exit stub slides along the stub: moved sideways it would leave
+                        // the pad's column for its neighbour's
+                        if( bend && ( at == 1 || at + 2 == pts.size() ) )
+                        {
+                            VECTOR2I pin = at == 1 ? pts.front() : pts.back();
+                            VECTOR2D axis( pts[at] - pin );
+
+                            if( ( axis.x == 0 || axis.y == 0 ) && axis.EuclideanNorm() > 0 )
+                            {
+                                axis = axis.Resize( 1.0 );
+                                away = axis * away.Dot( axis );
+                            }
+                        }
+
+                        pts[at] += VECTOR2I( away * amount );
+                    }
+
+                    if( laid )
+                    {
+                        bundleItems.insert( bundleItems.end(), items.begin(), items.end() );
+                        ++bundlePlaced;
+                        ++lanesPlaced;
+                    }
+                    else
+                    {
+                        for( BOARD_ITEM* item : items )
+                            scratch.Take( item );
+
+                        ++lanesFallback;
+                        ++bundleFallback;
+                    }
+                }
+            }
+
+            // A ribbon with a lane missing leaves the net that fell back no way in: all or none
+            if( bundleFallback && bundlePlaced )
+            {
+                for( BOARD_ITEM* item : bundleItems )
+                    scratch.Take( item );
+
+                lanesPlaced -= bundlePlaced;
+                lanesFallback += bundlePlaced;
+            }
+        }
+
+        if( lanesPlaced )
+            b.BuildConnectivity();
+    }
 
     // The nets to route: power and ground first, then the shortest; pairs are left to route_diff_pair
     std::vector<NETINFO_ITEM*> nets;
@@ -1495,6 +2010,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 router = std::make_unique<NET_ROUTER>( b, *aNet, arcs, soft, planeLayers );
                 router->SetViaScale( viaScale );
                 router->SetWide( wideSearch );
+
+                if( auto at = plannedLanes.find( code ); at != plannedLanes.end() )
+                    router->SetLanes( at->second );
             }
 
             NET_ROUTE route = router->Route( *from, aFromPos, *to, aToPos, aRipUp ? &congestion : nullptr );
@@ -2795,6 +3313,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         report["plane_nets"] = planeNets; // left to their zones
         report["stitch_vias"] = stitched;  // of those, at their pads
     }
+
+    if( lanesPlaced + lanesFallback )
+        report["lanes"] = { { "placed", lanesPlaced }, { "fallback", lanesFallback } };
 
     if( !pourNeeded.empty() )
         report["pour_needed"] = pourNeeded; // add_zone for these, then refill

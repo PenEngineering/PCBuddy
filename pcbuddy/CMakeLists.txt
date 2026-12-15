@@ -94,6 +94,7 @@ add_library( pcbuddy_pcb STATIC
     pcb/copper_sim.cpp
     pcb/heat_sim.cpp
     pcb/power_sim.cpp
+    pcb/topo/lanes.cpp
     pcb/topo/plan.cpp
     pcb/topo/topo_mesh.cpp
 )

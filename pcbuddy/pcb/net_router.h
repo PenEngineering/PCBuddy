@@ -27,6 +27,7 @@
 
 #include <memory>
 #include <optional>
+#include <geometry/seg.h>
 #include <geometry/shape_rect.h>
 #include <set>
 #include <string>
@@ -100,6 +101,9 @@ public:
     /// A connection whose path hops layers is searched again over the whole board for a way round
     void SetWide( bool aWide ) { m_wide = aWide; }
 
+    /// Polylines of a planned bundle: the connection whose ends match one of them is kept near it
+    void SetLanes( std::vector<std::vector<SEG>> aLanes ) { m_lanes = std::move( aLanes ); }
+
     /// One item's copper, hole or keepout on one layer, with the clearance the net keeps to it.
     struct OBSTACLE
     {
@@ -131,6 +135,7 @@ private:
     float                     m_returnCost; ///< per cell over a cap-to-IC return strip
     float                     m_viaScale = 1;
     bool                      m_wide = false;
+    std::vector<std::vector<SEG>> m_lanes; ///< see SetLanes
     std::vector<OBSTACLE>     m_obstacles;
 
     /// Area of another net's copper that tracks pay to cross: level 1 over a plane that is not on

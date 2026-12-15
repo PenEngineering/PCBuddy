@@ -71,8 +71,15 @@ public:
 
     int LayerCount() const { return int( m_layers.size() ); }
 
+    /// The board layer of copper index aLayer, as in TOPO_PLAN::STEP.
+    PCB_LAYER_ID LayerId( int aLayer ) const { return m_layers[aLayer]; }
+
     /// Free length of an edge on a layer: its length less the obstacles at its ends.
     int Gap( int aEdge, int aLayer ) const;
+
+    /// Whether an obstacle other than the edge's ends lies across it on a layer: a large pad whose
+    /// centre is far from the edge but whose body is not.
+    bool Blocked( int aEdge, int aLayer ) const { return m_blocked[aEdge] >> aLayer & 1; }
 
     /// Where the board's own tracks cross the mesh.
     std::vector<TOPO_CROSSING> Crossings() const;
@@ -92,6 +99,7 @@ private:
     std::vector<TOPO_NODE>          m_nodes;
     std::vector<TOPO_EDGE>          m_edges;
     std::vector<std::array<int, 3>> m_triangles;
+    std::vector<uint32_t>           m_blocked; ///< per edge, a bit per copper layer: see Blocked
 };
 
 #endif

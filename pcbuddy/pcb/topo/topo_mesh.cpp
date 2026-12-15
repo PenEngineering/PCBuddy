@@ -181,6 +181,42 @@ TOPO_MESH::TOPO_MESH( BOARD& aBoard, int aSample ) :
                 m_edges.push_back( { std::min( a, b ), std::max( a, b ) } );
         }
     }
+
+    // Obstacles with a body, to find the edges that run through one that is not at their ends
+    std::vector<int> bodies;
+
+    for( int i = 0; i < int( m_nodes.size() ); ++i )
+    {
+        if( m_nodes[i].half.x > 0 || m_nodes[i].half.y > 0 )
+            bodies.push_back( i );
+    }
+
+    m_blocked.assign( m_edges.size(), 0 );
+
+    for( size_t e = 0; e < m_edges.size(); ++e )
+    {
+        BOX2I reach( m_nodes[m_edges[e].a].pos );
+        reach.Merge( m_nodes[m_edges[e].b].pos );
+
+        for( int n : bodies )
+        {
+            if( n == m_edges[e].a || n == m_edges[e].b )
+                continue;
+
+            const TOPO_NODE& node = m_nodes[n];
+            BOX2I            body( node.pos - node.half, node.half * 2 );
+
+            if( !reach.Intersects( body ) || !body.Intersects( m_nodes[m_edges[e].a].pos, m_nodes[m_edges[e].b].pos ) )
+                continue;
+
+            for( size_t l = 0; l < m_layers.size(); ++l )
+                m_blocked[e] |= uint32_t( node.layers.Contains( m_layers[l] ) ) << l;
+        }
+    }
+
+    // A track already on the board cannot be crossed on its layer either
+    for( const TOPO_CROSSING& c : Crossings() )
+        m_blocked[c.edge] |= uint32_t( 1 ) << c.layer;
 }
 
 
