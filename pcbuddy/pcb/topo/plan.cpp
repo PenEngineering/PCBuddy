@@ -37,6 +37,7 @@
 namespace
 {
 constexpr int ROUNDS = 3; ///< negotiation rounds
+constexpr double VIA_COST = 1500000; ///< a layer change costs as much as this much path, in nm
 
 struct LINK
 {
@@ -200,7 +201,7 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
 }
 
 
-std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aBundles, int aClearance )
+std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aBundles, int aClearance, int aVia )
 {
     const std::vector<TOPO_NODE>&           nodes = aMesh.Nodes();
     const std::vector<TOPO_EDGE>&           edges = aMesh.Edges();
@@ -240,10 +241,13 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
 
     struct ROUTE
     {
-        int              layer = 0;
-        std::vector<int> tris;
-        std::vector<int> crossed;
-        int64_t          need = 0;
+        int                           layer = 0;
+        std::vector<int>              tris;
+        std::vector<int>              crossed;
+        std::vector<int>              crossLayer; ///< the layer each crossed edge is crossed on
+        std::vector<TOPO_PLAN::VIA_AT> changes;  ///< layer changes; .triangle is the triangle, .nets unused
+        std::vector<size_t>           changeAt;   ///< crossings made before each change
+        int64_t                       need = 0;
     };
 
     std::vector<ROUTE>     routes( aBundles.size() );
@@ -263,7 +267,6 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
     {
         const BUNDLE& bundle = aBundles[aIndex];
         ROUTE         best;
-        double        bestCost = std::numeric_limits<double>::max();
         size_t        mid = bundle.nets.size() / 2;
         auto          from = nodeAt.find( { bundle.from[mid].x, bundle.from[mid].y } );
         auto          to = nodeAt.find( { bundle.to[mid].x, bundle.to[mid].y } );
@@ -288,90 +291,144 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
         int64_t need = needOf( bundle );
         std::set<int> ownNets( bundle.nets.begin(), bundle.nets.end() );
 
+        // The bundle starts and ends on a layer its pins there have copper on; one net may change layer
+        // in a triangle with room for a via
+        auto hasCopper = [&]( const std::vector<VECTOR2I>& aPins, int aLayer )
+        {
+            for( const VECTOR2I& p : aPins )
+            {
+                auto it = nodeAt.find( { p.x, p.y } );
+
+                if( it == nodeAt.end() || !nodes[it->second].layers.Contains( aMesh.LayerId( aLayer ) ) )
+                    return false;
+            }
+
+            return true;
+        };
+
+        const bool          mayVia = aVia > 0 && bundle.nets.size() == 1 && layers > 1;
+        const size_t        states = tris.size() * layers;
+        std::vector<double> cost( states, std::numeric_limits<double>::max() );
+        std::vector<int>    prevState( states, -1 ), prevEdge( states, -1 );
+
+        using Q = std::pair<double, int>;
+        std::priority_queue<Q, std::vector<Q>, std::greater<Q>> queue;
+
         for( int layer = 0; layer < layers; ++layer )
         {
-            // The bundle runs on a layer its pins have copper on, so its lanes can start and end there
-            bool reachable = true;
-
-            for( int n : pinNodes )
-                reachable &= nodes[n].layers.Contains( aMesh.LayerId( layer ) );
-
-            if( !reachable )
+            if( !hasCopper( bundle.from, layer ) )
                 continue;
-
-            std::vector<double> cost( tris.size(), std::numeric_limits<double>::max() );
-            std::vector<int>    prevTri( tris.size(), -1 ), prevEdge( tris.size(), -1 );
-
-            using Q = std::pair<double, int>;
-            std::priority_queue<Q, std::vector<Q>, std::greater<Q>> queue;
 
             for( int t : nodeTris[from->second] )
             {
-                cost[t] = 0;
-                queue.push( { 0, t } );
+                cost[size_t( t ) * layers + layer] = 0;
+                queue.push( { 0, int( size_t( t ) * layers + layer ) } );
+            }
+        }
+
+        int goal = -1;
+
+        while( !queue.empty() )
+        {
+            auto [c, s] = queue.top();
+            queue.pop();
+
+            int t = s / layers;
+            int layer = s % layers;
+
+            if( c > cost[s] )
+                continue;
+
+            if( hasCopper( bundle.to, layer ) && std::count( nodeTris[to->second].begin(), nodeTris[to->second].end(), t ) )
+            {
+                goal = s;
+                break;
             }
 
-            int goal = -1;
-
-            while( !queue.empty() )
+            if( mayVia )
             {
-                auto [c, t] = queue.top();
-                queue.pop();
-
-                if( c > cost[t] )
-                    continue;
-
-                if( std::count( nodeTris[to->second].begin(), nodeTris[to->second].end(), t ) )
-                {
-                    goal = t;
-                    break;
-                }
+                bool room = true;
 
                 for( int e : triEdges[t] )
                 {
-                    bool free = pinNodes.count( edges[e].a ) || pinNodes.count( edges[e].b );
-                    int  gap = aMesh.Gap( e, layer );
+                    for( int l = 0; l < layers; ++l )
+                        room &= !aMesh.Blocked( e, l, ownNets ) && aMesh.Gap( e, l ) >= aVia + 2 * aClearance;
+                }
 
-                    if( aMesh.Blocked( e, layer, ownNets ) )
-                        continue;
+                for( int l = 0; room && l < layers; ++l )
+                {
+                    size_t u = size_t( t ) * layers + l;
 
-                    size_t slot = size_t( e ) * layers + layer;
-                    double over = free ? 0 : std::max<int64_t>( 0, demand[slot] + need - gap ) / double( need );
-
-                    for( int u : edgeTris[e] )
+                    if( l != layer && c + VIA_COST < cost[u] )
                     {
-                        double next = c + ( centre[u] - centre[t] ).EuclideanNorm() * ( 1 + 4 * over + history[slot] );
-
-                        if( u != t && next < cost[u] )
-                        {
-                            cost[u] = next;
-                            prevTri[u] = t;
-                            prevEdge[u] = e;
-                            queue.push( { next, u } );
-                        }
+                        cost[u] = c + VIA_COST;
+                        prevState[u] = s;
+                        prevEdge[u] = -2;
+                        queue.push( { cost[u], int( u ) } );
                     }
                 }
             }
 
-            if( goal < 0 || cost[goal] >= bestCost )
-                continue;
-
-            bestCost = cost[goal];
-            best = ROUTE();
-            best.layer = layer;
-            best.need = need;
-
-            for( int t = goal; t >= 0; t = prevTri[t] )
+            for( int e : triEdges[t] )
             {
-                best.tris.push_back( t );
+                bool free = pinNodes.count( edges[e].a ) || pinNodes.count( edges[e].b );
+                int  gap = aMesh.Gap( e, layer );
 
-                if( prevEdge[t] >= 0 )
-                    best.crossed.push_back( prevEdge[t] );
+                if( aMesh.Blocked( e, layer, ownNets ) )
+                    continue;
+
+                size_t slot = size_t( e ) * layers + layer;
+                double over = free ? 0 : std::max<int64_t>( 0, demand[slot] + need - gap ) / double( need );
+
+                for( int tu : edgeTris[e] )
+                {
+                    size_t u = size_t( tu ) * layers + layer;
+                    double next = c + ( centre[tu] - centre[t] ).EuclideanNorm() * ( 1 + 4 * over + history[slot] );
+
+                    if( tu != t && next < cost[u] )
+                    {
+                        cost[u] = next;
+                        prevState[u] = s;
+                        prevEdge[u] = e;
+                        queue.push( { next, int( u ) } );
+                    }
+                }
+            }
+        }
+
+        if( goal < 0 )
+            return best;
+
+        best.need = need;
+
+        for( int s = goal; s >= 0; s = prevState[s] )
+        {
+            if( prevEdge[s] == -2 )
+            {
+                best.changes.push_back( { s / layers, prevState[s] % layers, s % layers, {} } );
+                best.changeAt.push_back( best.crossed.size() );
+                continue;
             }
 
-            std::reverse( best.tris.begin(), best.tris.end() );
-            std::reverse( best.crossed.begin(), best.crossed.end() );
+            best.tris.push_back( s / layers );
+
+            if( prevEdge[s] >= 0 )
+            {
+                best.crossed.push_back( prevEdge[s] );
+                best.crossLayer.push_back( prevState[s] % layers );
+            }
+            else
+                best.layer = s % layers;
         }
+
+        std::reverse( best.tris.begin(), best.tris.end() );
+        std::reverse( best.crossed.begin(), best.crossed.end() );
+        std::reverse( best.crossLayer.begin(), best.crossLayer.end() );
+        std::reverse( best.changes.begin(), best.changes.end() );
+        std::reverse( best.changeAt.begin(), best.changeAt.end() );
+
+        for( size_t& at : best.changeAt )
+            at = best.crossed.size() - at;
 
         return best;
     };
@@ -380,13 +437,13 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
     {
         for( size_t b = 0; b < aBundles.size(); ++b )
         {
-            for( int e : routes[b].crossed )
-                demand[size_t( e ) * layers + routes[b].layer] -= routes[b].need;
+            for( size_t k = 0; k < routes[b].crossed.size(); ++k )
+                demand[size_t( routes[b].crossed[k] ) * layers + routes[b].crossLayer[k]] -= routes[b].need;
 
             routes[b] = route( b );
 
-            for( int e : routes[b].crossed )
-                demand[size_t( e ) * layers + routes[b].layer] += routes[b].need;
+            for( size_t k = 0; k < routes[b].crossed.size(); ++k )
+                demand[size_t( routes[b].crossed[k] ) * layers + routes[b].crossLayer[k]] += routes[b].need;
         }
 
         for( size_t s = 0; s < demand.size(); ++s )
@@ -432,8 +489,11 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
             if( cross( travel, along ) < 0 )
                 std::reverse( order.begin(), order.end() );
 
-            plans[b].steps.push_back( { r.crossed[i], r.layer, order } );
+            plans[b].steps.push_back( { r.crossed[i], r.crossLayer[i], order } );
         }
+
+        plans[b].changes = r.changes;
+        plans[b].changeAt = r.changeAt;
     }
 
     return plans;

@@ -59,6 +59,8 @@ struct TOPO_PLAN
 
     std::vector<STEP>   steps;
     std::vector<VIA_AT> vias;
+    std::vector<VIA_AT> changes; ///< a net alone changes layer in a triangle; .nets is empty
+    std::vector<size_t> changeAt; ///< steps before each change
 };
 
 
@@ -74,6 +76,7 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach = 4000000, int aMinLi
  * search so bundles do not fill the same edge, then the ordered nets for each edge it crosses.
  * A bundle with no path gets an empty plan.
  */
-std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aBundles, int aClearance );
+/// aVia, when positive, is the via diameter: a bundle of one net may then change layer where a triangle has room for it.
+std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aBundles, int aClearance, int aVia = 0 );
 
 #endif
