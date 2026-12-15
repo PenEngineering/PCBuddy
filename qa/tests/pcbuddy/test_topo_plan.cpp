@@ -27,6 +27,7 @@
 
 #include <board.h>
 #include <board_design_settings.h>
+#include <footprint.h>
 #include <pad.h>
 #include <pcbuddy/pcb/topo/plan.h>
 #include <pcbuddy/pcb/topo/topo_mesh.h>
@@ -128,7 +129,26 @@ BOOST_AUTO_TEST_CASE( EveryLinkCoverage )
     std::vector<BUNDLE>    bundles = FindBundles( *board, 4000000, 3000000, 1 );
     std::vector<TOPO_PLAN> plans = PlanBundles( mesh, bundles, board->GetDesignSettings().m_MinClearance );
 
-    size_t planned = 0, links = 0, plannedLinks = 0, noLayer = 0;
+    size_t planned = 0, links = 0, plannedLinks = 0, noLayer = 0, sameTriangle = 0;
+
+    auto sharesTriangle = [&]( const VECTOR2I& aA, const VECTOR2I& aB )
+    {
+        for( const std::array<int, 3>& t : mesh.Triangles() )
+        {
+            bool a = false, b = false;
+
+            for( int n : t )
+            {
+                a |= mesh.Nodes()[n].pos == aA;
+                b |= mesh.Nodes()[n].pos == aB;
+            }
+
+            if( a && b )
+                return true;
+        }
+
+        return false;
+    };
 
     auto layersAt = [&]( const VECTOR2I& aAt )
     {
@@ -147,18 +167,39 @@ BOOST_AUTO_TEST_CASE( EveryLinkCoverage )
     {
         links += bundles[i].nets.size();
 
-        if( plans[i].steps.empty() && ( layersAt( bundles[i].from[0] ) & layersAt( bundles[i].to[0] ) ).none() )
-            ++noLayer;
-
         if( !plans[i].steps.empty() )
         {
             ++planned;
             plannedLinks += bundles[i].nets.size();
         }
+        else if( ( layersAt( bundles[i].from[0] ) & layersAt( bundles[i].to[0] ) ).none() )
+            noLayer += bundles[i].nets.size();
+        else if( sharesTriangle( bundles[i].from[0], bundles[i].to[0] ) )
+            sameTriangle += bundles[i].nets.size();
+        else
+        {
+            for( size_t k = 0; k < bundles[i].nets.size(); ++k )
+            {
+                auto refAt = [&]( const VECTOR2I& aAt )
+                {
+                    for( PAD* pad : board->GetPads() )
+                    {
+                        if( pad->GetPosition() == aAt )
+                            return pad->GetParentFootprint()->GetReference() + "." + pad->GetNumber();
+                    }
+
+                    return wxString( "?" );
+                };
+
+                std::cout << "NOPATH " << refAt( bundles[i].from[k] ) << " -> " << refAt( bundles[i].to[k] ) << " "
+                          << ( bundles[i].from[k] - bundles[i].to[k] ).EuclideanNorm() / 1e6 << " mm" << std::endl;
+            }
+        }
     }
 
-    std::cout << "COVER bundles " << bundles.size() << " planned " << planned << " links " << links
-              << " planned links " << plannedLinks << " unplanned without a shared layer " << noLayer << std::endl;
+    std::cout << "COVER links " << links << " planned " << plannedLinks << " in one triangle " << sameTriangle
+              << " without a shared layer " << noLayer << " no path "
+              << links - plannedLinks - sameTriangle - noLayer << std::endl;
 }
 
 
