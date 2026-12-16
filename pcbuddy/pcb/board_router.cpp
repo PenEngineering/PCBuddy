@@ -1225,13 +1225,12 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                     break;
             }
 
-            if( !place )
-            {
-                for( auto& [net, list] : lanes )
-                    plannedLanes[net].insert( plannedLanes[net].end(), list.begin(), list.end() );
+            // A net whose lane is not laid is routed along it
+            for( auto& [net, list] : lanes )
+                plannedLanes[net].insert( plannedLanes[net].end(), list.begin(), list.end() );
 
+            if( !place )
                 continue;
-            }
 
             // The lanes become tracks only when the whole plan stays on one layer (a bundle that has to
             // swap two nets is laid as far as its lanes stay clear); the pins at both
