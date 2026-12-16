@@ -467,7 +467,10 @@ json routeNet( ROUTING_SESSION& aS, const json& a )
     for( const CONNECTION& c : todo )
     {
         if( !router )
+        {
             router.emplace( b, *c.from->GetNet(), arcs, std::set<KIID>(), a.value( "use_plane_layers", false ) );
+            router->SetViaScale( float( a.value( "via_scale", 1.0 ) ) );
+        }
 
         NET_ROUTE route = router->Route( *c.from, c.at, *c.to, c.toAt );
 
@@ -589,6 +592,7 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "from":{"type":"string","description":"Start pad, e.g. U1.3; with to, instead of net"},
             "to":{"type":"string","description":"End pad of the same net"},
             "arc_corners":{"type":"boolean","description":"Round the corners with tangent arcs"},
+            "via_scale":{"type":"number","description":"What a via costs against track, 1 by default; below 1 a short hop through another layer beats a detour"},
             "use_plane_layers":{"type":"boolean","description":"Lift the plane-layer limits; cuts planes under fast nets"},
             "target_length_mm":{"type":"number","description":"Add meanders until the net is this long"},
             "match_to":{"type":"string","description":"Add meanders until the net is as long as this net"},

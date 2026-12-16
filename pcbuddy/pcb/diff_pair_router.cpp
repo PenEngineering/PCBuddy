@@ -24,6 +24,8 @@
 #include <footprint.h>
 #include <pad.h>
 #include <pcb_track.h>
+#include <connectivity/connectivity_data.h>
+#include <ratsnest/ratsnest_data.h>
 #include <router/pns_kicad_iface.h>
 #include <router/pns_router.h>
 #include <router/pns_routing_settings.h>
@@ -106,6 +108,10 @@ private:
 };
 
 
+/// What a via costs, against track, where a pad of the pair joins it: a hop under the pads between beats going round
+constexpr double JOIN_VIA_SCALE = 0.02;
+
+
 int iu( double aMm )
 {
     return pcbIUScale.mmToIU( aMm );
@@ -183,7 +189,7 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
         "required":["from","to"]})" );
     tool.edits = true;
     tool.domain = TOOL_DOMAIN::PCB;
-    tool.run = [&aS]( const json& aArgs )
+    tool.run = [&aS, &aTools]( const json& aArgs )
     {
         try
         {
@@ -472,6 +478,90 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
 
             if( !failedAt.is_null() )
                 report["failed_at"] = failedAt;
+
+            // The pair's other pads at its ends (a USB-C plug's second row, an ESD array's other pins) join the
+            // pair by the shortest way, a hop through another layer rather than a detour round the pads between
+            if( completed )
+            {
+                board.GetConnectivity()->RecalculateRatsnest();
+
+                std::set<const PAD*> loose; ///< pads of the pair with a connection still to make
+
+                for( NETINFO_ITEM* net : { from.GetNet(), partner } )
+                {
+                    if( RN_NET* rn = board.GetConnectivity()->GetRatsnestForNet( net->GetNetCode() ) )
+                    {
+                        for( const CN_EDGE& e : rn->GetEdges() )
+                        {
+                            for( BOARD_CONNECTED_ITEM* end : { e.GetSourceNode()->Parent(), e.GetTargetNode()->Parent() } )
+                            {
+                                if( end && end->Type() == PCB_PAD_T )
+                                    loose.insert( static_cast<PAD*>( end ) );
+                            }
+                        }
+                    }
+                }
+
+                auto name = []( const PAD& aPad )
+                { return aPad.GetParentAsString().ToStdString() + "." + aPad.GetNumber().ToStdString(); };
+
+                for( PAD* used : { startPad, endPad } )
+                {
+                    for( PAD* p : used->GetParentFootprint()->Pads() )
+                    {
+                        if( !loose.count( p ) || ( p->GetNetCode() != from.GetNetCode() && p->GetNetCode() != partner->GetNetCode() ) )
+                            continue;
+
+                        // To the nearest pad of its net on the part that the pair reached
+                        PAD* to = nullptr;
+
+                        for( PAD* q : used->GetParentFootprint()->Pads() )
+                        {
+                            if( q != p && q->GetNetCode() == p->GetNetCode() && !loose.count( q )
+                                && ( !to || ( q->GetPosition() - p->GetPosition() ).EuclideanNorm()
+                                                    < ( to->GetPosition() - p->GetPosition() ).EuclideanNorm() ) )
+                                to = q;
+                        }
+
+                        if( !to )
+                            continue;
+
+                        // Straight from pin to pin where nothing is in the way, as across an ESD array's body
+                        json straight = { { "net", p->GetNetname().ToStdString() },
+                                          { "layer", board.GetLayerName( layer ).ToStdString() },
+                                          { "width_mm", mmOf( sizes.DiffPairWidth() ) },
+                                          { "points", { { { "x_mm", mmOf( p->GetPosition().x ) }, { "y_mm", mmOf( p->GetPosition().y ) } },
+                                                        { { "x_mm", mmOf( to->GetPosition().x ) }, { "y_mm", mmOf( to->GetPosition().y ) } } } } };
+                        json joined;
+
+                        if( p->IsOnLayer( layer ) && to->IsOnLayer( layer )
+                            && aTools.Find( "check_track" )->run( straight ).value( "violations_count", 1 ) == 0 )
+                        {
+                            try
+                            {
+                                joined = aTools.Find( "draw_track" )->run( straight );
+                                joined["completed"] = true;
+                            }
+                            catch( const TOOL_ERROR& )
+                            {
+                                joined = json();
+                            }
+                        }
+
+                        if( joined.is_null() )
+                        {
+                            joined = aTools.Find( "route_net" )->run(
+                                    { { "from", name( *p ) }, { "to", name( *to ) }, { "via_scale", JOIN_VIA_SCALE } } );
+                        }
+
+                        report["joined"].push_back( { { "pad", name( *p ) }, { "to", name( *to ) },
+                                                      { "completed", joined.value( "completed", false ) } } );
+
+                        if( joined.contains( "reason" ) )
+                            report["joined"].back()["reason"] = joined["reason"];
+                    }
+                }
+            }
 
             return report;
         }
