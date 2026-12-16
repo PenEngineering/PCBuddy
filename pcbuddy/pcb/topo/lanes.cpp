@@ -150,6 +150,23 @@ void Octilinear( std::vector<VECTOR2I>& aPts )
             ++v;
         }
     }
+
+    // A square corner gets a 45 degree cut, as a person draws it
+    for( size_t v = 1; v + 1 < aPts.size(); ++v )
+    {
+        VECTOR2I a = aPts[v] - aPts[v - 1];
+        VECTOR2I b = aPts[v + 1] - aPts[v];
+
+        if( a.x == 0 && a.y == 0 || b.x == 0 && b.y == 0 || int64_t( a.x ) * b.x + int64_t( a.y ) * b.y != 0 )
+            continue;
+
+        double   cut = std::min( { 250000.0, a.EuclideanNorm() / 2.0, b.EuclideanNorm() / 2.0 } );
+        VECTOR2I at = aPts[v];
+
+        aPts[v] = at - VECTOR2I( VECTOR2D( a ).Resize( cut ) );
+        aPts.insert( aPts.begin() + v + 1, at + VECTOR2I( VECTOR2D( b ).Resize( cut ) ) );
+        ++v;
+    }
 }
 
 
