@@ -46,6 +46,8 @@ struct TOPO_PLAN
         int              edge;
         int              layer;
         std::vector<int> nets; ///< in order along the edge, from its first node to its second
+        int              slotLo = 0; ///< the bundle's stretch of an edge it shares, from its first node; none when
+        int              slotHi = 0; ///< slotHi is not above slotLo
     };
 
     /// Two neighbouring nets trade places in a triangle.

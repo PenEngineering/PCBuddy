@@ -496,5 +496,115 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
         plans[b].changeAt = r.changeAt;
     }
 
+    // Bundles crossing the same edge each get a stretch of it, in the order their paths leave each other:
+    // +1 when bundle aA's path at its step aI is left of aB's at aJ, looking along aA's way; 0 if they never part
+    auto leftOf = [&]( size_t aA, size_t aI, size_t aB, size_t aJ ) -> int
+    {
+        const ROUTE& A = routes[aA];
+        const ROUTE& B = routes[aB];
+        bool         same = B.tris[aJ + 1] == A.tris[aI + 1];
+
+        for( int dir : { 1, -1 } )
+        {
+            for( long k = 1;; ++k )
+            {
+                long i = long( aI ) + dir * k;
+                long j = long( aJ ) + ( same ? dir : -dir ) * k;
+
+                if( i < 0 || j < 0 || i >= long( A.crossed.size() ) || j >= long( B.crossed.size() ) )
+                    break;
+
+                if( A.crossed[i] == B.crossed[j] && A.crossLayer[i] == B.crossLayer[j] )
+                    continue;
+
+                // They part in the triangle after the last edge they share
+                int t = dir > 0 ? A.tris[i] : A.tris[i + 1];
+
+                if( std::count( triEdges[t].begin(), triEdges[t].end(), B.crossed[j] ) == 0 || A.crossed[i] == B.crossed[j] )
+                    return 0;
+
+                auto midOf = [&]( int aEdge )
+                {
+                    return ( VECTOR2D( nodes[edges[aEdge].a].pos ) + VECTOR2D( nodes[edges[aEdge].b].pos ) ) / 2;
+                };
+
+                VECTOR2D in = midOf( A.crossed[i - dir] );
+                VECTOR2D way = centre[t] - in;
+                double   side = way.Cross( midOf( A.crossed[i] ) - in );
+
+                return ( side > 0 ? 1 : -1 ) * dir;
+            }
+        }
+
+        return 0;
+    };
+
+    std::map<std::pair<int, int>, std::vector<std::pair<size_t, size_t>>> users; ///< per edge and layer: bundle, step
+
+    for( size_t b = 0; b < plans.size(); ++b )
+    {
+        for( size_t i = 0; i < plans[b].steps.size(); ++i )
+            users[{ plans[b].steps[i].edge, plans[b].steps[i].layer }].push_back( { b, i } );
+    }
+
+    for( auto& [key, list] : users )
+    {
+        if( list.size() < 2 )
+            continue;
+
+        const TOPO_EDGE& e = edges[key.first];
+        VECTOR2D         a( nodes[e.a].pos );
+        VECTOR2D         along = VECTOR2D( nodes[e.b].pos ) - a;
+        VECTOR2D         dir = along.Resize( 1.0 );
+        std::vector<int> score( list.size(), 0 ); ///< higher is nearer the edge's second node
+
+        for( size_t u = 0; u < list.size(); ++u )
+        {
+            const ROUTE& r = routes[list[u].first];
+            VECTOR2D     travel = centre[r.tris[list[u].second + 1]] - centre[r.tris[list[u].second]];
+            int          toB = travel.Cross( along ) > 0 ? 1 : -1;
+
+            for( size_t v = 0; v < list.size(); ++v )
+            {
+                if( v != u )
+                    score[u] += toB * leftOf( list[u].first, list[u].second, list[v].first, list[v].second );
+            }
+        }
+
+        std::vector<size_t> order( list.size() );
+
+        for( size_t u = 0; u < order.size(); ++u )
+            order[u] = u;
+
+        std::sort( order.begin(), order.end(), [&]( size_t aU, size_t aV )
+                   { return score[aU] != score[aV] ? score[aU] < score[aV] : list[aU].first < list[aV].first; } );
+
+        auto reach = [&]( int aNode )
+        {
+            return std::abs( dir.x ) * nodes[aNode].half.x + std::abs( dir.y ) * nodes[aNode].half.y;
+        };
+
+        double lo = reach( e.a );
+        double hi = along.EuclideanNorm() - reach( e.b );
+        double total = 0;
+
+        for( const auto& [b, i] : list )
+            total += routes[b].need;
+
+        double scale = hi - lo >= total ? 1.0 : std::max( 0.0, hi - lo ) / total;
+        double spare = ( hi - lo - total * scale ) / ( list.size() + 1 );
+        double at = lo;
+
+        for( size_t u : order )
+        {
+            TOPO_PLAN::STEP& s = plans[list[u].first].steps[list[u].second];
+
+            at += spare;
+            s.slotLo = int( at );
+            at += routes[list[u].first].need * scale;
+            s.slotHi = int( at );
+        }
+    }
+
     return plans;
 }

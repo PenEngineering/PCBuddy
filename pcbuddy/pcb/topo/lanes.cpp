@@ -180,6 +180,14 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
         double   reachB = std::abs( dir.x ) * aMesh.Nodes()[e.b].half.x + std::abs( dir.y ) * aMesh.Nodes()[e.b].half.y;
         VECTOR2D lo = a + dir * reachA;
         VECTOR2D hi = b - dir * reachB;
+
+        // An edge shared with other bundles: this one keeps to its stretch of it
+        if( aPlan.steps[j].slotHi > aPlan.steps[j].slotLo )
+        {
+            lo = a + dir * aPlan.steps[j].slotLo;
+            hi = a + dir * aPlan.steps[j].slotHi;
+        }
+
         double   room = ( hi - lo ).Dot( dir );
 
         if( room <= 0 )
@@ -419,7 +427,7 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
             side = side.EuclideanNorm() < 1e-9 ? n0 : side.Resize( 1.0 );
 
             // A ribbon through a gap too narrow for its nets would pile them onto one point
-            if( nets > 1 && portal.room < ( nets - 1 ) * aPitch )
+            if( nets > 1 && portal.room < nets * aPitch + ( aPitch - *std::max_element( aBundle.width.begin(), aBundle.width.end() ) ) )
             {
                 placed = false;
                 break;
