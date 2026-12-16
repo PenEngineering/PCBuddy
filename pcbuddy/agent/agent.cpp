@@ -947,6 +947,21 @@ void AGENT::runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::
 
     // Messages up to here end on a user turn, so history is always valid to resend
     size_t safeSize = consistent + 1;
+
+    // A stopped request stays in the history, marked, so the next message is not read as a second request
+    // to carry out on top of it
+    auto markStopped = [&]()
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+
+        if( !m_messages.empty() && m_messages.back().value( "role", "" ) == "user" && m_messages.back()["content"].is_array() )
+        {
+            m_messages.back()["content"].push_back(
+                    { { "type", "text" },
+                      { "text", "[Stopped by the user before you finished. Do not act on this request unless the next "
+                                "message asks for it again.]" } } );
+        }
+    };
     int    cutOffs = 0;
 
     while( true )
@@ -985,6 +1000,7 @@ void AGENT::runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::
             if( m_cancel )
             {
                 rollbackTo( safeSize );
+                markStopped();
                 emit( { { "type", "stopped" } } );
             }
             else
@@ -1096,6 +1112,7 @@ void AGENT::runLoop( const std::string& aUserText, AGENT_MODE aMode, const std::
             if( m_cancel )
             {
                 rollbackTo( safeSize );
+                markStopped();
                 emit( { { "type", "stopped" } } );
                 return;
             }
