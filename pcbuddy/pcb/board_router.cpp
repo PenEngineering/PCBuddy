@@ -63,6 +63,15 @@ using json = nlohmann::json;
 namespace
 {
 
+/// Nets in net code order: a set of pointers would iterate in heap order, which differs from run to run
+struct NET_ORDER
+{
+    bool operator()( const NETINFO_ITEM* aA, const NETINFO_ITEM* aB ) const { return aA->GetNetCode() < aB->GetNetCode(); }
+};
+
+using NET_SET = std::set<NETINFO_ITEM*, NET_ORDER>;
+
+
 constexpr int    MAX_ROUNDS = 30;     ///< negotiated congestion rounds
 constexpr double IMPROVE_SHARE = 0.3; ///< of time_s, kept from the rounds for rerouting routed nets
 constexpr float  FAILED_VIA_SCALE = 0.25;  ///< a net that finds no way pays less for vias, to get through
@@ -1575,7 +1584,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     if( !planeLayers && only.empty() && mode != "from_scratch" )
     {
         std::vector<bool>       plane = PlaneLayers( b );
-        std::set<NETINFO_ITEM*> broken;
+        NET_SET broken;
 
         for( PCB_TRACK* t : tracksOf( -1, true ) )
         {
@@ -2012,7 +2021,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     float viaScale = 1; ///< what a via costs, against the usual: raised while improving
     bool  wideSearch = false; ///< a hopping path is searched again over the whole board
 
-    auto routeNet = [&]( NETINFO_ITEM* aNet, bool aRipUp, std::set<NETINFO_ITEM*>& aRipped )
+    auto routeNet = [&]( NETINFO_ITEM* aNet, bool aRipUp, NET_SET& aRipped )
     {
         int code = aNet->GetNetCode();
         failures[code].clear();
@@ -2493,7 +2502,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             failures.clear();
         }
 
-        std::set<NETINFO_ITEM*> ripped;
+        NET_SET ripped;
 
         for( NETINFO_ITEM* net : nets )
             routeNet( net, false, ripped );
@@ -2542,7 +2551,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
             for( NETINFO_ITEM* net : again )
             {
-                std::set<NETINFO_ITEM*> more;
+                NET_SET more;
                 routeNet( net, false, more );
 
                 if( std::find( nets.begin(), nets.end(), net ) == nets.end() )
@@ -2601,7 +2610,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             for( PCB_TRACK* t : old )
                 scratch.Take( t );
 
-            std::set<NETINFO_ITEM*> none;
+            NET_SET none;
             std::map<std::string, std::string> had = failures[code];
             routeNet( net, false, none );
 
@@ -2654,7 +2663,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             for( PCB_TRACK* t : old )
                 scratch.Take( t );
 
-            std::set<NETINFO_ITEM*> pushed;
+            NET_SET pushed;
             routeNet( net, true, pushed );
 
             if( !edgesOf( code ).empty() ) // no path at the push price: finish at the plain one
@@ -2670,7 +2679,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
             for( NETINFO_ITEM* other : again )
             {
-                std::set<NETINFO_ITEM*> none;
+                NET_SET none;
                 routeNet( other, false, none );
             }
 
@@ -2737,7 +2746,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         for( const auto& [code, net] : aBeside )
         {
-            std::set<NETINFO_ITEM*> none;
+            NET_SET none;
 
             if( ok )
                 routeNet( net, false, none );
@@ -2811,7 +2820,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                         beside, code,
                         [&]()
                         {
-                            std::set<NETINFO_ITEM*> none;
+                            NET_SET none;
                             routeNet( net, false, none );
                             return true;
                         },
