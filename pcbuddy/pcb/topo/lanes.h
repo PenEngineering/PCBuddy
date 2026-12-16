@@ -24,6 +24,7 @@
 
 #include <geometry/seg.h>
 
+#include <optional>
 #include <map>
 #include <vector>
 
@@ -38,5 +39,12 @@
 std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh, const TOPO_PLAN& aPlan,
                                                          const BUNDLE& aBundle, int aPitch,
                                                          std::vector<VECTOR2I>* aVias = nullptr );
+
+/// The corner that turns the leg from aFrom to aTo into a 45 degree piece and a straight one, or none
+/// when the leg already runs at a multiple of 45 degrees.
+std::optional<VECTOR2D> OctilinearCorner( const VECTOR2D& aFrom, const VECTOR2D& aTo );
+
+/// Splits each leg of a polyline that is not at a multiple of 45 degrees, as a person draws a track.
+void Octilinear( std::vector<VECTOR2I>& aPts );
 
 #endif

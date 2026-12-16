@@ -115,6 +115,34 @@ std::vector<BEND> pull( const std::vector<PORTAL>& aPortals )
 } // namespace
 
 
+std::optional<VECTOR2D> OctilinearCorner( const VECTOR2D& aFrom, const VECTOR2D& aTo )
+{
+    VECTOR2D d = aTo - aFrom;
+    double   ax = std::abs( d.x );
+    double   ay = std::abs( d.y );
+
+    if( ax < 1000 || ay < 1000 || std::abs( ax - ay ) < 1000 )
+        return std::nullopt;
+
+    double diagonal = std::min( ax, ay );
+
+    return aFrom + VECTOR2D( std::copysign( diagonal, d.x ), std::copysign( diagonal, d.y ) );
+}
+
+
+void Octilinear( std::vector<VECTOR2I>& aPts )
+{
+    for( size_t v = 0; v + 1 < aPts.size(); ++v )
+    {
+        if( std::optional<VECTOR2D> corner = OctilinearCorner( aPts[v], aPts[v + 1] ) )
+        {
+            aPts.insert( aPts.begin() + v + 1, VECTOR2I( *corner ) );
+            ++v;
+        }
+    }
+}
+
+
 std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh, const TOPO_PLAN& aPlan,
                                                          const BUNDLE& aBundle, int aPitch, std::vector<VECTOR2I>* aVias )
 {
@@ -328,6 +356,16 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
 
         if( pass == 59 )
             return lanes;
+    }
+
+    // The ribbon runs at multiples of 45 degrees; its lanes, offset from it, stay parallel
+    for( size_t v = 0; v + 1 < line.size(); ++v )
+    {
+        if( std::optional<VECTOR2D> corner = OctilinearCorner( line[v].at, line[v + 1].at ) )
+        {
+            line.insert( line.begin() + v + 1, BEND{ *corner, line[v].portal } );
+            ++v;
+        }
     }
 
     // A lane leaves its pad straight out along the pad's long side, past its end, before it turns: that is

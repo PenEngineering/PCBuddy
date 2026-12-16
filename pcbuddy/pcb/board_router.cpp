@@ -1327,6 +1327,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                     for( int pass = 0; pass < 24 && !laid; ++pass )
                     {
                         items.clear();
+                        Octilinear( pts );
 
                         // A hopping net changes layer at the ends of its two stubs and runs between there
                         bool     hop = hasHop;
@@ -1441,6 +1442,11 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                         }
 
                         away = away.Resize( 1.0 );
+
+                        // Along one of the eight ways a track runs, so the lane stays at multiples of 45 degrees
+                        double turn = std::round( std::atan2( away.y, away.x ) / ( M_PI / 4 ) ) * ( M_PI / 4 );
+
+                        away = VECTOR2D( std::cos( turn ), std::sin( turn ) );
 
                         int amount = std::min( 400000, 3 * std::max( hit->required - hit->actual, 0 ) + 50000 );
 
