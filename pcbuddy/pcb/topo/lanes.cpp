@@ -115,7 +115,7 @@ std::vector<BEND> pull( const std::vector<PORTAL>& aPortals )
 } // namespace
 
 
-std::optional<VECTOR2D> OctilinearCorner( const VECTOR2D& aFrom, const VECTOR2D& aTo )
+std::optional<VECTOR2D> OctilinearCorner( const VECTOR2D& aFrom, const VECTOR2D& aTo, const VECTOR2D& aBefore )
 {
     VECTOR2D d = aTo - aFrom;
     double   ax = std::abs( d.x );
@@ -126,7 +126,15 @@ std::optional<VECTOR2D> OctilinearCorner( const VECTOR2D& aFrom, const VECTOR2D&
 
     double diagonal = std::min( ax, ay );
 
-    return aFrom + VECTOR2D( std::copysign( diagonal, d.x ), std::copysign( diagonal, d.y ) );
+    VECTOR2D diagonalPiece( std::copysign( diagonal, d.x ), std::copysign( diagonal, d.y ) );
+    VECTOR2D straightPiece = d - diagonalPiece;
+
+    // The piece that runs on the way the leg before ends goes first, so the two merge into one run
+    if( aBefore.EuclideanNorm() > 0 && std::abs( cross( aBefore.Resize( 1.0 ), straightPiece.Resize( 1.0 ) ) ) < 1e-6
+        && aBefore.Dot( straightPiece ) > 0 )
+        return aFrom + straightPiece;
+
+    return aFrom + diagonalPiece;
 }
 
 
@@ -134,7 +142,9 @@ void Octilinear( std::vector<VECTOR2I>& aPts )
 {
     for( size_t v = 0; v + 1 < aPts.size(); ++v )
     {
-        if( std::optional<VECTOR2D> corner = OctilinearCorner( aPts[v], aPts[v + 1] ) )
+        VECTOR2D before = v > 0 ? VECTOR2D( aPts[v] - aPts[v - 1] ) : VECTOR2D();
+
+        if( std::optional<VECTOR2D> corner = OctilinearCorner( aPts[v], aPts[v + 1], before ) )
         {
             aPts.insert( aPts.begin() + v + 1, VECTOR2I( *corner ) );
             ++v;
@@ -361,7 +371,9 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
     // The ribbon runs at multiples of 45 degrees; its lanes, offset from it, stay parallel
     for( size_t v = 0; v + 1 < line.size(); ++v )
     {
-        if( std::optional<VECTOR2D> corner = OctilinearCorner( line[v].at, line[v + 1].at ) )
+        VECTOR2D before = v > 0 ? line[v].at - line[v - 1].at : VECTOR2D();
+
+        if( std::optional<VECTOR2D> corner = OctilinearCorner( line[v].at, line[v + 1].at, before ) )
         {
             line.insert( line.begin() + v + 1, BEND{ *corner, line[v].portal } );
             ++v;
