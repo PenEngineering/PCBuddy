@@ -1442,7 +1442,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
                         away = away.Resize( 1.0 );
 
-                        int amount = std::min( 300000, std::max( hit->required - hit->actual, 0 ) + 20000 );
+                        int amount = std::min( 400000, 3 * std::max( hit->required - hit->actual, 0 ) + 50000 );
 
                         // The nearest bend takes the move when it is close; the pins at the ends stay put
                         size_t at = seg;
