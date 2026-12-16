@@ -63,6 +63,9 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
     if( !path )
         return;
 
+    // New items get ids from a seeded generator, so a run gives the same board each time
+    KIID::SeedGenerator( 1 );
+
     wxFileName       fn( wxString::FromUTF8( path ) );
     SETTINGS_MANAGER settings;
     wxFileName       pro( fn );
@@ -132,6 +135,15 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
             nlohmann::json dp = tools.Find( "route_diff_pair" )->run(
                     { { "from", pair.BeforeFirst( '>' ).ToStdString() }, { "to", pair.AfterFirst( '>' ).ToStdString() } } );
             BOOST_TEST_MESSAGE( "PAIR " << dp.dump() );
+        }
+
+        // PCBUDDY_LAB_PAIRS_ONLY: the board with only the pairs, as <name>.pairs.kicad_pcb, and no routing
+        if( std::getenv( "PCBUDDY_LAB_PAIRS_ONLY" ) )
+        {
+            wxFileName out( fn );
+            out.SetName( fn.GetName() + wxS( ".pairs" ) );
+            KI_TEST::DumpBoardToFile( *board, out.GetFullPath().ToStdString() );
+            return;
         }
     }
 
