@@ -173,7 +173,8 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "moving it. from and to are the pads (REF.PIN) of one net of the pair at each end; the partner pads "
             "of the other net are found by name (nets ending in P/N or +/-). waypoints are points of the pair's "
             "centre line in order; layer defaults to the start pad's layer. width_mm and gap_mm override the net "
-            "class's diff pair width and gap. Returns the usual report plus completed, length_mm per net and "
+            "class's diff pair width and gap; corners are arcs unless arc_corners is false. Returns the usual "
+            "report plus completed, length_mm per net and "
             "skew_mm. When completed is false, the copper up to failed_at was still drawn: delete it or route on "
             "from there; a pair whose nets cross or part round another pad is not completed either. Where a part "
             "has the pair's pads twice (USB-C A/B rows, an ESD array's pins in and out) the pads used are the ones "
@@ -185,7 +186,8 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
         "from":{"type":"string","description":"Start pad of one net of the pair, e.g. U1.14"},
         "to":{"type":"string","description":"End pad of the same net, e.g. U21.8"},
         "waypoints":{"type":"array","items":{"type":"object","properties":{"x_mm":{"type":"number"},"y_mm":{"type":"number"}},"required":["x_mm","y_mm"]}},
-        "layer":{"type":"string"},"width_mm":{"type":"number"},"gap_mm":{"type":"number"}},
+        "layer":{"type":"string"},"width_mm":{"type":"number"},"gap_mm":{"type":"number"},
+        "arc_corners":{"type":"boolean","description":"Round the pair's corners with arcs, default true"}},
         "required":["from","to"]})" );
     tool.edits = true;
     tool.domain = TOOL_DOMAIN::PCB;
@@ -220,6 +222,9 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             PNS::ROUTING_SETTINGS settings( nullptr, "" );
 
             settings.SetMode( PNS::RM_Walkaround );
+
+            // Rounded 45 degree corners, as a pair is drawn by hand, unless arc_corners is false
+            settings.SetCornerMode( aArgs.value( "arc_corners", true ) ? DIRECTION_45::ROUNDED_45 : DIRECTION_45::MITERED_45 );
             settings.SetFixAllSegments( true ); // keep every segment up to each waypoint
             iface.SetBoard( &board );
             router.SetInterface( &iface );
