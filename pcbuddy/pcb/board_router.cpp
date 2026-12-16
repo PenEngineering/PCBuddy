@@ -1181,13 +1181,13 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             planeNetCodes.insert( net->GetNetCode() );
     }
 
-    if( aArgs.value( "plan_lanes", false ) || aArgs.value( "place_lanes", false ) )
+    if( aArgs.value( "plan_lanes", false ) || aArgs.value( "place_lanes", true ) )
     {
         TOPO_MESH           mesh( b );
         std::vector<BUNDLE> bundles = FindBundles( b, 4000000, 3000000, 1 );
         int                 clearance = b.GetDesignSettings().m_MinClearance;
         auto                plans = PlanBundles( mesh, bundles, clearance, b.GetDesignSettings().GetCurrentViaSize() );
-        bool                place = aArgs.value( "place_lanes", false );
+        bool                place = aArgs.value( "place_lanes", true );
 
         for( size_t i = 0; i < bundles.size(); ++i )
         {

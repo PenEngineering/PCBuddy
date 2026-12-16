@@ -107,6 +107,12 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
     if( const char* mode = std::getenv( "PCBUDDY_LAB_MODE" ) )
         args["mode"] = mode;
 
+    if( const char* lanes = std::getenv( "PCBUDDY_LAB_LANES" ) )
+    {
+        args["place_lanes"] = std::string( lanes ) == "place";
+        args["plan_lanes"] = std::string( lanes ) == "plan";
+    }
+
     if( std::getenv( "PCBUDDY_LAB_PLANE_LAYERS" ) )
         args["use_plane_layers"] = true;
 
