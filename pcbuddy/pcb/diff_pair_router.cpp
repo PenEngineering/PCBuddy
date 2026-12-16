@@ -35,6 +35,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <limits>
 #include <map>
 
 using json = nlohmann::json;
@@ -168,7 +169,12 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "centre line in order; layer defaults to the start pad's layer. width_mm and gap_mm override the net "
             "class's diff pair width and gap. Returns the usual report plus completed, length_mm per net and "
             "skew_mm. When completed is false, the copper up to failed_at was still drawn: delete it or route on "
-            "from there. Never route a pair as two draw_track calls.";
+            "from there; a pair whose nets cross or part round another pad is not completed either. Where a part "
+            "has the pair's pads twice (USB-C A/B rows, an ESD array's pins in and out) the pads used are the ones "
+            "whose partner is unambiguous and in the order the far end needs, given back as start_pads; the other "
+            "pads stay to be joined. Through an ESD array, route the connector to the pin row facing away from the "
+            "far part, then from the row facing it on. Route pairs before other nets. Never route a pair as two "
+            "draw_track calls.";
     tool.inputSchema = json::parse( R"({"type":"object","properties":{
         "from":{"type":"string","description":"Start pad of one net of the pair, e.g. U1.14"},
         "to":{"type":"string","description":"End pad of the same net, e.g. U21.8"},
@@ -216,14 +222,103 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             router.SyncWorld();
             router.SetMode( PNS::PNS_MODE_ROUTE_DIFF_PAIR );
 
-            PNS::ITEM* startItem = solidOf( router, from );
-            PNS::ITEM* endItem = solidOf( router, to );
+            NETINFO_ITEM* partnerNet = static_cast<NETINFO_ITEM*>(
+                    router.GetRuleResolver()->DpCoupledNet( solidOf( router, from ) ? solidOf( router, from )->Net() : nullptr ) );
+
+            // The router couples a pad with the partner pad nearest it, the first it meets when two are as near.
+            // A part with a pair's pads twice over (USB-C: A6/B6, A7/B7) has such ties, and the wrong mate leaves
+            // the pair in the wrong order for the far end, where it must cross. So the pair starts and ends at
+            // pads whose nearest partner is one pad, in the same order across the way at both ends.
+            struct END
+            {
+                PAD* own;  ///< of from's net
+                PAD* mate; ///< of the partner net
+                PAD* pick; ///< the one handed to the router
+            };
+
+            auto ends = [&]( PAD& aPad ) -> std::vector<END>
+            {
+                std::vector<END> out;
+
+                if( !partnerNet || !aPad.GetParentFootprint() )
+                    return out;
+
+                const auto& pads = aPad.GetParentFootprint()->Pads();
+
+                for( PAD* p : pads )
+                {
+                    if( p->GetNetCode() != from.GetNetCode() && p->GetNetCode() != partnerNet->GetNetCode() )
+                        continue;
+
+                    PAD*   best = nullptr;
+                    double first = std::numeric_limits<double>::max(), second = first;
+
+                    for( PAD* q : pads )
+                    {
+                        if( q->GetNetCode() <= 0 || q->GetNetCode() == p->GetNetCode()
+                            || ( q->GetNetCode() != from.GetNetCode() && q->GetNetCode() != partnerNet->GetNetCode() )
+                            || !( q->GetLayerSet() & p->GetLayerSet() ).any() )
+                            continue;
+
+                        double d = ( q->GetPosition() - p->GetPosition() ).EuclideanNorm();
+
+                        if( d < first )
+                        {
+                            second = first;
+                            first = d;
+                            best = q;
+                        }
+                        else if( d < second )
+                        {
+                            second = d;
+                        }
+                    }
+
+                    if( best && second - first > 10000 )
+                    {
+                        bool own = p->GetNetCode() == from.GetNetCode();
+                        out.push_back( { own ? p : best, own ? best : p, p } );
+                    }
+                }
+
+                return out;
+            };
+
+            PAD* startPad = &from;
+            PAD* endPad = &to;
+            int  bestScore = std::numeric_limits<int>::max();
+
+            for( const END& s : ends( from ) )
+            {
+                for( const END& e : ends( to ) )
+                {
+                    VECTOR2D way = VECTOR2D( e.own->GetPosition() + e.mate->GetPosition() ) / 2
+                                   - VECTOR2D( s.own->GetPosition() + s.mate->GetPosition() ) / 2;
+                    double atStart = way.Cross( VECTOR2D( s.own->GetPosition() - s.mate->GetPosition() ) );
+                    double atEnd = way.Cross( VECTOR2D( e.own->GetPosition() - e.mate->GetPosition() ) );
+
+                    if( atStart * atEnd < 0 )
+                        continue;
+
+                    // The pads asked for win, then the nearest ends
+                    int score = ( ( s.own != &from ) + ( e.own != &to ) ) * 1000000 + int( way.EuclideanNorm() / 1000 );
+
+                    if( score < bestScore )
+                    {
+                        bestScore = score;
+                        startPad = s.pick;
+                        endPad = e.pick;
+                    }
+                }
+            }
+
+            PNS::ITEM* startItem = solidOf( router, *startPad );
+            PNS::ITEM* endItem = solidOf( router, *endPad );
 
             if( !startItem || !endItem )
                 throw TOOL_ERROR( "route_diff_pair: the router does not see the pads" );
 
-            NETINFO_ITEM* partner = static_cast<NETINFO_ITEM*>(
-                    router.GetRuleResolver()->DpCoupledNet( startItem->Net() ) );
+            NETINFO_ITEM* partner = partnerNet;
 
             if( !partner )
                 throw TOOL_ERROR( "route_diff_pair: net " + from.GetNetname().ToStdString()
@@ -232,7 +327,7 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             iface.SetStartLayerFromPCBNew( layer );
 
             PNS::SIZES_SETTINGS sizes( router.Sizes() );
-            iface.ImportSizes( sizes, startItem, nullptr, from.GetPosition() );
+            iface.ImportSizes( sizes, startItem, nullptr, startPad->GetPosition() );
 
             if( aArgs.contains( "width_mm" ) )
                 sizes.SetDiffPairWidth( iu( aArgs["width_mm"].get<double>() ) );
@@ -245,7 +340,7 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             std::set<int>     nets = { from.GetNetCode(), partner->GetNetCode() };
             RATSNEST_SNAPSHOT before = SnapshotRatsnest( board, nets );
 
-            if( !router.StartRouting( from.GetPosition(), startItem, iface.GetPNSLayerFromBoardLayer( layer ) ) )
+            if( !router.StartRouting( startPad->GetPosition(), startItem, iface.GetPNSLayerFromBoardLayer( layer ) ) )
                 throw TOOL_ERROR( "route_diff_pair: cannot start: " + router.FailureReason().ToStdString() );
 
             // Each waypoint fixes the pair up to it; nothing fixed means the router could not get there
@@ -266,8 +361,8 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
 
             if( failedAt.is_null() )
             {
-                router.Move( to.GetPosition(), endItem );
-                completed = router.FixRoute( to.GetPosition(), endItem, false, false );
+                router.Move( endPad->GetPosition(), endItem );
+                completed = router.FixRoute( endPad->GetPosition(), endItem, false, false );
 
                 if( !completed )
                     failedAt = { { "waypoint", "to" }, { "reason", failure( router ) } };
@@ -288,9 +383,82 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                     length[connected->GetNetCode()] += static_cast<PCB_TRACK*>( item )->GetLength();
             }
 
+            // A pair that crosses itself or parts round other copper away from its pads is not a coupled pair
+            if( completed )
+            {
+                std::vector<SEG> own, mate;
+                std::vector<VECTOR2I> padsAt;
+
+                for( BOARD_CONNECTED_ITEM* item : items )
+                {
+                    if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T )
+                    {
+                        auto* t = static_cast<PCB_TRACK*>( item );
+                        ( t->GetNetCode() == from.GetNetCode() ? own : mate ).emplace_back( t->GetStart(), t->GetEnd() );
+                    }
+                }
+
+                for( PAD* p : { startPad, endPad } )
+                {
+                    for( PAD* q : p->GetParentFootprint()->Pads() )
+                    {
+                        if( q->GetNetCode() == from.GetNetCode() || q->GetNetCode() == partner->GetNetCode() )
+                            padsAt.push_back( q->GetPosition() );
+                    }
+                }
+
+                const int pitch = sizes.DiffPairGap() + sizes.DiffPairWidth();
+                std::optional<VECTOR2I> bad;
+                double apart = 0;
+
+                for( const SEG& a : own )
+                {
+                    for( const SEG& b : mate )
+                    {
+                        if( OPT_VECTOR2I x = a.Intersect( b ) )
+                            bad = *x;
+                    }
+
+                    int steps = std::max( 1, int( a.Length() / 100000 ) );
+
+                    for( int k = 0; k <= steps && !mate.empty(); ++k )
+                    {
+                        VECTOR2I p = a.A + ( a.B - a.A ) * k / steps;
+
+                        if( std::any_of( padsAt.begin(), padsAt.end(),
+                                         [&]( const VECTOR2I& q ) { return ( p - q ).EuclideanNorm() < 1200000; } ) )
+                            continue;
+
+                        int nearest = std::numeric_limits<int>::max();
+
+                        for( const SEG& b : mate )
+                            nearest = std::min( nearest, b.Distance( p ) );
+
+                        if( nearest > 2 * pitch )
+                        {
+                            apart += a.Length() / double( steps );
+
+                            if( !bad && apart > 600000 )
+                                bad = p;
+                        }
+                    }
+                }
+
+                if( bad )
+                {
+                    completed = false;
+                    failedAt = { { "at", { { "x_mm", mmOf( bad->x ) }, { "y_mm", mmOf( bad->y ) } } },
+                                 { "reason", "the two nets cross or part round other copper here, so the pair is not "
+                                             "coupled; delete this copper and route again with waypoints that keep "
+                                             "the pair on one side of the obstacles" } };
+                }
+            }
+
             aS.push();
 
             json report = BuildReport( board, items, {}, aS.engine, aS.findings, {}, before );
+            report["start_pads"] = { startPad->GetParentAsString().ToStdString() + "." + startPad->GetNumber().ToStdString(),
+                                     endPad->GetParentAsString().ToStdString() + "." + endPad->GetNumber().ToStdString() };
             long long lenP = length[from.GetNetCode()];
             long long lenN = length[partner->GetNetCode()];
 
