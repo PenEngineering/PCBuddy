@@ -418,6 +418,13 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
 
             side = side.EuclideanNorm() < 1e-9 ? n0 : side.Resize( 1.0 );
 
+            // A ribbon through a gap too narrow for its nets would pile them onto one point
+            if( nets > 1 && portal.room < ( nets - 1 ) * aPitch )
+            {
+                placed = false;
+                break;
+            }
+
             double stretch = 1.0 / std::max( 0.33, side.Dot( n0 ) );
             double pitch = std::min<double>( aPitch, portal.room / nets );
             double rank = double( portal.reversed ? order.end() - at - 1 : at - order.begin() ) - middle;
