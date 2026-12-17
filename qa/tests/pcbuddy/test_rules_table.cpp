@@ -106,6 +106,18 @@ BOOST_AUTO_TEST_CASE( AkiraRoles )
 }
 
 
+BOOST_AUTO_TEST_CASE( GroundStaysGroundInPowerClass )
+{
+    NET_SETTINGS& settings = *m_board->GetDesignSettings().m_NetSettings;
+    auto          power = std::make_shared<NETCLASS>( wxS( "Power" ) );
+    settings.SetNetclass( wxS( "Power" ), power );
+    settings.SetNetclassPatternAssignment( wxS( "GND" ), wxS( "Power" ) );
+    settings.ClearCacheForNet( wxS( "GND" ) );
+
+    BOOST_CHECK( NetRole( *m_board, *m_board->FindNet( wxS( "GND" ) ) ) == NET_ROLE::GROUND );
+}
+
+
 BOOST_AUTO_TEST_CASE( DefaultPowerWidth )
 {
     // Net class width of the Akira Default class is 0.2 mm, below the 0.38 mm PWR-014 floor

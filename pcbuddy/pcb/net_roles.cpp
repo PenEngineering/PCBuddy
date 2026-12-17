@@ -204,6 +204,10 @@ std::optional<NET_ROLE> NetRole( const BOARD& aBoard, const NETINFO_ITEM& aNet )
     if( aNet.GetNetname().StartsWith( wxS( "unconnected-" ) ) )
         return std::nullopt;
 
+    // A net named for ground stays ground when a "Power" netclass pattern also matches it
+    if( roleFromName( upper( aNet.GetNetname() ) ) == NET_ROLE::GROUND )
+        return NET_ROLE::GROUND;
+
     if( bds.m_NetSettings )
     {
         std::shared_ptr<NETCLASS> nc = bds.m_NetSettings->GetEffectiveNetClass( aNet.GetNetname() );
