@@ -842,6 +842,13 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                 }
             }
 
+            if( report["skew_mm"].get<double>() > 0.5 )
+            {
+                report["skew_warning"] = "the pair's lengths differ by more than 0.5 mm, usually because a doubled pad "
+                                         "was joined by a longer strap on one net; lengthen the short net or move "
+                                         "the joins before treating this pair as matched";
+            }
+
             return report;
         }
         catch( const json::exception& e )
