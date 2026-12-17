@@ -94,6 +94,34 @@ BOOST_AUTO_TEST_CASE( RoutesBothNetsCoupled )
 }
 
 
+BOOST_AUTO_TEST_CASE( PrunesWaypointThatOnlyBends )
+{
+    pairParts();
+
+    nlohmann::json report = call( "route_diff_pair", { { "from", "U90.1" }, { "to", "U91.1" },
+                                                       { "waypoints", { pt( OX + 7.5, OY - 5.0 ) } },
+                                                       { "width_mm", 0.2 }, { "gap_mm", 0.2 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK( report["completed"].get<bool>() );
+    BOOST_REQUIRE_EQUAL( report["pruned_waypoints"].size(), 1u );
+    BOOST_CHECK_LT( report["length_mm"]["TEST_DP"].get<double>(), 16.0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( KeepsWaypointThatIsOnTheWay )
+{
+    pairParts();
+
+    nlohmann::json report = call( "route_diff_pair", { { "from", "U90.1" }, { "to", "U91.1" },
+                                                       { "waypoints", { pt( OX + 7.5, OY ) } },
+                                                       { "width_mm", 0.2 }, { "gap_mm", 0.2 } } );
+
+    BOOST_CHECK( report["completed"].get<bool>() );
+    BOOST_CHECK( !report.contains( "pruned_waypoints" ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( RefusesNetWithoutPartner )
 {
     NETINFO_ITEM* lone = newNet( wxS( "TEST_LONE" ) );

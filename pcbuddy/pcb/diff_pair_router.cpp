@@ -53,10 +53,21 @@ namespace
 class DP_COMMIT_IFACE : public PNS_KICAD_IFACE
 {
 public:
-    DP_COMMIT_IFACE( BOARD_COMMIT& aCommit, const std::function<void( BOARD_ITEM* )>& aWillModify ) :
+    /// A dry interface keeps the copper it routes out of the commit and the board, and deletes it when done
+    DP_COMMIT_IFACE( BOARD_COMMIT& aCommit, const std::function<void( BOARD_ITEM* )>& aWillModify, bool aDry ) :
             m_target( aCommit ),
-            m_willModify( aWillModify )
+            m_willModify( aWillModify ),
+            m_dry( aDry )
     {
+    }
+
+    ~DP_COMMIT_IFACE() override
+    {
+        if( m_dry )
+        {
+            for( BOARD_ITEM* item : added )
+                delete item;
+        }
     }
 
     void EraseView() override {}
@@ -75,13 +86,18 @@ public:
         {
             aItem->SetParent( boardItem );
             boardItem->ClearFlags();
-            m_target.Add( boardItem );
+            if( !m_dry )
+                m_target.Add( boardItem );
+
             added.push_back( boardItem );
         }
     }
 
     void UpdateItem( PNS::ITEM* aItem ) override
     {
+        if( m_dry )
+            return;
+
         if( m_willModify && aItem->Parent() )
             m_willModify( aItem->Parent() );
 
@@ -96,8 +112,12 @@ public:
         if( !parent || parent->Type() == PCB_PAD_T )
             return;
 
-        std::erase( added, parent );
-        m_target.Remove( parent );
+        bool own = std::erase( added, parent ) > 0;
+
+        if( !m_dry )
+            m_target.Remove( parent );
+        else if( own )
+            delete parent;
     }
 
     std::vector<BOARD_ITEM*> added;
@@ -105,6 +125,33 @@ public:
 private:
     BOARD_COMMIT&                            m_target;
     const std::function<void( BOARD_ITEM* )>& m_willModify;
+    bool                                     m_dry;
+};
+
+
+/// One run of the router: its interface, settings and the router itself, in the order they must be destroyed
+struct DP_RUN
+{
+    DP_RUN( BOARD& aBoard, ROUTING_SESSION& aS, const json& aArgs, bool aDry ) :
+            iface( aS.commit(), aS.willModify, aDry ),
+            settings( nullptr, "" )
+    {
+        settings.SetMode( PNS::RM_Walkaround );
+
+        // Rounded 45 degree corners, as a pair is drawn by hand, unless arc_corners is false
+        settings.SetCornerMode( aArgs.value( "arc_corners", true ) ? DIRECTION_45::ROUNDED_45 : DIRECTION_45::MITERED_45 );
+        settings.SetFixAllSegments( true ); // keep every segment up to each waypoint
+        iface.SetBoard( &aBoard );
+        router.SetInterface( &iface );
+        router.LoadSettings( &settings );
+        router.ClearWorld();
+        router.SyncWorld();
+        router.SetMode( PNS::PNS_MODE_ROUTE_DIFF_PAIR );
+    }
+
+    DP_COMMIT_IFACE       iface;
+    PNS::ROUTING_SETTINGS settings;
+    PNS::ROUTER           router;
 };
 
 
@@ -217,24 +264,12 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             for( const json& p : aArgs.value( "waypoints", json::array() ) )
                 waypoints.emplace_back( iu( p.at( "x_mm" ).get<double>() ), iu( p.at( "y_mm" ).get<double>() ) );
 
-            DP_COMMIT_IFACE       iface( aS.commit(), aS.willModify );
-            PNS::ROUTER           router;
-            PNS::ROUTING_SETTINGS settings( nullptr, "" );
-
-            settings.SetMode( PNS::RM_Walkaround );
-
-            // Rounded 45 degree corners, as a pair is drawn by hand, unless arc_corners is false
-            settings.SetCornerMode( aArgs.value( "arc_corners", true ) ? DIRECTION_45::ROUNDED_45 : DIRECTION_45::MITERED_45 );
-            settings.SetFixAllSegments( true ); // keep every segment up to each waypoint
-            iface.SetBoard( &board );
-            router.SetInterface( &iface );
-            router.LoadSettings( &settings );
-            router.ClearWorld();
-            router.SyncWorld();
-            router.SetMode( PNS::PNS_MODE_ROUTE_DIFF_PAIR );
+            // A dry run only reads the board: it picks the pads and the partner net
+            DP_RUN       probeRun( board, aS, aArgs, true );
+            PNS::ROUTER& probe = probeRun.router;
 
             NETINFO_ITEM* partnerNet = static_cast<NETINFO_ITEM*>(
-                    router.GetRuleResolver()->DpCoupledNet( solidOf( router, from ) ? solidOf( router, from )->Net() : nullptr ) );
+                    probe.GetRuleResolver()->DpCoupledNet( solidOf( probe, from ) ? solidOf( probe, from )->Net() : nullptr ) );
 
             // The router couples a pad with the partner pad nearest it, and of two as near (USB-C: A6 between B7 and
             // A7) the one nearer the point it is handed. Each nearest partner makes an end, aimed at that partner, and
@@ -392,161 +427,230 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                 }
             }
 
-            PNS::ITEM* startItem = solidOf( router, *startPad );
-            PNS::ITEM* endItem = solidOf( router, *endPad );
-
-            if( !startItem || !endItem )
-                throw TOOL_ERROR( "route_diff_pair: the router does not see the pads" );
-
-            NETINFO_ITEM* partner = partnerNet;
-
-            if( !partner )
-                throw TOOL_ERROR( "route_diff_pair: net " + from.GetNetname().ToStdString()
-                                  + " has no partner net (pair names end in P/N or +/-)" );
-
-            iface.SetStartLayerFromPCBNew( layer );
-
-            PNS::SIZES_SETTINGS sizes( router.Sizes() );
-            iface.ImportSizes( sizes, startItem, nullptr, startPad->GetPosition() );
-
-            if( aArgs.contains( "width_mm" ) )
-                sizes.SetDiffPairWidth( iu( aArgs["width_mm"].get<double>() ) );
-
-            if( aArgs.contains( "gap_mm" ) )
-                sizes.SetDiffPairGap( iu( aArgs["gap_mm"].get<double>() ) );
-
-            router.UpdateSizes( sizes );
-
-            std::set<int>     nets = { from.GetNetCode(), partner->GetNetCode() };
-            RATSNEST_SNAPSHOT before = SnapshotRatsnest( board, nets );
-
-            if( !router.StartRouting( startAt, startItem, iface.GetPNSLayerFromBoardLayer( layer ) ) )
-                throw TOOL_ERROR( "route_diff_pair: cannot start: " + router.FailureReason().ToStdString() );
-
-            // Each waypoint fixes the pair up to it; nothing fixed means the router could not get there
-            json failedAt;
-
-            for( size_t i = 0; i < waypoints.size() && failedAt.is_null(); ++i )
+            // What one run of the router came to; a dry run keeps the numbers and none of the copper
+            struct TRIAL
             {
-                size_t had = iface.added.size();
+                bool                               completed;
+                json                               failedAt;
+                std::vector<BOARD_CONNECTED_ITEM*> items;
+                std::map<int, long long>           length;
+                PNS::SIZES_SETTINGS                sizes;
+                RATSNEST_SNAPSHOT                  before;
+            };
 
-                router.Move( waypoints[i], nullptr );
-                router.FixRoute( waypoints[i], nullptr, false, false );
-
-                if( iface.added.size() == had )
-                    failedAt = { { "waypoint", i }, { "reason", failure( router ) } };
-            }
-
-            bool completed = false;
-
-            if( failedAt.is_null() )
+            auto attempt = [&]( const std::vector<VECTOR2I>& aWps, bool aDry )
             {
-                router.Move( endAt, endItem );
-                completed = router.FixRoute( endAt, endItem, false, false );
+                DP_RUN               run( board, aS, aArgs, aDry );
+                PNS::ROUTER&         router = run.router;
+                DP_COMMIT_IFACE&     iface = run.iface;
+                PNS::ITEM* startItem = solidOf( router, *startPad );
+                PNS::ITEM* endItem = solidOf( router, *endPad );
 
-                if( !completed )
-                    failedAt = { { "waypoint", "to" }, { "reason", failure( router ) } };
-            }
+                if( !startItem || !endItem )
+                    throw TOOL_ERROR( "route_diff_pair: the router does not see the pads" );
 
-            if( router.RoutingInProgress() )
-                router.StopRouting();
+                NETINFO_ITEM* partner = partnerNet;
 
-            std::vector<BOARD_CONNECTED_ITEM*> items;
-            std::map<int, long long>           length;
+                if( !partner )
+                    throw TOOL_ERROR( "route_diff_pair: net " + from.GetNetname().ToStdString()
+                                      + " has no partner net (pair names end in P/N or +/-)" );
 
-            for( BOARD_ITEM* item : iface.added )
-            {
-                auto* connected = static_cast<BOARD_CONNECTED_ITEM*>( item );
-                items.push_back( connected );
+                iface.SetStartLayerFromPCBNew( layer );
 
-                if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T )
-                    length[connected->GetNetCode()] += static_cast<PCB_TRACK*>( item )->GetLength();
-            }
+                PNS::SIZES_SETTINGS sizes( router.Sizes() );
+                iface.ImportSizes( sizes, startItem, nullptr, startPad->GetPosition() );
 
-            // A pair that crosses itself or parts round other copper away from its pads is not a coupled pair
-            if( completed )
-            {
-                std::vector<SEG> own, mate;
-                std::vector<VECTOR2I> padsAt;
+                if( aArgs.contains( "width_mm" ) )
+                    sizes.SetDiffPairWidth( iu( aArgs["width_mm"].get<double>() ) );
 
-                for( BOARD_CONNECTED_ITEM* item : items )
+                if( aArgs.contains( "gap_mm" ) )
+                    sizes.SetDiffPairGap( iu( aArgs["gap_mm"].get<double>() ) );
+
+                router.UpdateSizes( sizes );
+
+                std::set<int>     nets = { from.GetNetCode(), partner->GetNetCode() };
+                RATSNEST_SNAPSHOT before = SnapshotRatsnest( board, nets );
+
+                if( !router.StartRouting( startAt, startItem, iface.GetPNSLayerFromBoardLayer( layer ) ) )
+                    throw TOOL_ERROR( "route_diff_pair: cannot start: " + router.FailureReason().ToStdString() );
+
+                // Each waypoint fixes the pair up to it; nothing fixed means the router could not get there
+                json failedAt;
+
+                for( size_t i = 0; i < aWps.size() && failedAt.is_null(); ++i )
                 {
+                    size_t had = iface.added.size();
+
+                    router.Move( aWps[i], nullptr );
+                    router.FixRoute( aWps[i], nullptr, false, false );
+
+                    if( iface.added.size() == had )
+                        failedAt = { { "waypoint", i }, { "reason", failure( router ) } };
+                }
+
+                bool completed = false;
+
+                if( failedAt.is_null() )
+                {
+                    router.Move( endAt, endItem );
+                    completed = router.FixRoute( endAt, endItem, false, false );
+
+                    if( !completed )
+                        failedAt = { { "waypoint", "to" }, { "reason", failure( router ) } };
+                }
+
+                if( router.RoutingInProgress() )
+                    router.StopRouting();
+
+                std::vector<BOARD_CONNECTED_ITEM*> items;
+                std::map<int, long long>           length;
+
+                for( BOARD_ITEM* item : iface.added )
+                {
+                    auto* connected = static_cast<BOARD_CONNECTED_ITEM*>( item );
+                    items.push_back( connected );
+
                     if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T )
-                    {
-                        auto* t = static_cast<PCB_TRACK*>( item );
-                        auto& side = t->GetNetCode() == from.GetNetCode() ? own : mate;
-
-                        if( item->Type() == PCB_ARC_T )
-                        {
-                            auto*             arc = static_cast<PCB_ARC*>( t );
-                            SHAPE_LINE_CHAIN  chain = SHAPE_ARC( arc->GetStart(), arc->GetMid(), arc->GetEnd(), 0 )
-                                                              .ConvertToPolyline( 10000 );
-
-                            for( int i = 0; i < chain.SegmentCount(); ++i )
-                                side.push_back( chain.CSegment( i ) );
-                        }
-                        else
-                        {
-                            side.emplace_back( t->GetStart(), t->GetEnd() );
-                        }
-                    }
+                        length[connected->GetNetCode()] += static_cast<PCB_TRACK*>( item )->GetLength();
                 }
 
-                for( PAD* p : { startPad, endPad } )
+                // A pair that crosses itself or parts round other copper away from its pads is not a coupled pair
+                if( completed )
                 {
-                    for( PAD* q : p->GetParentFootprint()->Pads() )
+                    std::vector<SEG> own, mate;
+                    std::vector<VECTOR2I> padsAt;
+
+                    for( BOARD_CONNECTED_ITEM* item : items )
                     {
-                        if( q->GetNetCode() == from.GetNetCode() || q->GetNetCode() == partner->GetNetCode() )
-                            padsAt.push_back( q->GetPosition() );
+                        if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T )
+                        {
+                            auto* t = static_cast<PCB_TRACK*>( item );
+                            auto& side = t->GetNetCode() == from.GetNetCode() ? own : mate;
+
+                            if( item->Type() == PCB_ARC_T )
+                            {
+                                auto*             arc = static_cast<PCB_ARC*>( t );
+                                SHAPE_LINE_CHAIN  chain = SHAPE_ARC( arc->GetStart(), arc->GetMid(), arc->GetEnd(), 0 )
+                                                                  .ConvertToPolyline( 10000 );
+
+                                for( int i = 0; i < chain.SegmentCount(); ++i )
+                                    side.push_back( chain.CSegment( i ) );
+                            }
+                            else
+                            {
+                                side.emplace_back( t->GetStart(), t->GetEnd() );
+                            }
+                        }
                     }
-                }
 
-                const int pitch = sizes.DiffPairGap() + sizes.DiffPairWidth();
-                std::optional<VECTOR2I> bad;
-                double apart = 0;
-
-                for( const SEG& a : own )
-                {
-                    for( const SEG& b : mate )
+                    for( PAD* p : { startPad, endPad } )
                     {
-                        if( OPT_VECTOR2I x = a.Intersect( b ) )
-                            bad = *x;
+                        for( PAD* q : p->GetParentFootprint()->Pads() )
+                        {
+                            if( q->GetNetCode() == from.GetNetCode() || q->GetNetCode() == partner->GetNetCode() )
+                                padsAt.push_back( q->GetPosition() );
+                        }
                     }
 
-                    int steps = std::max( 1, int( a.Length() / 100000 ) );
+                    const int pitch = sizes.DiffPairGap() + sizes.DiffPairWidth();
+                    std::optional<VECTOR2I> bad;
+                    double apart = 0;
 
-                    for( int k = 0; k <= steps && !mate.empty(); ++k )
+                    for( const SEG& a : own )
                     {
-                        VECTOR2I p = a.A + ( a.B - a.A ) * k / steps;
-
-                        if( std::any_of( padsAt.begin(), padsAt.end(),
-                                         [&]( const VECTOR2I& q ) { return ( p - q ).EuclideanNorm() < 2000000; } ) )
-                            continue;
-
-                        int nearest = std::numeric_limits<int>::max();
-
                         for( const SEG& b : mate )
-                            nearest = std::min( nearest, b.Distance( p ) );
-
-                        if( nearest > 2 * pitch )
                         {
-                            apart += a.Length() / double( steps );
-
-                            if( !bad && apart > 600000 )
-                                bad = p;
+                            if( OPT_VECTOR2I x = a.Intersect( b ) )
+                                bad = *x;
                         }
+
+                        int steps = std::max( 1, int( a.Length() / 100000 ) );
+
+                        for( int k = 0; k <= steps && !mate.empty(); ++k )
+                        {
+                            VECTOR2I p = a.A + ( a.B - a.A ) * k / steps;
+
+                            if( std::any_of( padsAt.begin(), padsAt.end(),
+                                             [&]( const VECTOR2I& q ) { return ( p - q ).EuclideanNorm() < 2000000; } ) )
+                                continue;
+
+                            int nearest = std::numeric_limits<int>::max();
+
+                            for( const SEG& b : mate )
+                                nearest = std::min( nearest, b.Distance( p ) );
+
+                            if( nearest > 2 * pitch )
+                            {
+                                apart += a.Length() / double( steps );
+
+                                if( !bad && apart > 600000 )
+                                    bad = p;
+                            }
+                        }
+                    }
+
+                    if( bad )
+                    {
+                        completed = false;
+                        failedAt = { { "at", { { "x_mm", mmOf( bad->x ) }, { "y_mm", mmOf( bad->y ) } } },
+                                     { "reason", "the two nets cross or part round other copper here, so the pair is not "
+                                                 "coupled; delete this copper and route again with waypoints that keep "
+                                                 "the pair on one side of the obstacles" } };
                     }
                 }
 
-                if( bad )
+                if( aDry )
+                    items.clear();
+
+                return TRIAL{ completed, failedAt, items, length, sizes, before };
+            };
+
+            auto total = []( const TRIAL& aTrial )
+            {
+                long long sum = 0;
+
+                for( const auto& [net, len] : aTrial.length )
+                    sum += len;
+
+                return sum;
+            };
+
+            // A waypoint is a hard bend. One the router does not need only adds a bend, so each is tried out in a
+            // dry run: when the pair still completes without it and comes out shorter, it goes
+            json pruned = json::array();
+
+            if( !waypoints.empty() )
+            {
+                TRIAL kept = attempt( waypoints, true );
+
+                for( size_t i = 0; kept.completed && i < waypoints.size(); )
                 {
-                    completed = false;
-                    failedAt = { { "at", { { "x_mm", mmOf( bad->x ) }, { "y_mm", mmOf( bad->y ) } } },
-                                 { "reason", "the two nets cross or part round other copper here, so the pair is not "
-                                             "coupled; delete this copper and route again with waypoints that keep "
-                                             "the pair on one side of the obstacles" } };
+                    std::vector<VECTOR2I> fewer = waypoints;
+                    fewer.erase( fewer.begin() + i );
+
+                    TRIAL without = attempt( fewer, true );
+
+                    if( without.completed && total( without ) < total( kept ) - 100000 )
+                    {
+                        pruned.push_back( { { "x_mm", mmOf( waypoints[i].x ) }, { "y_mm", mmOf( waypoints[i].y ) } } );
+                        waypoints = fewer;
+                        kept = std::move( without );
+                    }
+                    else
+                    {
+                        ++i;
+                    }
                 }
             }
+
+            TRIAL                              final = attempt( waypoints, false );
+            bool                               completed = final.completed;
+            json                               failedAt = final.failedAt;
+            std::vector<BOARD_CONNECTED_ITEM*> items = final.items;
+            std::map<int, long long>           length = final.length;
+            PNS::SIZES_SETTINGS                sizes = final.sizes;
+            RATSNEST_SNAPSHOT                  before = final.before;
+            NETINFO_ITEM*                      partner = partnerNet;
 
             aS.push();
 
@@ -566,6 +670,9 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
 
             if( !failedAt.is_null() )
                 report["failed_at"] = failedAt;
+
+            if( !pruned.empty() )
+                report["pruned_waypoints"] = pruned;
 
             // The pair's other pads at its ends (a USB-C plug's second row, an ESD array's other pins) join the
             // pair by the shortest way, a hop through another layer rather than a detour round the pads between
