@@ -217,8 +217,8 @@ DIRECTION_45 DIFF_PAIR::getDirection( bool aIsP, bool aEnd ) const
 bool DIFF_PAIR::BuildInitial( const DP_GATEWAY& aEntry, const DP_GATEWAY& aTarget, bool aPrefDiagonal, bool aFitVias,
                               float& aBestCouplingRatio, float& aAspectRatio )
 {
-    SHAPE_LINE_CHAIN p = DIRECTION_45().BuildInitialTrace( aEntry.AnchorP(), aTarget.AnchorP(), aPrefDiagonal );
-    SHAPE_LINE_CHAIN n = DIRECTION_45().BuildInitialTrace( aEntry.AnchorN(), aTarget.AnchorN(), aPrefDiagonal );
+    SHAPE_LINE_CHAIN p = DIRECTION_45().BuildInitialTrace( aEntry.AnchorP(), aTarget.AnchorP(), aPrefDiagonal, ROUTER::GetInstance()->Settings().GetCornerMode() );
+    SHAPE_LINE_CHAIN n = DIRECTION_45().BuildInitialTrace( aEntry.AnchorN(), aTarget.AnchorN(), aPrefDiagonal, ROUTER::GetInstance()->Settings().GetCornerMode() );
 
     int              mask = aEntry.AllowedAngles() | DIRECTION_45::ANG_STRAIGHT | DIRECTION_45::ANG_OBTUSE;
     auto             dbg = ROUTER::GetInstance()->GetInterface()->GetDebugDecorator();

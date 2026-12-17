@@ -326,6 +326,143 @@ bool DIFF_PAIR_PLACER::attemptWalk( NODE* aNode, DIFF_PAIR* aCurrent, DIFF_PAIR&
 }
 
 
+// Rounds the mitered corners the walk and the pad lead-ins leave. A corner both nets turn together becomes two arcs
+// about one centre, so the gap holds round the bend; a corner one net turns alone becomes one arc. Each arc is as
+// large as half the straights either side allow, and a corner whose arcs come near other copper stays mitered
+static void roundPairCorners( NODE* aNode, DIFF_PAIR& aPair )
+{
+    SHAPE_LINE_CHAIN         line[2] = { aPair.CP(), aPair.CN() };
+    std::map<int, SHAPE_ARC> arcs[2];
+    const int                pitch = aPair.Dimensions().Gap() + aPair.Dimensions().Width();
+
+    auto unit = []( const VECTOR2I& v ) { return VECTOR2D( v ) / VECTOR2D( v ).EuclideanNorm(); };
+
+    // A turn of at most 90 degrees between two straights
+    auto corner = [&]( int l, int i, VECTOR2D& aIn, VECTOR2D& aOut )
+    {
+        const SHAPE_LINE_CHAIN& c = line[l];
+
+        if( i < 1 || i >= c.PointCount() - 1 || c.IsPtOnArc( i ) || c.IsArcSegment( i - 1 ) || c.IsArcSegment( i ) )
+            return false;
+
+        aIn = unit( c.CPoint( i ) - c.CPoint( i - 1 ) );
+        aOut = unit( c.CPoint( i + 1 ) - c.CPoint( i ) );
+        return std::abs( aIn.Cross( aOut ) ) > 0.1 && aIn.Dot( aOut ) > -0.01;
+    };
+
+    auto room = [&]( int l, int i )
+    {
+        return std::min( line[l].CSegment( i - 1 ).Length(), line[l].CSegment( i ).Length() ) / 2.0;
+    };
+
+    auto fillet = [&]( int l, int i, const VECTOR2D& aIn, const VECTOR2D& aOut, double aRadius )
+    {
+        VECTOR2D corner( line[l].CPoint( i ) );
+        VECTOR2D inside = aOut - aIn * aIn.Dot( aOut );
+        double   t = aRadius * std::tan( std::acos( std::clamp( aIn.Dot( aOut ), -1.0, 1.0 ) ) / 2 );
+        VECTOR2D start = corner - aIn * t;
+        VECTOR2D centre = start + inside / inside.EuclideanNorm() * aRadius;
+        VECTOR2D bend = corner - centre;
+
+        return SHAPE_ARC( VECTOR2I( start ), VECTOR2I( centre + bend / bend.EuclideanNorm() * aRadius ),
+                          VECTOR2I( corner + aOut * t ), 0 );
+    };
+
+    auto build = [&]( int l, const std::map<int, SHAPE_ARC>& aArcs )
+    {
+        SHAPE_LINE_CHAIN out( line[l] );
+
+        for( auto it = aArcs.rbegin(); it != aArcs.rend(); ++it )
+            out.Replace( it->first, it->first, SHAPE_LINE_CHAIN( it->second ) );
+
+        return out;
+    };
+
+    COLLISION_SEARCH_OPTIONS opts;
+    opts.m_filter = [&]( const ITEM* aItem, const ITEM* )
+    {
+        return aItem->Net() != aPair.NetP() && aItem->Net() != aPair.NetN();
+    };
+
+    // Keeps the arcs tried if the pair stays clear of other copper with them
+    auto keepIfClear = [&]( std::map<int, SHAPE_ARC> aTry[2] )
+    {
+        DIFF_PAIR rounded( aPair );
+        rounded.SetShape( build( 0, aTry[0] ), build( 1, aTry[1] ) );
+
+        if( !aNode->CheckColliding( &rounded.PLine(), opts ) && !aNode->CheckColliding( &rounded.NLine(), opts ) )
+        {
+            arcs[0] = aTry[0];
+            arcs[1] = aTry[1];
+        }
+    };
+
+    std::set<int> paired; ///< corners of N turned with one of P
+    VECTOR2D      in, out, inN, outN;
+
+    for( int i = 1; i < line[0].PointCount() - 1; ++i )
+    {
+        if( !corner( 0, i, in, out ) )
+            continue;
+
+        double                   tanHalf = std::tan( std::acos( std::clamp( in.Dot( out ), -1.0, 1.0 ) ) / 2 );
+        std::map<int, SHAPE_ARC> tryArcs[2] = { arcs[0], arcs[1] };
+        int                      j = 1;
+
+        for( ; j < line[1].PointCount() - 1; ++j )
+        {
+            if( corner( 1, j, inN, outN ) && inN.Dot( in ) > 0.999 && outN.Dot( out ) > 0.999
+                && ( line[1].CPoint( j ) - line[0].CPoint( i ) ).EuclideanNorm() <= 2 * pitch )
+                break;
+        }
+
+        if( j < line[1].PointCount() - 1 )
+        {
+            paired.insert( j );
+
+            VECTOR2D apart( line[0].CPoint( i ) - line[1].CPoint( j ) );
+            double   offset = std::abs( in.Cross( apart ) );
+            int      inner = apart.Dot( out - in * in.Dot( out ) ) > 0 ? 0 : 1;
+            int      at[2] = { i, j };
+            double   r = std::min( room( inner, at[inner] ) / tanHalf, room( 1 - inner, at[1 - inner] ) / tanHalf - offset );
+
+            if( r <= aPair.Dimensions().Width() )
+                continue;
+
+            tryArcs[inner].emplace( at[inner], fillet( inner, at[inner], in, out, r ) );
+            tryArcs[1 - inner].emplace( at[1 - inner], fillet( 1 - inner, at[1 - inner], in, out, r + offset ) );
+        }
+        else if( room( 0, i ) / tanHalf > aPair.Dimensions().Width() )
+        {
+            tryArcs[0].emplace( i, fillet( 0, i, in, out, room( 0, i ) / tanHalf ) );
+        }
+        else
+        {
+            continue;
+        }
+
+        keepIfClear( tryArcs );
+    }
+
+    for( int j = 1; j < line[1].PointCount() - 1; ++j )
+    {
+        if( paired.count( j ) || !corner( 1, j, in, out ) )
+            continue;
+
+        double r = room( 1, j ) / std::tan( std::acos( std::clamp( in.Dot( out ), -1.0, 1.0 ) ) / 2 );
+
+        if( r <= aPair.Dimensions().Width() )
+            continue;
+
+        std::map<int, SHAPE_ARC> tryArcs[2] = { arcs[0], arcs[1] };
+        tryArcs[1].emplace( j, fillet( 1, j, in, out, r ) );
+        keepIfClear( tryArcs );
+    }
+
+    aPair.SetShape( build( 0, arcs[0] ), build( 1, arcs[1] ) );
+}
+
+
 bool DIFF_PAIR_PLACER::tryWalkDp( NODE* aNode, DIFF_PAIR &aPair, bool aSolidsOnly )
 {
     DIFF_PAIR best;
@@ -360,8 +497,16 @@ bool DIFF_PAIR_PLACER::tryWalkDp( NODE* aNode, DIFF_PAIR &aPair, bool aSolidsOnl
     {
         OPTIMIZER optimizer( m_currentNode );
 
+        // A pair the walk left as it was keeps its fitted shape, rounded corners and all
+        bool walked = !best.CP().CompareGeometry( aPair.CP() ) || !best.CN().CompareGeometry( aPair.CN() );
+
         aPair.SetShape( best );
-        optimizer.Optimize( &aPair );
+
+        if( walked )
+            optimizer.Optimize( &aPair );
+
+        if( Settings().GetCornerMode() == DIRECTION_45::ROUNDED_45 )
+            roundPairCorners( m_currentNode, aPair );
 
         return true;
     }
@@ -610,6 +755,7 @@ bool DIFF_PAIR_PLACER::findDpEndingPrimitives( NODE* aWorld, const VECTOR2I& aP,
 
     aWorld->AllItemsInNet( coupledNet, coupledItems );
     double bestDist = std::numeric_limits<double>::max();
+    double bestCursorDist = bestDist;
     bool   found = false;
 
     for( ITEM* item : coupledItems )
@@ -622,6 +768,7 @@ bool DIFF_PAIR_PLACER::findDpEndingPrimitives( NODE* aWorld, const VECTOR2I& aP,
                 continue;
 
             double dist = ( *anchor - *refAnchor ).EuclideanNorm();
+            double cursorDist = ( *anchor - aP ).EuclideanNorm();
 
             bool shapeMatches = true;
 
@@ -630,10 +777,14 @@ bool DIFF_PAIR_PLACER::findDpEndingPrimitives( NODE* aWorld, const VECTOR2I& aP,
                 shapeMatches = false;
             }
 
-            if( dist < bestDist && shapeMatches )
+            // Two partners as near (a USB-C plug's A and B rows): the one nearer the cursor
+            bool nearer = dist < bestDist - 1000 || ( dist < bestDist + 1000 && cursorDist < bestCursorDist );
+
+            if( nearer && shapeMatches )
             {
                 found = true;
                 bestDist = dist;
+                bestCursorDist = cursorDist;
 
                 if( refNet != netP )
                 {
@@ -978,6 +1129,31 @@ bool DIFF_PAIR_PLACER::routeHead( const VECTOR2I& aP )
     gwsTarget.SetDimensions( dims );
 
     auto fits = gwsEntry.FitGateways( gwsEntry, gwsTarget, m_placingVia );
+
+    // On a target pair, a fit through a pad of another net is walked round it, and the walk can wrap one net round
+    // the other's pad: keep the fits clear of other pads, when there are any
+    if( m_snapOnTarget )
+    {
+        COLLISION_SEARCH_OPTIONS opts;
+        opts.m_kindMask = ITEM::SOLID_T;
+        opts.m_filter = [&]( const ITEM* aItem, const ITEM* )
+        {
+            return aItem->Net() != m_netP && aItem->Net() != m_netN;
+        };
+
+        auto blocked = [&]( const DP_GATEWAYS::FIT_RESULT& f )
+        {
+            DIFF_PAIR dp( m_sizes.DiffPairGap() );
+            dp.SetDimensions( dims );
+            dp.SetLayer( m_currentLayer );
+            dp.SetNets( m_netP, m_netN );
+            dp.SetShape( f.p, f.n );
+            return m_currentNode->CheckColliding( &dp.PLine(), opts ) || m_currentNode->CheckColliding( &dp.NLine(), opts );
+        };
+
+        if( !std::all_of( fits.begin(), fits.end(), blocked ) )
+            std::erase_if( fits, blocked );
+    }
 
     const DP_GATEWAYS::FIT_RESULT* bestFits[2] = { nullptr, nullptr };
     const DP_GATEWAYS::FIT_RESULT* bestestFit = nullptr;
