@@ -122,6 +122,43 @@ BOOST_AUTO_TEST_CASE( KeepsWaypointThatIsOnTheWay )
 }
 
 
+BOOST_AUTO_TEST_CASE( JoinsDoubledPadAroundOtherNetWithOneArc )
+{
+    NETINFO_ITEM* p = newNet( wxS( "TEST_DP" ) );
+    NETINFO_ITEM* n = newNet( wxS( "TEST_DN" ) );
+
+    // USB-C order: DP, DN, DN, DP down one row
+    addPart( "J90", wxS( "USB" ), VECTOR2I( mm( OX ), mm( OY ) ),
+             { { "1", p, "bidirectional", { 0, mm( -1.5 ) } }, { "2", n, "bidirectional", { 0, mm( -0.5 ) } },
+               { "3", n, "bidirectional", { 0, mm( 0.5 ) } },  { "4", p, "bidirectional", { 0, mm( 1.5 ) } } } );
+    addPart( "U91", wxS( "IC" ), VECTOR2I( mm( OX + 15 ), mm( OY ) ),
+             { { "1", p, "bidirectional", { 0, mm( -0.5 ) } }, { "2", n, "bidirectional", { 0, mm( 0.5 ) } } } );
+
+    nlohmann::json report = call( "route_diff_pair", { { "from", "J90.1" }, { "to", "U91.1" },
+                                                       { "width_mm", 0.2 }, { "gap_mm", 0.2 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_REQUIRE( report.contains( "joined" ) );
+
+    for( const auto& j : report["joined"] )
+        BOOST_CHECK( j["completed"].get<bool>() );
+
+    int arcs = 0;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        // The strap leaves one pad row and lands on the other, a semicircle between the two DP pads
+        if( t->Type() == PCB_ARC_T && t->GetNetCode() == p->GetNetCode() && t->GetStart().x == mm( OX )
+            && t->GetEnd().x == mm( OX ) )
+        {
+            arcs++;
+        }
+    }
+
+    BOOST_CHECK_EQUAL( arcs, 1 );
+}
+
+
 BOOST_AUTO_TEST_CASE( RefusesNetWithoutPartner )
 {
     NETINFO_ITEM* lone = newNet( wxS( "TEST_LONE" ) );

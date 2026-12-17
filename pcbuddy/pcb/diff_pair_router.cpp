@@ -701,6 +701,85 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                 auto name = []( const PAD& aPad )
                 { return aPad.GetParentAsString().ToStdString() + "." + aPad.GetNumber().ToStdString(); };
 
+                // Two pads of a net with another net's pad between them, round by a semicircle out of the row: the
+                // nearest one that clears, drawn as two legs and one arc. Null when none clears or the circle
+                // would be tighter than the track is wide
+                auto strapAround = [&]( const PAD& aA, const PAD& aB ) -> json
+                {
+                    VECTOR2D a( mmOf( aA.GetPosition().x ), mmOf( aA.GetPosition().y ) );
+                    VECTOR2D b( mmOf( aB.GetPosition().x ), mmOf( aB.GetPosition().y ) );
+                    double   radius = ( b - a ).EuclideanNorm() / 2;
+                    double   width = mmOf( sizes.DiffPairWidth() );
+                    json     net = aA.GetNetname().ToStdString();
+                    json     layerName = board.GetLayerName( layer ).ToStdString();
+
+                    if( radius < width )
+                        return json();
+
+                    auto pt = []( const VECTOR2D& aP ) { return json{ { "x_mm", aP.x }, { "y_mm", aP.y } }; };
+                    VECTOR2D axis = ( b - a ) / ( 2 * radius );
+                    double   bestDepth = 0;
+                    VECTOR2D bestNormal;
+
+                    for( double sign : { 1.0, -1.0 } )
+                    {
+                        VECTOR2D normal( -axis.y * sign, axis.x * sign );
+
+                        for( double depth = radius; depth < radius + 3.0; depth += 0.05 )
+                        {
+                            if( bestDepth > 0 && depth >= bestDepth )
+                                break;
+
+                            json hull = { { "net", net }, { "layer", layerName }, { "width_mm", width },
+                                          { "points", { pt( a ), pt( a + normal * depth ), pt( b + normal * depth ), pt( b ) } } };
+
+                            json chk = aTools.Find( "check_track" )->run( hull );
+                            if( chk["violations"].empty() )
+                            {
+                                bestDepth = depth;
+                                bestNormal = normal;
+                                break;
+                            }
+                        }
+                    }
+
+                    if( bestDepth == 0 )
+                        return json();
+
+                    double   leg = bestDepth - radius;
+                    VECTOR2D a2 = a + bestNormal * leg;
+                    VECTOR2D b2 = b + bestNormal * leg;
+
+                    try
+                    {
+                        if( leg > 0.001 )
+                        {
+                            for( auto [from2, to2] : { std::pair{ a, a2 }, std::pair{ b2, b } } )
+                            {
+                                aTools.Find( "draw_track" )->run( { { "net", net }, { "layer", layerName }, { "width_mm", width },
+                                                                    { "points", { pt( from2 ), pt( to2 ) } } } );
+                            }
+                        }
+
+                        PCB_ARC* arc = new PCB_ARC( &board );
+                        VECTOR2D top = ( a + b ) / 2 + bestNormal * bestDepth;
+
+                        arc->SetStart( VECTOR2I( iu( a2.x ), iu( a2.y ) ) );
+                        arc->SetMid( VECTOR2I( iu( top.x ), iu( top.y ) ) );
+                        arc->SetEnd( VECTOR2I( iu( b2.x ), iu( b2.y ) ) );
+                        arc->SetWidth( sizes.DiffPairWidth() );
+                        arc->SetLayer( layer );
+                        arc->SetNet( aA.GetNet() );
+                        aS.commit().Add( arc );
+                    }
+                    catch( const TOOL_ERROR& )
+                    {
+                        return json();
+                    }
+
+                    return json{ { "completed", true } };
+                };
+
                 for( PAD* used : { startPad, endPad } )
                 {
                     for( PAD* p : used->GetParentFootprint()->Pads() )
@@ -732,7 +811,7 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                         json joined;
 
                         if( p->IsOnLayer( layer ) && to->IsOnLayer( layer )
-                            && aTools.Find( "check_track" )->run( straight ).value( "violations_count", 1 ) == 0 )
+                            && aTools.Find( "check_track" )->run( straight )["violations"].empty() )
                         {
                             try
                             {
@@ -744,6 +823,9 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                                 joined = json();
                             }
                         }
+
+                        if( joined.is_null() && p->IsOnLayer( layer ) && to->IsOnLayer( layer ) )
+                            joined = strapAround( *p, *to );
 
                         if( joined.is_null() )
                         {
