@@ -156,6 +156,10 @@ BOOST_AUTO_TEST_CASE( JoinsDoubledPadAroundOtherNetWithOneArc )
     }
 
     BOOST_CHECK_EQUAL( arcs, 1 );
+
+    // The strap makes DP longer; DN's long run is meandered up to it
+    BOOST_CHECK( report.contains( "tuned_mm" ) );
+    BOOST_CHECK_LT( report["skew_mm"].get<double>(), 1.0 );
 }
 
 

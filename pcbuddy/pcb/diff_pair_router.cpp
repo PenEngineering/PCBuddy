@@ -23,6 +23,7 @@
 #include <board_commit.h>
 #include <footprint.h>
 #include <pad.h>
+#include <pcbuddy/pcb/length_tuner.h>
 #include <pcb_track.h>
 #include <connectivity/connectivity_data.h>
 #include <ratsnest/ratsnest_data.h>
@@ -750,14 +751,19 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                     VECTOR2D a2 = a + bestNormal * leg;
                     VECTOR2D b2 = b + bestNormal * leg;
 
+                    json ids = json::array();
+
                     try
                     {
                         if( leg > 0.001 )
                         {
                             for( auto [from2, to2] : { std::pair{ a, a2 }, std::pair{ b2, b } } )
                             {
-                                aTools.Find( "draw_track" )->run( { { "net", net }, { "layer", layerName }, { "width_mm", width },
-                                                                    { "points", { pt( from2 ), pt( to2 ) } } } );
+                                json drawn = aTools.Find( "draw_track" )->run( { { "net", net }, { "layer", layerName }, { "width_mm", width },
+                                                                                 { "points", { pt( from2 ), pt( to2 ) } } } );
+
+                                for( const json& id : drawn["ids"] )
+                                    ids.push_back( id );
                             }
                         }
 
@@ -771,13 +777,14 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
                         arc->SetLayer( layer );
                         arc->SetNet( aA.GetNet() );
                         aS.commit().Add( arc );
+                        ids.push_back( arc->m_Uuid.AsStdString() );
                     }
                     catch( const TOOL_ERROR& )
                     {
                         return json();
                     }
 
-                    return json{ { "completed", true } };
+                    return json{ { "completed", true }, { "ids", ids } };
                 };
 
                 for( PAD* used : { startPad, endPad } )
@@ -838,8 +845,95 @@ void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
 
                         if( joined.contains( "reason" ) )
                             report["joined"].back()["reason"] = joined["reason"];
+
+                        if( joined.contains( "ids" ) )
+                        {
+                            for( const json& id : joined["ids"] )
+                                report["ids"].push_back( id );
+                        }
                     }
                 }
+            }
+
+            // Straps and joins change the lengths: measure the pair from everything drawn, then meander the short
+            // net's longest straight copper up to the long one's length
+            {
+                std::map<int, long long> drawn;
+
+                for( const json& id : report["ids"] )
+                {
+                    BOARD_ITEM* it = board.ResolveItem( KIID( id.get<std::string>() ) );
+
+                    if( it && ( it->Type() == PCB_TRACE_T || it->Type() == PCB_ARC_T ) )
+                        drawn[static_cast<PCB_TRACK*>( it )->GetNetCode()] += static_cast<PCB_TRACK*>( it )->GetLength();
+                }
+
+                int shortNet = drawn[from.GetNetCode()] < drawn[partner->GetNetCode()] ? from.GetNetCode()
+                                                                                      : partner->GetNetCode();
+                long long tunedIU = 0;
+                long long skew = std::llabs( drawn[from.GetNetCode()] - drawn[partner->GetNetCode()] );
+
+                if( skew > 100000 )
+                {
+                    BUILT built;
+                    std::vector<PCB_TRACK*> originals;
+
+                    for( const json& id : report["ids"] )
+                    {
+                        BOARD_ITEM* it = board.ResolveItem( KIID( id.get<std::string>() ) );
+
+                        if( it && it->Type() == PCB_TRACE_T && static_cast<PCB_TRACK*>( it )->GetNetCode() == shortNet )
+                        {
+                            originals.push_back( static_cast<PCB_TRACK*>( it ) );
+                            built.items.emplace_back( static_cast<BOARD_CONNECTED_ITEM*>( it->Clone() ) );
+                        }
+                    }
+
+                    // Meanders replace segments of the copy; whatever is new gets swapped in for what it replaced
+                    int added = AddMeanders( board, built, int( skew ) );
+
+                    if( added > 0 )
+                    {
+                        for( PCB_TRACK* old : originals )
+                        {
+                            bool kept = false;
+
+                            for( const auto& b : built.items )
+                                kept |= b->m_Uuid == old->m_Uuid;
+
+                            if( !kept )
+                            {
+                                aS.commit().Remove( old );
+                                report["ids"].erase( std::find( report["ids"].begin(), report["ids"].end(),
+                                                                old->m_Uuid.AsStdString() ) );
+                            }
+                        }
+
+                        for( auto& b : built.items )
+                        {
+                            bool isOld = false;
+
+                            for( PCB_TRACK* old : originals )
+                                isOld |= b->m_Uuid == old->m_Uuid;
+
+                            if( !isOld )
+                            {
+                                report["ids"].push_back( b->m_Uuid.AsStdString() );
+                                aS.commit().Add( b.release() );
+                            }
+                        }
+
+                        aS.push();
+                        tunedIU = added;
+                        report["tuned_mm"] = mmOf( added );
+                    }
+                }
+
+                for( const auto& [netCode, len] : drawn )
+                    report["length_mm"][board.FindNet( netCode )->GetNetname().ToStdString()] = mmOf( len + ( netCode == shortNet ? tunedIU : 0 ) );
+
+                long long finalSkew = skew - tunedIU;
+                report["skew_mm"] = mmOf( std::llabs( finalSkew ) );
             }
 
             if( report["skew_mm"].get<double>() > 0.5 )
