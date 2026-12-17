@@ -44,6 +44,7 @@
 #include <pcbuddy/pcb/pcb_tools.h>
 #include <pcbuddy/pcb/placement_tools.h>
 #include <pcbuddy/pcb/routing_tools.h>
+#include <pcbuddy/pcb/zone_tools.h>
 #include <pcbuddy/pcb/rules/register_first_set.h>
 #include <pcbuddy/pcb/view_tools.h>
 
@@ -101,6 +102,11 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
     PCB_EDIT_SESSION viewSession;
     viewSession.board = board.get();
     RegisterViewTools( tools, viewSession );
+    PCB_EDIT_SESSION zoneSession;
+    zoneSession.board = board.get();
+    zoneSession.commit = session.commit;
+    zoneSession.push = session.push;
+    RegisterZoneTools( tools, zoneSession );
 
     nlohmann::json args = { { "mode", "from_scratch" }, { "time_s", 60 } };
 
@@ -361,6 +367,15 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
 
     nlohmann::json report = tools.Find( "route_board" )->run( args );
     BOOST_TEST_MESSAGE( "ROUTE " << report.dump() );
+
+    // The pours the router asks for: one on each outer layer over the board outline, then filled
+    for( const nlohmann::json& net : report.value( "pour_needed", nlohmann::json::array() ) )
+    {
+        for( const char* layer : { "B.Cu", "F.Cu" } )
+            tools.Find( "add_zone" )->run( { { "net", net }, { "layer", layer }, { "use_board_outline", true } } );
+
+        tools.Find( "refill_zones" )->run( { { "net", net } } );
+    }
 
     // Metrics a reviewer looks at: vias crowding another net's pad, and each net's track length
     int crowded = 0;
