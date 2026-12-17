@@ -1190,6 +1190,16 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             planeNetCodes.insert( net->GetNetCode() );
     }
 
+    // Ground is left to a pour, so no lane is laid for it
+    if( !aArgs.value( "route_ground", false ) )
+    {
+        for( NETINFO_ITEM* net : b.GetNetInfo() )
+        {
+            if( net->GetNetCode() > 0 && NetRole( b, *net ) == NET_ROLE::GROUND )
+                planeNetCodes.insert( net->GetNetCode() );
+        }
+    }
+
     if( aArgs.value( "plan_lanes", false ) || aArgs.value( "place_lanes", true ) )
     {
         TOPO_MESH           mesh( b );
