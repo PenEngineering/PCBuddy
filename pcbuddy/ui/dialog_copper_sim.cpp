@@ -45,6 +45,7 @@
 #include <pcbuddy/agent/tool_registry.h>
 #include <pcbuddy/pcb/copper_sim.h>
 #include <pcbuddy/pcb/heat_sim.h>
+#include <pcbuddy/ui/rf_sim_page.h>
 #include <pcbuddy/ui/sim_overlay.h>
 
 #include <algorithm>
@@ -299,6 +300,7 @@ public:
 
         tabs->AddPage( page, _( "Copper" ) );
         tabs->AddPage( heat, _( "Heat" ) );
+        tabs->AddPage( NewRfSimPage( tabs, aFrame ), _( "RF" ) );
 
         wxBoxSizer*      main = new wxBoxSizer( wxVERTICAL );
         wxFlexGridSizer* form = new wxFlexGridSizer( 2, FromDIP( 5 ), FromDIP( 8 ) );
@@ -368,10 +370,15 @@ public:
                             heat->Erase();
                             draw();
                         }
-                        else
+                        else if( aEvent.GetSelection() == 1 )
                         {
                             removeOverlay();
                             heat->Draw();
+                        }
+                        else
+                        {
+                            removeOverlay();
+                            heat->Erase();
                         }
                     } );
 

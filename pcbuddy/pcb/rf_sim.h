@@ -35,6 +35,14 @@ struct ROUTING_SESSION;
  */
 nlohmann::json RfJobGeometry( BOARD& aBoard, const nlohmann::json& aArgs );
 
+/// What simulate_rf does: starts a run, or returns {status: "installing"} while openEMS is being built.
+/// Throws TOOL_ERROR.
+nlohmann::json StartRfSim( BOARD& aBoard, const nlohmann::json& aArgs );
+
+/// What rf_sim_status does for {job}.  With "full": true a finished run also carries freq_ghz, s11_db and s21_db
+/// in full.  Throws TOOL_ERROR; a run that failed or timed out is forgotten.
+nlohmann::json RfSimStatus( const nlohmann::json& aArgs );
+
 /// simulate_rf starts a full-wave run in the background and rf_sim_status collects it.  Needs python3 with openEMS.
 void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession );
 

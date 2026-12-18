@@ -581,9 +581,9 @@ else touch "$1/.openems-failed"; fi
 }
 
 
-json startRun( ROUTING_SESSION& aS, const json& aArgs )
+json startRun( BOARD& aBoard, const json& aArgs )
 {
-    json job = RfJobGeometry( *aS.board, aArgs );
+    json job = RfJobGeometry( aBoard, aArgs );
 
     if( json installing = ensureOpenEms(); !installing.is_null() )
         return installing;
@@ -686,7 +686,7 @@ json status( const json& aArgs )
         size_t      worst = size_t( std::max_element( s11.begin(), s11.end() ) - s11.begin() );
         size_t      loss = size_t( std::min_element( s21.begin(), s21.end() ) - s21.begin() );
 
-        return { { "status", "done" },
+        json out = { { "status", "done" },
                  { "points", thin( r ) },
                  { "worst_return_loss", { { "ghz", rounded( r["freq_ghz"][worst].get<double>() ) }, { "s11_db", s11[worst] } } },
                  { "worst_insertion_loss", { { "ghz", rounded( r["freq_ghz"][loss].get<double>() ) }, { "s21_db", s21[loss] } } },
@@ -697,6 +697,15 @@ json status( const json& aArgs )
                                 "Each port is a lumped source between the pad and its reference plane, so the pad "
                                 "transition is part of the result",
                                 "Open boundaries (PML); the region is cropped around the ports' nets" } } };
+
+        if( aArgs.value( "full", false ) )
+        {
+            out["freq_ghz"] = r["freq_ghz"];
+            out["s11_db"] = s11;
+            out["s21_db"] = s21;
+        }
+
+        return out;
     }
 
     if( elapsed > JOB_TIMEOUT )
@@ -719,6 +728,18 @@ json status( const json& aArgs )
 }
 
 } // namespace
+
+
+json StartRfSim( BOARD& aBoard, const json& aArgs )
+{
+    return startRun( aBoard, aArgs );
+}
+
+
+json RfSimStatus( const json& aArgs )
+{
+    return status( aArgs );
+}
 
 
 void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession )
@@ -752,7 +773,7 @@ void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession )
     {
         try
         {
-            return startRun( aSession, aArgs );
+            return StartRfSim( *aSession.board, aArgs );
         }
         catch( const json::exception& e )
         {
@@ -773,7 +794,7 @@ void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession )
     {
         try
         {
-            return status( aArgs );
+            return RfSimStatus( aArgs );
         }
         catch( const json::exception& e )
         {
