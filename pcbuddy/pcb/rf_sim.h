@@ -1,0 +1,41 @@
+/*
+ * This program source code file is part of PCBuddy, a fork of KiCad.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+
+#ifndef PCBUDDY_RF_SIM_H
+#define PCBUDDY_RF_SIM_H
+
+#include <nlohmann/json.hpp>
+
+class BOARD;
+class TOOL_REGISTRY;
+struct ROUTING_SESSION;
+
+
+/**
+ * The openEMS job for the two ports named in aArgs ("ports": ["J1.1", "U1.2"]): the copper of each layer
+ * cropped around the ports' nets, the vias, the dielectric slabs between the coppers and where each port sits.
+ * Lengths are mm, y up.  Throws TOOL_ERROR.
+ */
+nlohmann::json RfJobGeometry( BOARD& aBoard, const nlohmann::json& aArgs );
+
+/// simulate_rf starts a full-wave run in the background and rf_sim_status collects it.  Needs python3 with openEMS.
+void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession );
+
+#endif

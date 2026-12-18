@@ -41,6 +41,7 @@ add_executable( qa_pcbuddy
     test_view_tools.cpp
     test_zone_tools.cpp
     test_copper_sim.cpp
+    test_rf_sim.cpp
     test_heat_sim.cpp
     test_power_sim.cpp
     test_topo_mesh.cpp

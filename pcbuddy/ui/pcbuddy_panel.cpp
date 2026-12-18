@@ -58,6 +58,7 @@
 #include <pcbuddy/pcb/routing_tools.h>
 #include <pcbuddy/pcb/placement_tools.h>
 #include <pcbuddy/pcb/copper_sim.h>
+#include <pcbuddy/pcb/rf_sim.h>
 #include <pcbuddy/pcb/heat_sim.h>
 #include <pcbuddy/pcb/power_sim.h>
 #include <pcbuddy/ui/sim_overlay.h>
@@ -233,6 +234,7 @@ public:
         RegisterFirstSet( m_routing.engine );
         RegisterReviewTools( m_session->Tools(), m_routing );
         RegisterCopperSimTools( m_session->Tools(), m_routing );
+        RegisterRfSimTools( m_session->Tools(), m_routing );
         RegisterHeatSimTools( m_session->Tools(), m_routing );
         RegisterPowerSimTools( m_session->Tools() );
         RegisterSourcingTools( m_session->Tools() );

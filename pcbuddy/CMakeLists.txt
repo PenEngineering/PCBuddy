@@ -92,6 +92,7 @@ add_library( pcbuddy_pcb STATIC
     pcb/placement_tools.cpp
     pcb/review_tools.cpp
     pcb/copper_sim.cpp
+    pcb/rf_sim.cpp
     pcb/heat_sim.cpp
     pcb/power_sim.cpp
     pcb/topo/lanes.cpp
