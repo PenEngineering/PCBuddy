@@ -26,6 +26,7 @@
 #include <eda_pattern_match.h>
 #include <netclass.h>
 #include <netinfo.h>
+#include <pcb_track.h>
 #include <project/net_settings.h>
 #include <transline_calculations/coplanar.h>
 #include <transline_calculations/units_scales.h>
@@ -1219,5 +1220,84 @@ void RegisterRulesEditTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
                  out["warning"] = "w/b above 0.35: the stripline formula is less accurate here";
 
              return out;
+         } );
+
+    add( aTools, "check_impedance",
+         "Check a routed net's characteristic impedance against a target; changes nothing. Takes every track "
+         "of the net, groups them by layer and width and gives each group's length and impedance from the board "
+         "stackup (calc_impedance's formulas; an outer layer is microstrip, an inner one stripline). Groups off "
+         "target_z0_ohm by more than tolerance_pct (default 10) are listed under off_target, with the width_mm "
+         "that would hit the target. For a pair set differential true and give gap_mm (edge to edge) and target "
+         "the differential impedance. Not modelled: coplanar pour, solder mask, neighbouring copper; a layer "
+         "without a reference plane next to it gives a meaningless number, so check the stackup first.",
+         R"({"type":"object","required":["net","target_z0_ohm"],"properties":{"net":{"type":"string"},
+            "target_z0_ohm":{"type":"number"},"tolerance_pct":{"type":"number"},"differential":{"type":"boolean"},
+            "gap_mm":{"type":"number"}}})",
+         false,
+         [&aS]( const json& a )
+         {
+             BOARD&      b = *aS.board;
+             std::string net = a.at( "net" ).get<std::string>();
+             double      target = a.at( "target_z0_ohm" ).get<double>();
+             double      tolerance = a.value( "tolerance_pct", 10.0 );
+             bool        differential = a.value( "differential", false );
+
+             if( target <= 0 || tolerance <= 0 )
+                 throw TOOL_ERROR( "check_impedance: target_z0_ohm and tolerance_pct must be above 0" );
+
+             if( differential && !a.contains( "gap_mm" ) )
+                 throw TOOL_ERROR( "check_impedance: a differential pair needs gap_mm" );
+
+             NETINFO_ITEM* item = b.FindNet( wxString::FromUTF8( net ) );
+
+             if( !item )
+                 throw TOOL_ERROR( "check_impedance: no net " + net );
+
+             std::map<std::pair<std::string, int>, double> groups; // (layer, width) -> length in IU
+
+             for( PCB_TRACK* t : b.Tracks() )
+             {
+                 if( t->GetNetCode() == item->GetNetCode() && t->Type() != PCB_VIA_T )
+                     groups[{ std::string( LSET::Name( t->GetLayer() ).utf8_string() ), t->GetWidth() }] += t->GetLength();
+             }
+
+             if( groups.empty() )
+                 throw TOOL_ERROR( "check_impedance: " + net + " has no routed tracks" );
+
+             json   rows = json::array(), off = json::array();
+             double gap = differential ? lengthArg( a, "gap_mm" ) : 0;
+
+             for( const auto& [key, length] : groups )
+             {
+                 const auto& [layer, widthIU] = key;
+                 const bool  stripline = !( layer == "F.Cu" || layer == "B.Cu" );
+                 GEOMETRY    g = { false, stripline, differential, gap, 0, 0.035, 4.3 };
+                 std::set<std::string> none;
+
+                 geometryFromStackup( b, layer, stripline, g, none );
+
+                 double width = mmOf( widthIU );
+                 double z = impedance( g, width );
+                 json   row = { { "layer", layer }, { "width_mm", width }, { "length_mm", pcbIUScale.IUTomm( length ) },
+                                { differential ? "zdiff_ohm" : "z0_ohm", std::round( z * 10 ) / 10 } };
+
+                 rows.push_back( row );
+
+                 if( std::abs( z - target ) > target * tolerance / 100 )
+                 {
+                     try
+                     {
+                         row["width_mm_for_target"] = std::round( solveWidth( g, target ) * 1000 ) / 1000;
+                     }
+                     catch( const TOOL_ERROR& )
+                     {
+                         row["width_mm_for_target"] = nullptr;
+                     }
+
+                     off.push_back( row );
+                 }
+             }
+
+             return json{ { "net", net }, { "target_ohm", target }, { "groups", rows }, { "off_target", off } };
          } );
 }

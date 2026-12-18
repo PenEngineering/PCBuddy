@@ -21,6 +21,7 @@
 
 #include <board_commit.h>
 #include <netinfo.h>
+#include <pcb_track.h>
 #include <project/net_settings.h>
 
 #include <pcbuddy/agent/tool_registry.h>
@@ -575,6 +576,37 @@ BOOST_AUTO_TEST_CASE( ImpedanceBadArguments )
     fails( "calc_impedance", { { "type", "stripline" }, { "layer", "F.Cu" }, { "width_mm", 0.2 } } );
     fails( "calc_impedance", { { "type", "microstrip" }, { "layer", "In1.Cu" }, { "width_mm", 0.2 } } );
     fails( "calc_impedance", { { "type", "microstrip" }, { "layer", "F.SilkS" }, { "width_mm", 0.2 } } );
+}
+
+
+BOOST_AUTO_TEST_CASE( CheckImpedanceFlagsOffTargetWidth )
+{
+    NETINFO_ITEM* net = new NETINFO_ITEM( m_board.get(), wxS( "SIG" ), 1 );
+    m_board->Add( net );
+
+    PCB_TRACK* t = new PCB_TRACK( m_board.get() );
+    t->SetStart( { 0, 0 } );
+    t->SetEnd( { pcbIUScale.mmToIU( 10 ), 0 } );
+    t->SetWidth( pcbIUScale.mmToIU( 0.2 ) );
+    t->SetLayer( F_Cu );
+    t->SetNet( net );
+    m_board->Add( t );
+
+    double z = call( "calc_impedance", { { "type", "microstrip" }, { "layer", "F.Cu" }, { "width_mm", 0.2 } } )["z0_ohm"];
+
+    json ok = call( "check_impedance", { { "net", "SIG" }, { "target_z0_ohm", z } } );
+    BOOST_REQUIRE_EQUAL( ok["groups"].size(), 1u );
+    BOOST_CHECK_CLOSE( ok["groups"][0]["z0_ohm"].get<double>(), z, 0.2 );
+    BOOST_CHECK_CLOSE( ok["groups"][0]["length_mm"].get<double>(), 10, 1e-3 );
+    BOOST_CHECK( ok["off_target"].empty() );
+
+    // A 30 percent higher target is out of the 10 percent band and the width that reaches it is given
+    json off = call( "check_impedance", { { "net", "SIG" }, { "target_z0_ohm", z * 1.3 } } );
+    BOOST_REQUIRE_EQUAL( off["off_target"].size(), 1u );
+    BOOST_CHECK_LT( off["off_target"][0]["width_mm_for_target"].get<double>(), 0.2 );
+
+    fails( "check_impedance", { { "net", "NOPE" }, { "target_z0_ohm", 50 } } );
+    fails( "check_impedance", { { "net", "SIG" }, { "target_z0_ohm", 90 }, { "differential", true } } );
 }
 
 
