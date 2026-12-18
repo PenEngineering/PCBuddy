@@ -645,10 +645,20 @@ json startRun( BOARD& aBoard, const json& aArgs )
     entry.f1 = job["f_hz"][1].get<double>() / 1e9;
     entry.notify = aArgs.value( "notify", true );
 
-    return { { "job", id },
-             { "status", "started" },
-             { "note", "Running openEMS in the background; it can take from a minute to an hour.  Call rf_sim_status "
-                       "with this job to collect it." } };
+    json out = { { "job", id },
+                 { "status", "started" },
+                 { "note", "Running openEMS in the background; it can take from a minute to an hour.  Call rf_sim_status "
+                           "with this job to collect it." } };
+
+    // get_stackup reports none for such a board, so say what the solver is using
+    if( entry.stackupAssumed )
+    {
+        out["stackup"] = { { "assumed", true }, { "dielectrics", job["dielectrics"] } };
+        out["note"] = out["note"].get<std::string>() + "  The board has no stackup, so KiCad's default for its copper count is "
+                                                        "in use; the dielectrics (mm, er, tand) are in stackup.";
+    }
+
+    return out;
 }
 
 
