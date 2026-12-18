@@ -562,4 +562,38 @@ BOOST_AUTO_TEST_CASE( ReviewDesignFindsFarCap )
 }
 
 
+BOOST_AUTO_TEST_CASE( DecouplingLoopGrowsWithDistance )
+{
+    icAndCap( 20 );
+
+    // The board has caps of its own, so look up ours
+    auto find = [&]( const json& aList ) -> const json*
+    {
+        for( const json& e : aList )
+        {
+            if( e["ref"] == "C98" )
+                return &e;
+        }
+
+        return nullptr;
+    };
+
+    json far = call( "decoupling_loops", json::object() );
+
+    BOOST_REQUIRE( find( far["caps"] ) );
+    BOOST_CHECK( find( far["above_max"] ) );
+
+    double farNh = ( *find( far["caps"] ) )["loop_nh"];
+
+    m_cap->SetPosition( VECTOR2I( mm( PX + 2 ), mm( PY ) ) );
+
+    json near = call( "decoupling_loops", json::object() );
+
+    BOOST_REQUIRE( find( near["caps"] ) );
+    BOOST_CHECK_LT( ( *find( near["caps"] ) )["loop_nh"].get<double>(), farNh / 4 );
+    BOOST_CHECK( !find( near["above_max"] ) );
+    BOOST_CHECK_THROW( call( "decoupling_loops", { { "max_nh", 0 } } ), TOOL_ERROR );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

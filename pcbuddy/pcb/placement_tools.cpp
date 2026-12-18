@@ -860,6 +860,80 @@ json alignFootprints( PCB_EDIT_SESSION& aS, const json& aArgs )
 }
 
 
+/// Self inductance in nH of a straight strip aLenMm long and aWidthMm wide of 35 um copper (Grover).
+double stripNh( double aLenMm, double aWidthMm )
+{
+    double wt = aWidthMm + 0.035;
+
+    return 0.2 * aLenMm * ( std::log( 2 * aLenMm / wt ) + 0.5 + 0.2235 * wt / aLenMm );
+}
+
+
+/// Mutual inductance in nH of two parallel strips aLenMm long, aSepMm apart; 0 once they are farther apart than long.
+double mutualNh( double aLenMm, double aSepMm )
+{
+    return std::max( 0.0, 0.2 * aLenMm * ( std::log( 2 * aLenMm / aSepMm ) - 1 + aSepMm / aLenMm ) );
+}
+
+
+json decouplingLoops( PCB_EDIT_SESSION& aS, const json& aArgs )
+{
+    BOARD& b = *aS.board;
+    double maxNh = aArgs.value( "max_nh", 2.0 );
+    auto   rounded = []( double aValue ) { return std::round( aValue * 100 ) / 100; };
+
+    if( maxNh <= 0 )
+        throw TOOL_ERROR( "decoupling_loops: max_nh must be above 0" );
+
+    json caps = json::array(), high = json::array();
+
+    for( FOOTPRINT* cap : b.Footprints() )
+    {
+        PAD* power = nullptr;
+        PAD* ground = nullptr;
+
+        if( !IsDecouplingCap( *cap ) )
+            continue;
+
+        for( PAD* pad : cap->Pads() )
+        {
+            if( isPowerNet( b, *pad ) )
+                power = pad;
+            else if( pad->GetNet() && NetRole( b, *pad->GetNet() ) == NET_ROLE::GROUND )
+                ground = pad;
+        }
+
+        PAD* powerPin = power ? nearestIcPin( b, *power ) : nullptr;
+        PAD* groundPin = ground ? nearestIcPin( b, *ground ) : nullptr;
+
+        if( !powerPin || !groundPin )
+            continue;
+
+        // The current goes cap to IC on the supply and back on the ground: two legs side by side
+        double l1 = std::max( 0.1, mmOf( dist( power->GetPosition(), powerPin->GetPosition() ) ) );
+        double l2 = std::max( 0.1, mmOf( dist( ground->GetPosition(), groundPin->GetPosition() ) ) );
+        double w1 = mmOf( std::min( power->GetSize( F_Cu ).x, power->GetSize( F_Cu ).y ) );
+        double w2 = mmOf( std::min( ground->GetSize( F_Cu ).x, ground->GetSize( F_Cu ).y ) );
+        double sep = std::max( 0.1, mmOf( dist( power->GetPosition(), ground->GetPosition() ) ) );
+        double nh = stripNh( l1, w1 ) + stripNh( l2, w2 ) - 2 * mutualNh( std::min( l1, l2 ), sep );
+        json   row = { { "ref", refOf( *cap ) }, { "power_pin", padName( *powerPin ) },
+                       { "power_pin_ref", refOf( *powerPin->GetParentFootprint() ) },
+                       { "supply_leg_mm", rounded( l1 ) }, { "ground_leg_mm", rounded( l2 ) },
+                       { "loop_nh", rounded( nh ) } };
+
+        caps.push_back( row );
+
+        if( nh > maxNh )
+            high.push_back( row );
+    }
+
+    std::sort( caps.begin(), caps.end(), []( const json& x, const json& y ) { return x["loop_nh"] > y["loop_nh"]; } );
+    std::sort( high.begin(), high.end(), []( const json& x, const json& y ) { return x["loop_nh"] > y["loop_nh"]; } );
+
+    return json{ { "caps", caps }, { "above_max", high } };
+}
+
+
 json placementReport( PCB_EDIT_SESSION& aS, const json& aArgs )
 {
     BOARD& b = *aS.board;
@@ -1123,4 +1197,14 @@ void RegisterPlacementTools( TOOL_REGISTRY& aTools, PCB_EDIT_SESSION& aS )
          "Run it before routing. Each list holds at most 100 entries.",
          R"({"type":"object","properties":{"cap_distance_mm":{"type":"number"},"edge_distance_mm":{"type":"number"}}})",
          false, [&aS]( const json& a ) { return placementReport( aS, a ); } );
+
+    add( aTools, "decoupling_loops",
+         "Estimated loop inductance in nH of each decoupling cap: the supply leg and the ground leg, each a straight "
+         "strip from the cap pad to the nearest IC pin on its net (Grover self inductance, less their mutual "
+         "inductance), so only the placement counts, not the routing. It leaves out vias and any plane under the legs, "
+         "which lower it, so read it as a bound on how good the placement can be. caps lists them worst first, "
+         "above_max those over max_nh (default 2). A cap with no power and ground pad, or no IC pin on either net, "
+         "is skipped. Run it after placement_report.",
+         R"({"type":"object","properties":{"max_nh":{"type":"number"}}})", false,
+         [&aS]( const json& a ) { return decouplingLoops( aS, a ); } );
 }
