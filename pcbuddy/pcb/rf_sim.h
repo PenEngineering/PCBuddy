@@ -46,6 +46,10 @@ nlohmann::json StartRfSim( BOARD& aBoard, const nlohmann::json& aArgs );
 /// in full.  Throws TOOL_ERROR for a run that failed or timed out; finished runs stay listed.
 nlohmann::json RfSimStatus( const nlohmann::json& aArgs );
 
+/// What rf_match does for {job, parts: [{how: series|shunt, part: L|C|R, value in nH, pF or ohm}, ...]}: the S11 of a
+/// finished one-port run seen through those parts, listed from the antenna outward.  Throws TOOL_ERROR.
+nlohmann::json RfMatch( const nlohmann::json& aArgs );
+
 /// Every run this session, as rows of job, ports, f0_ghz, f1_ghz, state (running, done, failed) and what the state
 /// has: phase and elapsed_s, or cells and the worst s11_db and s21_db, or error.
 nlohmann::json RfJobList();

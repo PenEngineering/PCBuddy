@@ -123,6 +123,9 @@ private:
 
         for( const auto* series : { &m_s11, &m_s21 } )
         {
+            if( series->empty() )
+                continue;
+
             hi = std::max( hi, *std::max_element( series->begin(), series->end() ) );
             lo = std::min( lo, *std::min_element( series->begin(), series->end() ) );
         }
@@ -222,14 +225,22 @@ private:
         };
 
         curve( m_s11, s11Colour );
-        curve( m_s21, s21Colour );
+
+        // A one-port run has no S21
+        bool twoPort = !m_s21.empty();
+
+        if( twoPort )
+            curve( m_s21, s21Colour );
 
         // Legend, top right inside the plot
-        int lx = a.plot.GetRight() - FromDIP( 120 ), ly = a.plot.y + FromDIP( 8 );
+        int lx = a.plot.GetRight() - FromDIP( twoPort ? 120 : 64 ), ly = a.plot.y + FromDIP( 8 );
 
         for( const auto& [name, colour] : { std::pair<wxString, wxColour>( wxS( "S21" ), s21Colour ),
                                             std::pair<wxString, wxColour>( wxS( "S11" ), s11Colour ) } )
         {
+            if( !twoPort && name == wxS( "S21" ) )
+                continue;
+
             dc.SetPen( wxPen( colour, std::max( 2, FromDIP( 2 ) ) ) );
             dc.DrawLine( lx, ly + FromDIP( 6 ), lx + FromDIP( 18 ), ly + FromDIP( 6 ) );
             dc.SetTextForeground( fg );
@@ -254,15 +265,21 @@ private:
             dc.DrawLine( x, a.plot.y, x, a.plot.GetBottom() );
 
             for( const auto& [db, colour] : { std::pair<double, wxColour>( m_s11[best], s11Colour ),
-                                              std::pair<double, wxColour>( m_s21[best], s21Colour ) } )
+                                              std::pair<double, wxColour>( twoPort ? m_s21[best] : m_s11[best], s21Colour ) } )
             {
+                if( !twoPort && colour == s21Colour )
+                    continue;
+
                 dc.SetPen( wxPen( bg, 2 ) );
                 dc.SetBrush( wxBrush( colour ) );
                 dc.DrawCircle( x, py( a, db ), FromDIP( 4 ) );
             }
 
-            wxString text = wxString::Format( wxS( "%.3f GHz\nS11 %.1f dB\nS21 %.2f dB" ), m_ghz[best], m_s11[best],
-                                              m_s21[best] );
+            wxString text = wxString::Format( wxS( "%.3f GHz\nS11 %.1f dB" ), m_ghz[best], m_s11[best] );
+
+            if( twoPort )
+                text += wxString::Format( wxS( "\nS21 %.2f dB" ), m_s21[best] );
+
             wxSize   ext = dc.GetMultiLineTextExtent( text );
             int      pad = FromDIP( 6 );
             int      bx = x + FromDIP( 12 ) + ext.x + 2 * pad > a.plot.GetRight() ? x - FromDIP( 12 ) - ext.x - 2 * pad
@@ -535,7 +552,10 @@ private:
             else if( state == "done" )
             {
                 status = _( "Done " ) + clock( r["elapsed_s"].get<long>() );
-                detail = wxString::Format( wxS( "S11 %.1f dB   S21 %.2f dB" ), r["s11_db"].get<double>(), r["s21_db"].get<double>() );
+                detail = wxString::Format( wxS( "S11 %.1f dB" ), r["s11_db"].get<double>() );
+
+                if( r.contains( "s21_db" ) )
+                    detail += wxString::Format( wxS( "   S21 %.2f dB" ), r["s21_db"].get<double>() );
             }
             else
             {
@@ -599,14 +619,26 @@ private:
         }
 
         m_plot->SetData( aResult["freq_ghz"].get<std::vector<double>>(), aResult["s11_db"].get<std::vector<double>>(),
-                         aResult["s21_db"].get<std::vector<double>>() );
+                         aResult.value( "s21_db", std::vector<double>() ) );
 
         const auto& rl = aResult["worst_return_loss"];
-        const auto& il = aResult["worst_insertion_loss"];
 
-        m_summary->SetLabel( wxString::Format( _( "Worst S11 %.1f dB at %.2f GHz   ·   worst S21 %.2f dB at %.2f GHz" ),
-                                               rl["s11_db"].get<double>(), rl["ghz"].get<double>(), il["s21_db"].get<double>(),
-                                               il["ghz"].get<double>() ) );
+        if( aResult.contains( "worst_insertion_loss" ) )
+        {
+            const auto& il = aResult["worst_insertion_loss"];
+
+            m_summary->SetLabel( wxString::Format( _( "Worst S11 %.1f dB at %.2f GHz   ·   worst S21 %.2f dB at %.2f GHz" ),
+                                                   rl["s11_db"].get<double>(), rl["ghz"].get<double>(),
+                                                   il["s21_db"].get<double>(), il["ghz"].get<double>() ) );
+        }
+        else
+        {
+            const auto& bm = aResult["best_match"];
+
+            m_summary->SetLabel( wxString::Format( _( "Best match S11 %.1f dB at %.2f GHz" ), bm["s11_db"].get<double>(),
+                                                   bm["ghz"].get<double>() ) );
+        }
+
         setStatus( wxString::Format( _( "%s done in %.0f s, %d cells." ), wxString::FromUTF8( aJob ),
                                      aResult["runtime_s"].get<double>(), aResult["cells"].get<int>() ) );
     }

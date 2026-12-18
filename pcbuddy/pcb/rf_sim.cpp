@@ -37,7 +37,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -56,10 +58,11 @@ constexpr auto JOB_TIMEOUT = std::chrono::minutes( 90 );
 /// Runs inside python3 with openEMS.  Reads the job, builds the model, runs it and writes result.json, or error.txt.
 /// Copper is a zero-thickness sheet at the middle of its layer, as is usual for microstrip work in openEMS.
 const char* const RUNNER = R"PY(
-import json, sys, time, traceback
+import json, os, sys, time, traceback
 import numpy as np
 
 job_path, out = sys.argv[1], sys.argv[2]
+os.dup2(os.open(out + '/log.txt', os.O_WRONLY | os.O_CREAT | os.O_TRUNC), 1)  # the engine's progress, read back for the status
 
 
 def status(text):
@@ -78,6 +81,7 @@ try:
     x0, y0, x1, y1 = j['box']
     zs = [l['z'] for l in j['layers']]
     zlo, zhi = min(zs) - j['air_mm'], max(zs) + j['air_mm']
+    lat = j['air_mm'] if j.get('far_field_hz') else 0  # air round the board, so the NF2FF box meets no copper or dielectric
 
     fdtd = openEMS(NrTS=j['max_timesteps'], EndCriteria=j['end_criteria'])
     fdtd.SetGaussExcite(fmid, fspan)
@@ -99,7 +103,7 @@ try:
         cu.AddCylinder([v['x'], v['y'], v['z0']], [v['x'], v['y'], v['z1']], radius=v['r'], priority=10)
 
     ports = []
-    hx, hy = set(j['hints_x'] + [x0, x1]), set(j['hints_y'] + [y0, y1])
+    hx, hy = set(j['hints_x'] + [x0 - lat, x0, x1, x1 + lat]), set(j['hints_y'] + [y0 - lat, y0, y1, y1 + lat])
     for n, p in enumerate(j['ports']):
         wx, wy = p["wx"] / 2, p["wy"] / 2
         start, stop = [p["x"] - wx, p["y"] - wy, p["z0"]], [p["x"] + wx, p["y"] + wy, p["z1"]]
@@ -109,9 +113,30 @@ try:
 
     er_max = max([d['er'] for d in j['dielectrics']] + [1.0])
     res = C0 / (f1 * np.sqrt(er_max)) / 1e-3 / j['cells_per_wavelength']
-    res = min(res, min(d['z1'] - d['z0'] for d in j['dielectrics']) / 4)
-    mesh.AddLine('x', sorted(hx))
-    mesh.AddLine('y', sorted(hy))
+    res = min(res, min(d['z1'] - d['z0'] for d in j['dielectrics']) / j['dielectric_cells'])
+    # Lines closer than a third of a cell force tiny timesteps for no accuracy: keep the first of each cluster, and always the ports'
+    def thin(lines, keep):
+        out = []
+        for v in sorted(set(lines) | set(keep)):
+            if out and v - out[-1] < res / 3 and v not in keep:
+                continue
+            if out and out[-1] not in keep and v - out[-1] < res / 3:
+                out.pop()
+            out.append(v)
+        return out
+    def apart(vs, fixed):  # round pad corners give vertices a hair apart; one line per 0.1 mm is enough
+        out = sorted(fixed)
+        for v in sorted(set(vs)):
+            if min(abs(v - o) for o in out) >= 0.1:
+                out.append(v)
+        return set(out)
+    keep_x, keep_y = {x0 - lat, x0, x1, x1 + lat}, {y0 - lat, y0, y1, y1 + lat}
+    for p in j['ports']:
+        keep_x.update([p["x"] - p["wx"] / 2, p["x"], p["x"] + p["wx"] / 2])
+        keep_y.update([p["y"] - p["wy"] / 2, p["y"], p["y"] + p["wy"] / 2])
+    keep_x, keep_y = apart(j['near_x'], keep_x), apart(j['near_y'], keep_y)
+    mesh.AddLine('x', thin(hx, keep_x))
+    mesh.AddLine('y', thin(hy, keep_y))
     zl = set(zs + [zlo, zhi])
     for d in j['dielectrics']:
         n = max(3, int(np.ceil((d['z1'] - d['z0']) / res)))
@@ -119,6 +144,8 @@ try:
     mesh.AddLine('z', sorted(zl))
     for axis in 'xyz':
         mesh.SmoothMeshLines(axis, res, 1.4)
+
+    nf2ff = fdtd.CreateNF2FFBox() if j.get('far_field_hz') else None
 
     cells = int(np.prod([len(mesh.GetLines(a)) - 1 for a in 'xyz']))
     if cells > j['max_cells']:
@@ -133,11 +160,36 @@ try:
     for p in ports:
         p.CalcPort(sim, f, ref_impedance=j['z0_ohm'])
     s11 = ports[0].uf_ref / ports[0].uf_inc
-    s21 = ports[1].uf_ref / ports[0].uf_inc
     db = lambda s: (20 * np.log10(np.maximum(np.abs(s), 1e-12))).tolist()
-    json.dump({'freq_ghz': (f / 1e9).tolist(), 's11_db': db(s11), 's21_db': db(s21),
-               's21_phase_deg': np.degrees(np.angle(s21)).tolist(), 'cells': cells,
-               'runtime_s': round(time.time() - t0, 1)}, open(out + '/result.json', 'w'))
+    res_out = {'freq_ghz': (f / 1e9).tolist(), 's11_db': db(s11), 's11_re': s11.real.tolist(), 's11_im': s11.imag.tolist(),
+               'z0_ohm': j['z0_ohm'], 'cells': cells}
+    if len(ports) > 1:
+        s21 = ports[1].uf_ref / ports[0].uf_inc
+        res_out['s21_db'] = db(s21)
+        res_out['s21_phase_deg'] = np.degrees(np.angle(s21)).tolist()
+    if nf2ff is not None:
+        status('far field')
+        ff = j['far_field_hz']
+        p_sweep = ports[0].P_acc.tolist()
+        ports[0].CalcPort(sim, [ff], ref_impedance=j['z0_ohm'])
+        p_acc = float(ports[0].P_acc[0])
+        theta, phi = np.arange(0.0, 181.0, 5.0), np.arange(0.0, 360.0, 45.0)
+        r = nf2ff.CalcNF2FF(sim, ff, theta, phi)
+        e2 = np.abs(r.E_norm[0]) ** 2
+        eff = float(r.Prad[0]) / p_acc if p_acc > 0 else 0.0
+        gain = float(r.Dmax[0]) * eff * e2 / np.max(e2)
+        gdb = (10 * np.log10(np.maximum(gain, 1e-4)))
+        it, ip = np.unravel_index(np.argmax(e2), e2.shape)
+        if not (np.isfinite([eff, float(r.Dmax[0]), p_acc, float(r.Prad[0])]).all() and min(float(r.Dmax[0]), p_acc, float(r.Prad[0])) > 0):
+            res_out['far_field_error'] = 'not positive and finite: accepted %g W (sweep max %g W), radiated %g W, Dmax %g' % (p_acc, max(p_sweep), float(r.Prad[0]), float(r.Dmax[0]))
+        else:
+          res_out['far_field'] = {'ghz': ff / 1e9, 'efficiency': eff, 'directivity_dbi': 10 * np.log10(float(r.Dmax[0])),
+                                'accepted_w': p_acc, 'radiated_w': float(r.Prad[0]),
+                                'peak_gain_dbi': float(gdb[it, ip]), 'peak_theta_deg': float(theta[it]),
+                                'peak_phi_deg': float(phi[ip]), 'theta_deg': theta.tolist(), 'phi_deg': phi.tolist(),
+                                'gain_dbi': gdb.T.tolist()}
+    res_out['runtime_s'] = round(time.time() - t0, 1)
+    json.dump(res_out, open(out + '/result.json', 'w'))
 except Exception as e:
     open(out + '/error.txt', 'w').write(('%s: %s' % (type(e).__name__, e)) + '\n' + traceback.format_exc()[-600:])
 )PY";
@@ -294,16 +346,23 @@ json RfJobGeometry( BOARD& aBoard, const json& aArgs )
 {
     std::vector<std::string> names = aArgs.at( "ports" ).get<std::vector<std::string>>();
 
-    if( names.size() != 2 )
-        throw TOOL_ERROR( "simulate_rf: give exactly two ports, as pads like J1.1" );
+    if( names.empty() || names.size() > 2 )
+        throw TOOL_ERROR( "simulate_rf: give one or two ports, as pads like J1.1" );
 
     double f0 = aArgs.at( "freq_start_ghz" ).get<double>() * 1e9;
     double f1 = aArgs.at( "freq_stop_ghz" ).get<double>() * 1e9;
-    double margin = aArgs.value( "margin_mm", 3.0 );
+    double farGhz = aArgs.value( "far_field_ghz", 0.0 );
+    bool   quick = aArgs.value( "quick", false );
+    // A far-field run needs room for the near field: a tenth of a wavelength unless told otherwise
+    double room = farGhz > 0 ? std::max( 3.0, 29.98 / farGhz ) : 3.0;
+    double margin = aArgs.value( "margin_mm", room );
     int    points = aArgs.value( "points", 101 );
 
     if( f0 <= 0 || f1 <= f0 )
         throw TOOL_ERROR( "simulate_rf: freq_stop_ghz must be above freq_start_ghz, which must be above 0" );
+
+    if( farGhz < 0 || ( farGhz > 0 && ( farGhz * 1e9 < f0 || farGhz * 1e9 > f1 ) ) )
+        throw TOOL_ERROR( "simulate_rf: far_field_ghz must lie inside the simulated band" );
 
     if( margin < 0.5 || points < 2 || points > 2001 )
         throw TOOL_ERROR( "simulate_rf: margin_mm must be at least 0.5 and points from 2 to 2001" );
@@ -449,6 +508,28 @@ json RfJobGeometry( BOARD& aBoard, const json& aArgs )
         }
     }
 
+    // A pour edge a clearance away from a pad must get its own mesh line, or the pour snaps onto the pad and shorts the port
+    std::vector<double> nearX, nearY;
+
+    for( const json& port : ports )
+    {
+        for( const json& layer : layers )
+        {
+            for( const json& ring : layer["polys"] )
+            {
+                for( const json& p : ring )
+                {
+                    if( std::hypot( p[0].get<double>() - port["x"].get<double>(),
+                                    p[1].get<double>() - port["y"].get<double>() ) < 2.0 )
+                    {
+                        nearX.push_back( p[0] );
+                        nearY.push_back( p[1] );
+                    }
+                }
+            }
+        }
+    }
+
     json vias = json::array();
 
     for( PCB_TRACK* t : aBoard.Tracks() )
@@ -479,8 +560,10 @@ json RfJobGeometry( BOARD& aBoard, const json& aArgs )
              { "points", points },
              { "z0_ohm", aArgs.value( "z0_ohm", 50.0 ) },
              { "box", { rounded( x0 ), rounded( -yBot ), rounded( x1 ), rounded( -yTop ) } },
-             { "air_mm", aArgs.value( "air_mm", 3.0 ) },
-             { "cells_per_wavelength", aArgs.value( "cells_per_wavelength", 20 ) },
+             { "air_mm", aArgs.value( "air_mm", room ) },
+             { "far_field_hz", farGhz * 1e9 },
+             { "cells_per_wavelength", aArgs.value( "cells_per_wavelength", quick ? 10 : 20 ) },
+             { "dielectric_cells", quick ? 2 : 4 },
              { "max_cells", aArgs.value( "max_cells", 15000000 ) },
              { "max_timesteps", aArgs.value( "max_timesteps", 300000 ) },
              { "end_criteria", aArgs.value( "end_criteria", 1e-3 ) },
@@ -490,6 +573,8 @@ json RfJobGeometry( BOARD& aBoard, const json& aArgs )
              { "layers", layers },
              { "vias", vias },
              { "ports", ports },
+             { "near_x", nearX },
+             { "near_y", nearY },
              { "hints_x", std::vector<double>( hintX.begin(), hintX.end() ) },
              { "hints_y", std::vector<double>( hintY.begin(), hintY.end() ) } };
 }
@@ -640,7 +725,11 @@ json startRun( BOARD& aBoard, const json& aArgs )
     entry.dir = dir;
     entry.start = std::chrono::steady_clock::now();
     entry.stackupAssumed = job.value( "stackup_assumed", false );
-    entry.label = aArgs["ports"][0].get<std::string>() + " to " + aArgs["ports"][1].get<std::string>();
+    entry.label = aArgs["ports"][0].get<std::string>();
+
+    if( aArgs["ports"].size() > 1 )
+        entry.label += " to " + aArgs["ports"][1].get<std::string>();
+
     entry.f0 = job["f_hz"][0].get<double>() / 1e9;
     entry.f1 = job["f_hz"][1].get<double>() / 1e9;
     entry.notify = aArgs.value( "notify", true );
@@ -670,9 +759,13 @@ json thin( const json& aResult )
 
     for( size_t i = 0; i < n; i += step )
     {
-        rows.push_back( { { "ghz", rounded( aResult["freq_ghz"][i].get<double>() ) },
-                          { "s11_db", std::round( aResult["s11_db"][i].get<double>() * 10 ) / 10 },
-                          { "s21_db", std::round( aResult["s21_db"][i].get<double>() * 10 ) / 10 } } );
+        json row = { { "ghz", rounded( aResult["freq_ghz"][i].get<double>() ) },
+                     { "s11_db", std::round( aResult["s11_db"][i].get<double>() * 10 ) / 10 } };
+
+        if( aResult.contains( "s21_db" ) )
+            row["s21_db"] = std::round( aResult["s21_db"][i].get<double>() * 10 ) / 10;
+
+        rows.push_back( row );
     }
 
     return rows;
@@ -719,14 +812,13 @@ void advance( JOB& job )
         fs::remove_all( job.dir );
 
         const auto& s11 = r["s11_db"];
-        const auto& s21 = r["s21_db"];
         size_t      worst = size_t( std::max_element( s11.begin(), s11.end() ) - s11.begin() );
-        size_t      loss = size_t( std::min_element( s21.begin(), s21.end() ) - s21.begin() );
+        size_t      best = size_t( std::min_element( s11.begin(), s11.end() ) - s11.begin() );
 
         job.result = { { "status", "done" },
                        { "points", thin( r ) },
                        { "worst_return_loss", { { "ghz", rounded( r["freq_ghz"][worst].get<double>() ) }, { "s11_db", s11[worst] } } },
-                       { "worst_insertion_loss", { { "ghz", rounded( r["freq_ghz"][loss].get<double>() ) }, { "s21_db", s21[loss] } } },
+                       { "best_match", { { "ghz", rounded( r["freq_ghz"][best].get<double>() ) }, { "s11_db", s11[best] } } },
                        { "cells", r["cells"] },
                        { "runtime_s", r["runtime_s"] },
                        { "assumed", { "Copper is a zero-thickness sheet in the middle of its layer",
@@ -735,8 +827,30 @@ void advance( JOB& job )
                                       "transition is part of the result",
                                       "Open boundaries (PML); the region is cropped around the ports' nets" } },
                        { "freq_ghz", r["freq_ghz"] },
-                       { "s11_db", s11 },
-                       { "s21_db", s21 } };
+                       { "s11_re", r["s11_re"] },
+                       { "s11_im", r["s11_im"] },
+                       { "z0_ohm", r["z0_ohm"] },
+                       { "s11_db", s11 } };
+
+        if( r.contains( "s21_db" ) )
+        {
+            const auto& s21 = r["s21_db"];
+            size_t      loss = size_t( std::min_element( s21.begin(), s21.end() ) - s21.begin() );
+
+            job.result["s21_db"] = s21;
+            job.result["worst_insertion_loss"] = { { "ghz", rounded( r["freq_ghz"][loss].get<double>() ) }, { "s21_db", s21[loss] } };
+        }
+
+        if( r.contains( "far_field" ) )
+        {
+            job.result["far_field"] = r["far_field"];
+            job.result["assumed"].push_back( "Far field is sampled every 5 degrees in 8 cuts; efficiency is radiated power over the "
+                                             "power the port accepts, so it includes conductor and dielectric loss but not a "
+                                             "matching network, enclosure, battery or the rest of the board outside the cropped region" );
+        }
+
+        if( r.contains( "far_field_error" ) )
+            job.result["far_field_error"] = "The far field could not be computed: " + r["far_field_error"].get<std::string>();
 
         if( job.stackupAssumed )
             job.result["assumed"].push_back( "The board has no stackup, so KiCad's default for its copper count was used (FR4, 1.6 mm); "
@@ -759,9 +873,63 @@ void advance( JOB& job )
 }
 
 
+/// What the solver is doing; while it steps, how far it has got.  The excitation length is the least it can take: after
+/// it the fields still have to die away, which takes as long again or more.
 std::string phaseOf( const JOB& job )
 {
-    return fs::exists( job.dir / "status.txt" ) ? readFile( job.dir / "status.txt" ) : "meshing";
+    std::string phase = fs::exists( job.dir / "status.txt" ) ? readFile( job.dir / "status.txt" ) : "meshing";
+
+    if( phase.rfind( "running", 0 ) != 0 || !fs::exists( job.dir / "log.txt" ) )
+        return phase;
+
+    std::string log = readFile( job.dir / "log.txt" );
+    auto        after = [&]( const char* aKey ) -> const char*
+    {
+        size_t at = log.rfind( aKey );
+
+        return at == std::string::npos ? nullptr : log.c_str() + at + std::strlen( aKey );
+    };
+    const char* step = after( "Timestep:" );
+    const char* exc = after( "Excitation signal length is:" );
+    const char* energy = after( "Energy:" );
+    const char* rate = after( "s/TS" );
+
+    if( !step || !exc )
+        return phase;
+
+    long   done = std::atol( step ), need = std::atol( exc );
+    double perStep = 0;
+
+    if( rate )
+    {
+        const char* open = rate;
+
+        while( open > log.c_str() && *open != '(' )
+            --open;
+
+        perStep = std::atof( open + 1 );
+    }
+
+    phase += ", step " + std::to_string( done ) + " of at least " + std::to_string( need );
+
+    if( done < need && perStep > 0 )
+        phase += " (" + std::to_string( long( ( need - done ) * perStep / 60 ) + 1 ) + " min to go at least)";
+    else if( energy )
+    {
+        const char* db = std::strchr( energy, '(' );
+
+        if( db )
+        {
+            double sign = 1;
+
+            for( ++db; *db == ' ' || *db == '-'; ++db )
+                sign = *db == '-' ? -1 : sign;
+
+            phase += ", fields " + std::to_string( long( sign * std::atof( db ) ) ) + " dB from their peak, stopping when they die away";
+        }
+    }
+
+    return phase;
 }
 
 
@@ -795,7 +963,15 @@ json status( const json& aArgs )
         {
             out.erase( "freq_ghz" );
             out.erase( "s11_db" );
+            out.erase( "s11_re" );
+            out.erase( "s11_im" );
             out.erase( "s21_db" );
+
+            if( out.contains( "far_field" ) )
+            {
+                for( const char* key : { "theta_deg", "phi_deg", "gain_dbi" } )
+                    out["far_field"].erase( key );
+            }
         }
 
         return out;
@@ -811,6 +987,65 @@ json status( const json& aArgs )
 json StartRfSim( BOARD& aBoard, const json& aArgs )
 {
     return startRun( aBoard, aArgs );
+}
+
+
+/// A finished one-port run seen through lumped parts listed from the antenna outward, so a matching network is tried
+/// in a moment instead of in a new run.
+json RfMatch( const json& aArgs )
+{
+    auto it = jobs().find( aArgs.at( "job" ).get<std::string>() );
+
+    if( it == jobs().end() )
+        throw TOOL_ERROR( "rf_match: no such job" );
+
+    advance( it->second );
+
+    const json& r = it->second.result;
+
+    if( it->second.state != "done" || !r.contains( "s11_re" ) )
+        throw TOOL_ERROR( "rf_match: the job has not finished" );
+
+    if( r.contains( "s21_db" ) )
+        throw TOOL_ERROR( "rf_match: the job has two ports; it needs a one-port antenna run" );
+
+    const json& parts = aArgs.at( "parts" );
+    double      z0 = r["z0_ohm"].get<double>();
+    size_t      n = r["freq_ghz"].size();
+    json        out = { { "freq_ghz", r["freq_ghz"] }, { "s11_db", json::array() } };
+    size_t      best = 0;
+
+    for( size_t i = 0; i < n; ++i )
+    {
+        using cplx = std::complex<double>;
+        double w = 2 * M_PI * r["freq_ghz"][i].get<double>() * 1e9;
+        cplx   g( r["s11_re"][i].get<double>(), r["s11_im"][i].get<double>() );
+        cplx   z = z0 * ( 1.0 + g ) / ( 1.0 - g );
+
+        for( const json& p : parts )
+        {
+            std::string how = p.at( "how" ).get<std::string>(), part = p.at( "part" ).get<std::string>();
+            double      v = p.at( "value" ).get<double>();
+            cplx        zp = part == "L" ? cplx( 0, w * v * 1e-9 ) : part == "C" ? cplx( 0, -1 / ( w * v * 1e-12 ) ) : cplx( v, 0 );
+
+            if( how == "series" )
+                z += zp;
+            else
+                z = 1.0 / ( 1.0 / z + 1.0 / zp );
+        }
+
+        double db = 20 * std::log10( std::max( std::abs( ( z - z0 ) / ( z + z0 ) ), 1e-12 ) );
+
+        out["s11_db"].push_back( db );
+
+        if( db < out["s11_db"][best].get<double>() )
+            best = i;
+    }
+
+    return { { "points", thin( out ) },
+             { "best_match", { { "ghz", rounded( out["freq_ghz"][best].get<double>() ) }, { "s11_db", out["s11_db"][best] } } },
+             { "note", "Ideal lossless parts with no parasitics, in the order given from the antenna outward; "
+                       "the simulated S11 is seen at the port's pad, so parts already between that pad and the radio belong in the list." } };
 }
 
 
@@ -840,7 +1075,12 @@ json RfJobList()
             row["elapsed_s"] = job.runtime;
             row["cells"] = job.result["cells"];
             row["s11_db"] = job.result["worst_return_loss"]["s11_db"];
-            row["s21_db"] = job.result["worst_insertion_loss"]["s21_db"];
+
+            if( job.result.contains( "worst_insertion_loss" ) )
+                row["s21_db"] = job.result["worst_insertion_loss"]["s21_db"];
+
+            if( job.result.contains( "far_field" ) )
+                row["efficiency"] = job.result["far_field"]["efficiency"];
         }
         else
         {
@@ -876,7 +1116,8 @@ std::vector<std::string> RfTakeFinished()
             const json& r = job.result;
 
             what += "finished: worst S11 " + std::to_string( r["worst_return_loss"]["s11_db"].get<double>() ).substr( 0, 6 )
-                    + " dB at " + std::to_string( r["worst_return_loss"]["ghz"].get<double>() ).substr( 0, 5 ) + " GHz. "
+                    + " dB at " + std::to_string( r["worst_return_loss"]["ghz"].get<double>() ).substr( 0, 5 ) + " GHz"
+                    + ( r.contains( "far_field" ) ? ", radiation efficiency " + std::to_string( 100 * r["far_field"]["efficiency"].get<double>() ).substr( 0, 4 ) + " %. " : ". " )
                     + "Call rf_sim_status for the full result and report it.";
         }
         else
@@ -898,7 +1139,8 @@ void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession )
     start.name = "simulate_rf";
     start.description =
             "Full-wave (openEMS FDTD) S-parameters between two pads: S11 return loss and S21 insertion loss over a "
-            "frequency range. Starts a background run and returns a job; collect it with rf_sim_status. The model is "
+            "frequency range, or with one pad (an antenna feed) S11 alone, and with far_field_ghz the radiation efficiency, "
+            "directivity and peak gain at that frequency. Starts a background run and returns a job; collect it with rf_sim_status. The model is "
             "the copper, vias and stackup (permittivity and loss tangent) cropped around the two pads' nets plus "
             "margin_mm. The port is a lumped 50 ohm source between each pad and the reference plane, the next copper "
             "layer in from the pad's layer unless reference_layer names one, so the pad transition is part of the "
@@ -906,17 +1148,19 @@ void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession )
             "short line at 1 to 3 GHz and far longer for a big region or a high top frequency; a model over max_cells "
             "(default 15 million) is refused, so shrink the region or lower the top frequency. The first call "
             "builds openEMS in the background when it is missing (15 to 30 minutes, once); it then returns status "
-            "installing, so tell the user and call again later. Use it for what calc_impedance cannot give: stubs, vias, bends, coupling, feed "
+            "installing, so tell the user and call again later. quick: true meshes coarsely for tuning runs, many times faster and a few percent less exact on resonance; confirm the final design without it. Use it for what calc_impedance cannot give: stubs, vias, bends, coupling, feed "
             "transitions. A straight 50 ohm line reads about -21 dB S11 and -0.2 dB S21; trust S21 to a few tenths of a dB and S11 only down to about -20 dB.";
     start.inputSchema = json::parse( R"({"type":"object","required":["ports","freq_start_ghz","freq_stop_ghz"],"properties":{
-            "ports":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,
-                     "description":"Two pads, like [\"J1.1\",\"U1.2\"]"},
+            "ports":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":2,
+                     "description":"Two pads like [\"J1.1\",\"U1.2\"] for S11 and S21, or one pad (an antenna feed) for S11 alone"},
+            "far_field_ghz":{"type":"number","description":"Also compute the radiation pattern, gain and efficiency at this frequency, inside the band. Gives the region room of a tenth of a wavelength unless margin_mm is set; set margin_mm so the ground plane is included"},
             "freq_start_ghz":{"type":"number"},"freq_stop_ghz":{"type":"number"},
             "points":{"type":"integer","description":"Frequencies reported, default 101"},
             "reference_layer":{"type":"string"},
             "margin_mm":{"type":"number","description":"Copper kept around the nets, default 3"},
             "z0_ohm":{"type":"number","description":"Port impedance, default 50"},
-            "max_cells":{"type":"integer"},"cells_per_wavelength":{"type":"integer"}}})" );
+            "max_cells":{"type":"integer"},"cells_per_wavelength":{"type":"integer"},
+            "quick":{"type":"boolean","description":"Coarse mesh for tuning: many times faster, resonance a few percent less exact"}}})" );
     start.domain = TOOL_DOMAIN::PCB;
     start.run = [&aSession]( const json& aArgs )
     {
@@ -952,4 +1196,32 @@ void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession )
     };
 
     aTools.Register( std::move( poll ) );
+
+    PCBUDDY_TOOL match;
+
+    match.name = "rf_match";
+    match.description = "Try a matching network on a finished one-port simulate_rf run without simulating again: the "
+                        "antenna's S11 seen through lumped parts listed from the antenna outward (series or shunt L in "
+                        "nH, C in pF, R in ohm), with the best match in the band.  Instant, so tune values by calling it "
+                        "again.  Parts are ideal; list the parts already between the simulated pad and the radio too.";
+    match.inputSchema = json::parse( R"({"type":"object","required":["job","parts"],"properties":{
+            "job":{"type":"string"},
+            "parts":{"type":"array","items":{"type":"object","required":["how","part","value"],"properties":{
+                "how":{"type":"string","enum":["series","shunt"]},
+                "part":{"type":"string","enum":["L","C","R"]},
+                "value":{"type":"number"}}}}}})" );
+    match.domain = TOOL_DOMAIN::PCB;
+    match.run = []( const json& aArgs )
+    {
+        try
+        {
+            return RfMatch( aArgs );
+        }
+        catch( const json::exception& e )
+        {
+            throw TOOL_ERROR( std::string( "rf_match: bad arguments: " ) + e.what() );
+        }
+    };
+
+    aTools.Register( std::move( match ) );
 }

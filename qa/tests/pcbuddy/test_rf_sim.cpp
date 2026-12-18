@@ -18,6 +18,7 @@
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <pcbnew_utils/board_file_utils.h>
 
 #include <board.h>
 #include <board_design_settings.h>
@@ -35,6 +36,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <thread>
 
 using json = nlohmann::json;
@@ -178,6 +180,38 @@ BOOST_AUTO_TEST_CASE( BadArgumentsAreRefused )
 }
 
 
+BOOST_AUTO_TEST_CASE( OnePortFarFieldGivesRoomForTheNearField )
+{
+    line( 20 );
+
+    json one = args();
+    one["ports"] = { "J1.1" };
+    one["far_field_ghz"] = 1.5;
+
+    json job = RfJobGeometry( m_board, one );
+
+    BOOST_CHECK_EQUAL( job["ports"].size(), 1u );
+    BOOST_CHECK_CLOSE( job["far_field_hz"].get<double>(), 1.5e9, 1e-6 );
+    BOOST_CHECK_CLOSE( job["air_mm"].get<double>(), 29.98 / 1.5, 0.01 );
+
+    // Without a far field the air stays at its old default
+    BOOST_CHECK_CLOSE( RfJobGeometry( m_board, args() )["air_mm"].get<double>(), 3.0, 1e-6 );
+
+    json coarse = args();
+
+    coarse["quick"] = true;
+    BOOST_CHECK_EQUAL( RfJobGeometry( m_board, coarse )["cells_per_wavelength"], 10 );
+    BOOST_CHECK_EQUAL( RfJobGeometry( m_board, args() )["cells_per_wavelength"], 20 );
+
+    one["far_field_ghz"] = 5;
+    BOOST_CHECK_THROW( RfJobGeometry( m_board, one ), TOOL_ERROR );
+
+    one["ports"] = json::array();
+    one["far_field_ghz"] = 1.5;
+    BOOST_CHECK_THROW( RfJobGeometry( m_board, one ), TOOL_ERROR );
+}
+
+
 BOOST_AUTO_TEST_CASE( NoReferencePlaneIsRefused )
 {
     line( 20, 3.0, false );
@@ -223,6 +257,104 @@ BOOST_AUTO_TEST_CASE( StraightLineNearFiftyOhmPassesSignal )
 
     BOOST_CHECK_GT( r["worst_insertion_loss"]["s21_db"].get<double>(), -0.5 );
     BOOST_CHECK_LT( r["worst_return_loss"]["s11_db"].get<double>(), -15.0 );
+}
+
+
+/// One pad and a far field: S11 alone comes back, with a radiation efficiency that is a plausible fraction.
+BOOST_AUTO_TEST_CASE( OnePortRunGivesFarField )
+{
+    if( std::system( "python3 -c 'import openEMS, CSXCAD' >/dev/null 2>&1" ) != 0 )
+        return; // no openEMS here
+
+    line( 20 );
+
+    TOOL_REGISTRY tools;
+    RegisterRfSimTools( tools, m_session );
+
+    json one = args();
+    one["ports"] = { "J1.1" };
+    one["far_field_ghz"] = 1.5;
+    one["notify"] = false;
+
+    json started = tools.Find( "simulate_rf" )->run( one );
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes( 30 );
+    json r;
+
+    do
+    {
+        std::this_thread::sleep_for( std::chrono::seconds( 2 ) );
+        r = tools.Find( "rf_sim_status" )->run( { { "job", started["job"] } } );
+    } while( r["status"] == "running" && std::chrono::steady_clock::now() < deadline );
+
+    BOOST_REQUIRE_EQUAL( r["status"], "done" );
+    BOOST_CHECK( !r.contains( "worst_insertion_loss" ) );
+    BOOST_REQUIRE( r.contains( "far_field" ) );
+
+    double eff = r["far_field"]["efficiency"].get<double>();
+
+    BOOST_CHECK_GT( eff, 0.0 );
+    BOOST_CHECK_LT( eff, 1.3 );
+    BOOST_CHECK_GT( r["far_field"]["directivity_dbi"].get<double>(), 0.0 );
+    BOOST_CHECK( !r["far_field"].contains( "gain_dbi" ) );
+
+    json full = tools.Find( "rf_sim_status" )->run( { { "job", started["job"] }, { "full", true } } );
+
+    BOOST_CHECK_EQUAL( full["far_field"]["gain_dbi"].size(), 8u );
+    BOOST_CHECK_EQUAL( full["far_field"]["gain_dbi"][0].size(), 37u );
+
+    // No parts leaves the simulated S11 as it was; a series 100 ohm changes it
+    json bare = tools.Find( "rf_match" )->run( { { "job", started["job"] }, { "parts", json::array() } } );
+
+    BOOST_CHECK_CLOSE( bare["best_match"]["s11_db"].get<double>(), r["best_match"]["s11_db"].get<double>(), 0.5 );
+
+    json part = tools.Find( "rf_match" )->run(
+            { { "job", started["job"] }, { "parts", { { { "how", "series" }, { "part", "R" }, { "value", 100.0 } } } } } );
+
+    BOOST_CHECK_NE( part["best_match"]["s11_db"], bare["best_match"]["s11_db"] );
+    BOOST_CHECK_THROW( tools.Find( "rf_match" )->run( { { "job", "nope" }, { "parts", json::array() } } ), TOOL_ERROR );
+}
+
+
+/// Lab: PCBUDDY_RF_PCB is a board, PCBUDDY_RF_ARGS a json file of simulate_rf arguments and PCBUDDY_RF_OUT where the
+/// full result goes.  Without all three it does nothing.
+BOOST_AUTO_TEST_CASE( RunBoard )
+{
+    const char* pcb = std::getenv( "PCBUDDY_RF_PCB" );
+    const char* argsPath = std::getenv( "PCBUDDY_RF_ARGS" );
+    const char* outPath = std::getenv( "PCBUDDY_RF_OUT" );
+
+    if( !pcb || !argsPath || !outPath )
+        return;
+
+    std::unique_ptr<BOARD> board = KI_TEST::ReadBoardFromFileOrStream( pcb );
+    ROUTING_SESSION        session;
+    TOOL_REGISTRY          tools;
+
+    BOOST_REQUIRE( board );
+    session.board = board.get();
+    RegisterRfSimTools( tools, session );
+
+    json args = json::parse( std::ifstream( argsPath ) );
+
+    if( std::getenv( "PCBUDDY_RF_GEOMETRY" ) )
+    {
+        std::ofstream( outPath ) << RfJobGeometry( *board, args ).dump( 1 );
+        return;
+    }
+
+    json started = tools.Find( "simulate_rf" )->run( args );
+    json r = started;
+
+    BOOST_TEST_MESSAGE( started.dump() );
+
+    while( r["status"] == "started" || r["status"] == "running" )
+    {
+        std::this_thread::sleep_for( std::chrono::seconds( 5 ) );
+        r = tools.Find( "rf_sim_status" )->run( { { "job", started["job"] }, { "full", true } } );
+        BOOST_TEST_MESSAGE( r.value( "phase", "" ) );
+    }
+
+    std::ofstream( outPath ) << r.dump( 1 );
 }
 
 
