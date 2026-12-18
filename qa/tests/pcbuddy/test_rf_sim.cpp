@@ -202,12 +202,23 @@ BOOST_AUTO_TEST_CASE( StraightLineNearFiftyOhmPassesSignal )
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes( 20 );
 
+    // The list is what the UI polls; a run that ends is handed to the agent once
+    auto state = [&]() { return RfJobList()[0]["state"].get<std::string>(); };
+
     do
     {
         std::this_thread::sleep_for( std::chrono::seconds( 2 ) );
-        r = tools.Find( "rf_sim_status" )->run( { { "job", started["job"] } } );
-    } while( r["status"] == "running" && std::chrono::steady_clock::now() < deadline );
+    } while( state() == "running" && std::chrono::steady_clock::now() < deadline );
 
+    BOOST_REQUIRE_EQUAL( state(), "done" );
+
+    auto notes = RfTakeFinished();
+
+    BOOST_REQUIRE_EQUAL( notes.size(), 1u );
+    BOOST_CHECK( notes[0].find( started["job"].get<std::string>() ) != std::string::npos );
+    BOOST_CHECK( RfTakeFinished().empty() );
+
+    r = tools.Find( "rf_sim_status" )->run( { { "job", started["job"] } } );
     BOOST_REQUIRE_EQUAL( r["status"], "done" );
 
     BOOST_CHECK_GT( r["worst_insertion_loss"]["s21_db"].get<double>(), -0.5 );

@@ -27,6 +27,7 @@
 #include <wx/button.h>
 #include <wx/choice.h>
 #include <wx/dcbuffer.h>
+#include <wx/listctrl.h>
 #include <wx/panel.h>
 #include <wx/settings.h>
 #include <wx/sizer.h>
@@ -281,14 +282,6 @@ private:
 };
 
 
-enum class STATE
-{
-    IDLE,
-    INSTALLING,
-    RUNNING
-};
-
-
 class RF_PAGE : public wxPanel
 {
 public:
@@ -329,6 +322,15 @@ public:
 
         main->Add( form, 0, wxEXPAND | wxALL, FromDIP( 10 ) );
 
+        m_jobs = new wxListCtrl( this, wxID_ANY, wxDefaultPosition, wxSize( -1, FromDIP( 96 ) ),
+                                 wxLC_REPORT | wxLC_SINGLE_SEL | wxBORDER_THEME );
+        m_jobs->AppendColumn( _( "Run" ), wxLIST_FORMAT_LEFT, FromDIP( 46 ) );
+        m_jobs->AppendColumn( _( "Ports" ), wxLIST_FORMAT_LEFT, FromDIP( 120 ) );
+        m_jobs->AppendColumn( _( "GHz" ), wxLIST_FORMAT_LEFT, FromDIP( 90 ) );
+        m_jobs->AppendColumn( _( "Status" ), wxLIST_FORMAT_LEFT, FromDIP( 90 ) );
+        m_jobs->AppendColumn( _( "Result" ), wxLIST_FORMAT_LEFT, FromDIP( 200 ) );
+        main->Add( m_jobs, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP( 10 ) );
+
         m_plot = new RF_PLOT( this );
         main->Add( m_plot, 1, wxEXPAND | wxLEFT | wxRIGHT, FromDIP( 10 ) );
 
@@ -350,6 +352,15 @@ public:
         m_net->Bind( wxEVT_CHOICE, [this]( wxCommandEvent& ) { fillPads(); } );
         m_run->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) { run(); } );
         Bind( wxEVT_TIMER, [this]( wxTimerEvent& ) { tick(); } );
+        m_jobs->Bind( wxEVT_LIST_ITEM_SELECTED,
+                      [this]( wxListEvent& aEvent )
+                      {
+                          if( !m_refreshing )
+                              open( m_jobs->GetItemText( aEvent.GetIndex() ).utf8_string() );
+                      } );
+
+        refresh();
+        m_timer.Start( 1500 );
     }
 
     ~RF_PAGE() override { m_timer.Stop(); }
@@ -421,15 +432,9 @@ private:
         }
     }
 
-    void busy( STATE aState )
+    static wxString clock( long aSeconds )
     {
-        m_state = aState;
-        m_run->Enable( aState == STATE::IDLE );
-
-        if( aState == STATE::IDLE )
-            m_timer.Stop();
-        else
-            m_timer.Start( aState == STATE::RUNNING ? 1500 : 10000 );
+        return wxString::Format( wxS( "%ld:%02ld" ), aSeconds / 60, aSeconds % 60 );
     }
 
     void run()
@@ -448,12 +453,12 @@ private:
             return;
         }
 
+        // The agent is told when its own runs end, not this one: the person is looking at it
         m_args = { { "ports", { m_port1->GetStringSelection().utf8_string(), m_port2->GetStringSelection().utf8_string() } },
                    { "freq_start_ghz", f0 },
-                   { "freq_stop_ghz", f1 } };
+                   { "freq_stop_ghz", f1 },
+                   { "notify", false } };
 
-        m_plot->Clear();
-        m_summary->SetLabel( wxEmptyString );
         start();
     }
 
@@ -462,19 +467,22 @@ private:
     {
         try
         {
-            wxBusyCursor busyCursor;
+            wxBusyCursor   busyCursor;
             nlohmann::json r = StartRfSim( *m_frame->GetBoard(), m_args );
 
-            if( r["status"] == "installing" )
+            m_installing = r["status"] == "installing";
+
+            if( m_installing )
             {
                 setStatus( _( "Building openEMS, once, 15 to 30 minutes. The run starts when it is ready." ) );
-                busy( STATE::INSTALLING );
                 return;
             }
 
-            m_job = r["job"].get<std::string>();
-            setStatus( _( "Running openEMS…" ) );
-            busy( STATE::RUNNING );
+            m_watch = m_selected = r["job"].get<std::string>();
+            m_plot->Clear();
+            m_summary->SetLabel( wxEmptyString );
+            setStatus( wxString::Format( _( "Started %s." ), wxString::FromUTF8( m_watch ) ) );
+            refresh();
         }
         catch( const TOOL_ERROR& e )
         {
@@ -489,34 +497,89 @@ private:
     void fail( const std::string& aMessage )
     {
         // The first line says what went wrong; the rest is a log tail
+        m_installing = false;
         setStatus( wxString::FromUTF8( aMessage.substr( 0, aMessage.find( '\n' ) ) ) );
-        busy( STATE::IDLE );
     }
 
     void tick()
     {
-        if( m_state == STATE::INSTALLING )
-        {
+        // A pending install is retried about every ten seconds
+        if( m_installing && ++m_waits % 7 == 0 )
             start();
-            return;
+
+        refresh();
+    }
+
+    /// Brings the list up to date with every run, the agent's included, and opens the one this page started when it ends.
+    void refresh()
+    {
+        nlohmann::json rows = RfJobList();
+        bool           watched = false;
+
+        m_refreshing = true;
+
+        while( int( rows.size() ) < m_jobs->GetItemCount() )
+            m_jobs->DeleteItem( m_jobs->GetItemCount() - 1 );
+
+        for( long i = 0; i < long( rows.size() ); ++i )
+        {
+            const nlohmann::json& r = rows[i];
+            std::string           id = r["job"], state = r["state"];
+            wxString              status, detail;
+
+            if( state == "running" )
+            {
+                status = _( "Running " ) + clock( r["elapsed_s"].get<long>() );
+                detail = wxString::FromUTF8( r["phase"].get<std::string>() ).Trim();
+            }
+            else if( state == "done" )
+            {
+                status = _( "Done " ) + clock( r["elapsed_s"].get<long>() );
+                detail = wxString::Format( wxS( "S11 %.1f dB   S21 %.2f dB" ), r["s11_db"].get<double>(), r["s21_db"].get<double>() );
+            }
+            else
+            {
+                status = _( "Failed" );
+                detail = wxString::FromUTF8( r["error"].get<std::string>() );
+            }
+
+            if( i >= m_jobs->GetItemCount() )
+                m_jobs->InsertItem( i, wxString::FromUTF8( id ) );
+
+            m_jobs->SetItem( i, 0, wxString::FromUTF8( id ) );
+            m_jobs->SetItem( i, 1, wxString::FromUTF8( r["ports"].get<std::string>() ) );
+            m_jobs->SetItem( i, 2, wxString::Format( wxS( "%g – %g" ), r["f0_ghz"].get<double>(), r["f1_ghz"].get<double>() ) );
+            m_jobs->SetItem( i, 3, status );
+            m_jobs->SetItem( i, 4, detail );
+            m_jobs->SetItemState( i, id == m_selected ? wxLIST_STATE_SELECTED : 0, wxLIST_STATE_SELECTED );
+
+            watched = watched || ( id == m_watch && state != "running" );
         }
+
+        m_refreshing = false;
+
+        if( watched )
+        {
+            std::string id = m_watch;
+
+            m_watch.clear();
+            open( id );
+        }
+    }
+
+    /// Plots a finished run, or says why one failed.
+    void open( const std::string& aJob )
+    {
+        m_selected = aJob;
 
         try
         {
-            nlohmann::json r = RfSimStatus( { { "job", m_job }, { "full", true } } );
-
-            if( r["status"] == "running" )
-            {
-                setStatus( wxString::Format( _( "Running openEMS… %s, %d s" ), wxString::FromUTF8( r["phase"].get<std::string>() ),
-                                             r["elapsed_s"].get<int>() ) );
-                return;
-            }
-
-            show( r );
-            busy( STATE::IDLE );
+            show( aJob, RfSimStatus( { { "job", aJob }, { "full", true } } ) );
         }
         catch( const TOOL_ERROR& e )
         {
+            m_plot->Clear();
+            m_summary->SetLabel( wxEmptyString );
             fail( e.what() );
         }
         catch( const nlohmann::json::exception& e )
@@ -525,8 +588,16 @@ private:
         }
     }
 
-    void show( const nlohmann::json& aResult )
+    void show( const std::string& aJob, const nlohmann::json& aResult )
     {
+        if( aResult["status"] != "done" )
+        {
+            m_plot->Clear();
+            m_summary->SetLabel( wxEmptyString );
+            setStatus( wxString::Format( _( "%s is still running." ), wxString::FromUTF8( aJob ) ) );
+            return;
+        }
+
         m_plot->SetData( aResult["freq_ghz"].get<std::vector<double>>(), aResult["s11_db"].get<std::vector<double>>(),
                          aResult["s21_db"].get<std::vector<double>>() );
 
@@ -536,14 +607,18 @@ private:
         m_summary->SetLabel( wxString::Format( _( "Worst S11 %.1f dB at %.2f GHz   ·   worst S21 %.2f dB at %.2f GHz" ),
                                                rl["s11_db"].get<double>(), rl["ghz"].get<double>(), il["s21_db"].get<double>(),
                                                il["ghz"].get<double>() ) );
-        setStatus( wxString::Format( _( "Done in %.0f s, %d cells." ), aResult["runtime_s"].get<double>(),
-                                     aResult["cells"].get<int>() ) );
+        setStatus( wxString::Format( _( "%s done in %.0f s, %d cells." ), wxString::FromUTF8( aJob ),
+                                     aResult["runtime_s"].get<double>(), aResult["cells"].get<int>() ) );
     }
 
     PCB_EDIT_FRAME* m_frame;
     wxTimer         m_timer;
-    STATE           m_state = STATE::IDLE;
-    std::string     m_job;
+    bool            m_installing = false;
+    bool            m_refreshing = false;
+    int             m_waits = 0;
+    std::string     m_watch;    ///< the run this page started, opened when it ends
+    std::string     m_selected;
+    wxListCtrl*     m_jobs;
     nlohmann::json  m_args;
     wxChoice*       m_net;
     wxChoice*       m_port1;

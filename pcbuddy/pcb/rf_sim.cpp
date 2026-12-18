@@ -149,6 +149,14 @@ struct JOB
     fs::path                              dir;
     std::chrono::steady_clock::time_point start;
     bool                                  stackupAssumed;
+    std::string                           label; ///< "C61.2 to C61.1"
+    double                                f0 = 0, f1 = 0; ///< GHz
+    bool                                  notify = true; ///< wake the agent when it ends
+    bool                                  announced = false;
+    std::string                           state = "running"; ///< running, done or failed
+    std::string                           error;
+    json                                  result; ///< the done answer, with the full series
+    long                                  runtime = 0;
 };
 
 
@@ -626,7 +634,16 @@ json startRun( BOARD& aBoard, const json& aArgs )
         throw TOOL_ERROR( "simulate_rf: could not run python at " + args[0] );
     }
 
-    jobs()[id] = { pid, dir, std::chrono::steady_clock::now(), job.value( "stackup_assumed", false ) };
+    JOB& entry = jobs()[id];
+
+    entry.pid = pid;
+    entry.dir = dir;
+    entry.start = std::chrono::steady_clock::now();
+    entry.stackupAssumed = job.value( "stackup_assumed", false );
+    entry.label = aArgs["ports"][0].get<std::string>() + " to " + aArgs["ports"][1].get<std::string>();
+    entry.f0 = job["f_hz"][0].get<double>() / 1e9;
+    entry.f1 = job["f_hz"][1].get<double>() / 1e9;
+    entry.notify = aArgs.value( "notify", true );
 
     return { { "job", id },
              { "status", "started" },
@@ -652,6 +669,98 @@ json thin( const json& aResult )
 }
 
 
+std::string readFile( const fs::path& aPath )
+{
+    std::ifstream     in( aPath );
+    std::stringstream ss;
+
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+
+/// Moves a running job to done or failed once its files, its process or the clock say so.
+void advance( JOB& job )
+{
+    if( job.state != "running" )
+        return;
+
+    fs::path result = job.dir / "result.json", err = job.dir / "error.txt";
+    auto     elapsed = std::chrono::duration_cast<std::chrono::seconds>( std::chrono::steady_clock::now() - job.start );
+
+    auto fail = [&]( const std::string& aMessage )
+    {
+        job.state = "failed";
+        job.error = aMessage;
+        job.runtime = elapsed.count();
+        fs::remove_all( job.dir );
+    };
+
+    if( fs::exists( err ) )
+    {
+        fail( "simulate_rf failed: " + readFile( err ) );
+        return;
+    }
+
+    if( fs::exists( result ) )
+    {
+        json r = json::parse( readFile( result ) );
+
+        fs::remove_all( job.dir );
+
+        const auto& s11 = r["s11_db"];
+        const auto& s21 = r["s21_db"];
+        size_t      worst = size_t( std::max_element( s11.begin(), s11.end() ) - s11.begin() );
+        size_t      loss = size_t( std::min_element( s21.begin(), s21.end() ) - s21.begin() );
+
+        job.result = { { "status", "done" },
+                       { "points", thin( r ) },
+                       { "worst_return_loss", { { "ghz", rounded( r["freq_ghz"][worst].get<double>() ) }, { "s11_db", s11[worst] } } },
+                       { "worst_insertion_loss", { { "ghz", rounded( r["freq_ghz"][loss].get<double>() ) }, { "s21_db", s21[loss] } } },
+                       { "cells", r["cells"] },
+                       { "runtime_s", r["runtime_s"] },
+                       { "assumed", { "Copper is a zero-thickness sheet in the middle of its layer",
+                                      "Solder mask, silk and paste are left out",
+                                      "Each port is a lumped source between the pad and its reference plane, so the pad "
+                                      "transition is part of the result",
+                                      "Open boundaries (PML); the region is cropped around the ports' nets" } },
+                       { "freq_ghz", r["freq_ghz"] },
+                       { "s11_db", s11 },
+                       { "s21_db", s21 } };
+
+        if( job.stackupAssumed )
+            job.result["assumed"].push_back( "The board has no stackup, so KiCad's default for its copper count was used (FR4, 1.6 mm); "
+                                             "set one in Board Setup for real thicknesses and er" );
+
+        job.state = "done";
+        job.runtime = elapsed.count();
+        return;
+    }
+
+    if( elapsed > JOB_TIMEOUT )
+    {
+        wxProcess::Kill( job.pid, wxSIGKILL );
+        fail( "rf_sim_status: the run took over 90 minutes and was stopped" );
+    }
+    else if( !wxProcess::Exists( job.pid ) )
+    {
+        fail( "rf_sim_status: the solver exited without a result; is openEMS installed for that python?" );
+    }
+}
+
+
+std::string phaseOf( const JOB& job )
+{
+    return fs::exists( job.dir / "status.txt" ) ? readFile( job.dir / "status.txt" ) : "meshing";
+}
+
+
+long elapsedOf( const JOB& job )
+{
+    return std::chrono::duration_cast<std::chrono::seconds>( std::chrono::steady_clock::now() - job.start ).count();
+}
+
+
 json status( const json& aArgs )
 {
     std::string id = aArgs.at( "job" ).get<std::string>();
@@ -660,86 +769,29 @@ json status( const json& aArgs )
     if( it == jobs().end() )
         throw TOOL_ERROR( "rf_sim_status: no job " + id );
 
-    JOB&     job = it->second;
-    fs::path result = job.dir / "result.json", err = job.dir / "error.txt";
-    auto     elapsed = std::chrono::duration_cast<std::chrono::seconds>( std::chrono::steady_clock::now() - job.start );
+    JOB& job = it->second;
 
-    auto read = []( const fs::path& aPath )
+    advance( job );
+    job.announced = true;
+
+    if( job.state == "failed" )
+        throw TOOL_ERROR( job.error );
+
+    if( job.state == "done" )
     {
-        std::ifstream in( aPath );
-        std::stringstream ss;
+        json out = job.result;
 
-        ss << in.rdbuf();
-        return ss.str();
-    };
-
-    auto finish = [&]()
-    {
-        fs::remove_all( job.dir );
-        jobs().erase( it );
-    };
-
-    if( fs::exists( err ) )
-    {
-        std::string msg = read( err );
-
-        finish();
-        throw TOOL_ERROR( "simulate_rf failed: " + msg );
-    }
-
-    if( fs::exists( result ) )
-    {
-        json r = json::parse( read( result ) );
-
-        finish();
-
-        const auto& s11 = r["s11_db"];
-        const auto& s21 = r["s21_db"];
-        size_t      worst = size_t( std::max_element( s11.begin(), s11.end() ) - s11.begin() );
-        size_t      loss = size_t( std::min_element( s21.begin(), s21.end() ) - s21.begin() );
-
-        json out = { { "status", "done" },
-                 { "points", thin( r ) },
-                 { "worst_return_loss", { { "ghz", rounded( r["freq_ghz"][worst].get<double>() ) }, { "s11_db", s11[worst] } } },
-                 { "worst_insertion_loss", { { "ghz", rounded( r["freq_ghz"][loss].get<double>() ) }, { "s21_db", s21[loss] } } },
-                 { "cells", r["cells"] },
-                 { "runtime_s", r["runtime_s"] },
-                 { "assumed", { "Copper is a zero-thickness sheet in the middle of its layer",
-                                "Solder mask, silk and paste are left out",
-                                "Each port is a lumped source between the pad and its reference plane, so the pad "
-                                "transition is part of the result",
-                                "Open boundaries (PML); the region is cropped around the ports' nets" } } };
-
-        if( job.stackupAssumed )
-            out["assumed"].push_back( "The board has no stackup, so KiCad's default for its copper count was used (FR4, 1.6 mm); "
-                                      "set one in Board Setup for real thicknesses and er" );
-
-        if( aArgs.value( "full", false ) )
+        if( !aArgs.value( "full", false ) )
         {
-            out["freq_ghz"] = r["freq_ghz"];
-            out["s11_db"] = s11;
-            out["s21_db"] = s21;
+            out.erase( "freq_ghz" );
+            out.erase( "s11_db" );
+            out.erase( "s21_db" );
         }
 
         return out;
     }
 
-    if( elapsed > JOB_TIMEOUT )
-    {
-        wxProcess::Kill( job.pid, wxSIGKILL );
-        finish();
-        throw TOOL_ERROR( "rf_sim_status: the run took over 90 minutes and was stopped" );
-    }
-
-    if( !wxProcess::Exists( job.pid ) )
-    {
-        finish();
-        throw TOOL_ERROR( "rf_sim_status: the solver exited without a result; is openEMS installed for that python?" );
-    }
-
-    std::string phase = fs::exists( job.dir / "status.txt" ) ? read( job.dir / "status.txt" ) : "meshing";
-
-    return { { "status", "running" }, { "phase", phase }, { "elapsed_s", elapsed.count() },
+    return { { "status", "running" }, { "phase", phaseOf( job ) }, { "elapsed_s", elapsedOf( job ) },
              { "note", "Still running.  Do other work, then call rf_sim_status again." } };
 }
 
@@ -755,6 +807,77 @@ json StartRfSim( BOARD& aBoard, const json& aArgs )
 json RfSimStatus( const json& aArgs )
 {
     return status( aArgs );
+}
+
+
+json RfJobList()
+{
+    json rows = json::array();
+
+    for( auto& [id, job] : jobs() )
+    {
+        advance( job );
+
+        json row = { { "job", id }, { "ports", job.label }, { "f0_ghz", job.f0 }, { "f1_ghz", job.f1 }, { "state", job.state } };
+
+        if( job.state == "running" )
+        {
+            row["phase"] = phaseOf( job );
+            row["elapsed_s"] = elapsedOf( job );
+        }
+        else if( job.state == "done" )
+        {
+            row["elapsed_s"] = job.runtime;
+            row["cells"] = job.result["cells"];
+            row["s11_db"] = job.result["worst_return_loss"]["s11_db"];
+            row["s21_db"] = job.result["worst_insertion_loss"]["s21_db"];
+        }
+        else
+        {
+            row["elapsed_s"] = job.runtime;
+            row["error"] = job.error.substr( 0, job.error.find( '\n' ) );
+        }
+
+        rows.push_back( row );
+    }
+
+    return rows;
+}
+
+
+std::vector<std::string> RfTakeFinished()
+{
+    std::vector<std::string> notes;
+
+    for( auto& [id, job] : jobs() )
+    {
+        advance( job );
+
+        if( job.state == "running" || job.announced || !job.notify )
+            continue;
+
+        job.announced = true;
+
+        std::string what = "RF job " + id + " (" + job.label + ", " + std::to_string( job.f0 ).substr( 0, 5 ) + " to "
+                           + std::to_string( job.f1 ).substr( 0, 5 ) + " GHz) ";
+
+        if( job.state == "done" )
+        {
+            const json& r = job.result;
+
+            what += "finished: worst S11 " + std::to_string( r["worst_return_loss"]["s11_db"].get<double>() ).substr( 0, 6 )
+                    + " dB at " + std::to_string( r["worst_return_loss"]["ghz"].get<double>() ).substr( 0, 5 ) + " GHz. "
+                    + "Call rf_sim_status for the full result and report it.";
+        }
+        else
+        {
+            what += "failed: " + job.error.substr( 0, job.error.find( '\n' ) );
+        }
+
+        notes.push_back( what );
+    }
+
+    return notes;
 }
 
 

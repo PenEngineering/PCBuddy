@@ -23,6 +23,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <string>
+#include <vector>
+
 class BOARD;
 class TOOL_REGISTRY;
 struct ROUTING_SESSION;
@@ -40,8 +43,15 @@ nlohmann::json RfJobGeometry( BOARD& aBoard, const nlohmann::json& aArgs );
 nlohmann::json StartRfSim( BOARD& aBoard, const nlohmann::json& aArgs );
 
 /// What rf_sim_status does for {job}.  With "full": true a finished run also carries freq_ghz, s11_db and s21_db
-/// in full.  Throws TOOL_ERROR; a run that failed or timed out is forgotten.
+/// in full.  Throws TOOL_ERROR for a run that failed or timed out; finished runs stay listed.
 nlohmann::json RfSimStatus( const nlohmann::json& aArgs );
+
+/// Every run this session, as rows of job, ports, f0_ghz, f1_ghz, state (running, done, failed) and what the state
+/// has: phase and elapsed_s, or cells and the worst s11_db and s21_db, or error.
+nlohmann::json RfJobList();
+
+/// One line for each agent-started run that ended since the last call, to hand back to the agent as a message.
+std::vector<std::string> RfTakeFinished();
 
 /// simulate_rf starts a full-wave run in the background and rf_sim_status collects it.  Needs python3 with openEMS.
 void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession );

@@ -33,6 +33,7 @@
 class PCB_EDIT_FRAME;
 class PCBUDDY_CHAT_VIEW;
 class PCBUDDY_HOST;
+class wxTimer;
 
 
 /**
@@ -69,10 +70,12 @@ private:
     void updateButtons();
     bool start( const wxString& aText, const std::vector<AGENT_IMAGE>& aImages = {} );
     void startQueued();
+    void wakeOnRf();  ///< hands the agent a finished RF run as its next message
     std::vector<wxString> queued() const; ///< the waiting messages' texts, for the page
 
     PCB_EDIT_FRAME*             m_frame;
     std::unique_ptr<PCBUDDY_HOST> m_host;
+    std::unique_ptr<wxTimer>      m_rfWatch;
     PCBUDDY_CHAT_VIEW*            m_log;
     int                         m_mode = 1;  ///< 0 Plan, 1 Manual, 2 Auto
     std::deque<std::pair<wxString, std::vector<AGENT_IMAGE>>> m_queue;  ///< messages sent during a run, started one by one after it

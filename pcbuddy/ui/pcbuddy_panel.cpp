@@ -979,6 +979,9 @@ PCBUDDY_PANEL::PCBUDDY_PANEL( PCB_EDIT_FRAME* aFrame ) :
     if( int mode = CHAT_STORE::LastMode( messages ); mode >= 0 )
         m_mode = mode;
 
+    m_rfWatch = std::make_unique<POLL_TIMER>( [this]() { wakeOnRf(); } );
+    m_rfWatch->Start( 3000 );
+
     updateButtons();
 }
 
@@ -1193,6 +1196,26 @@ bool PCBUDDY_PANEL::start( const wxString& aText, const std::vector<AGENT_IMAGE>
 
     updateButtons();
     return true;
+}
+
+
+void PCBUDDY_PANEL::wakeOnRf()
+{
+    for( const std::string& note : RfTakeFinished() )
+    {
+        wxString text = wxString::FromUTF8( note );
+
+        // Like a message typed during a run: it waits for the run to end, then starts the next one
+        if( m_host->Running() )
+        {
+            m_queue.emplace_back( text, std::vector<AGENT_IMAGE>{} );
+            updateButtons();
+        }
+        else
+        {
+            start( text );
+        }
+    }
 }
 
 
