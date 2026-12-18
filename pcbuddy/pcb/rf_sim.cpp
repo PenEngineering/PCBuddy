@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -477,9 +478,115 @@ json RfJobGeometry( BOARD& aBoard, const json& aArgs )
 namespace
 {
 
+fs::path openEmsHome()
+{
+    return fs::path( wxGetHomeDir().ToStdString() ) / ".local/share/pcbuddy/openems";
+}
+
+
+/// True when aPython can import both openEMS modules.
+bool pythonHasOpenEms( const std::string& aPython )
+{
+    std::vector<std::string> args = { aPython, "-c", "import openEMS, CSXCAD" };
+    std::vector<char*>       argv;
+
+    for( std::string& a : args )
+        argv.push_back( a.data() );
+
+    argv.push_back( nullptr );
+
+    return wxExecute( argv.data(), wxEXEC_SYNC | wxEXEC_HIDE_CONSOLE ) == 0;
+}
+
+
+/// The python that runs the solver: PCBUDDY_OPENEMS_PYTHON, else the system python3 when it has openEMS,
+/// else the one PCBuddy built.
+std::string openEmsPython()
+{
+    if( const char* env = std::getenv( "PCBUDDY_OPENEMS_PYTHON" ); env && *env )
+        return env;
+
+    if( fs::exists( openEmsHome() / ".openems-ready" ) )
+        return ( openEmsHome() / "venv/bin/python" ).string();
+
+    return "python3";
+}
+
+
+/// Builds openEMS from source in the background on first use, like the Docling install.  Returns the status to
+/// hand back while it runs, or null when a python with openEMS is ready.
+json ensureOpenEms()
+{
+    static long s_pid = 0;
+
+    if( const char* env = std::getenv( "PCBUDDY_OPENEMS_PYTHON" ); env && *env )
+        return nullptr;
+
+    fs::path home = openEmsHome();
+    fs::path log = home.parent_path() / "openems-install.log";
+
+    if( s_pid > 0 && wxProcess::Exists( s_pid ) )
+        return { { "status", "installing" }, { "note", "openEMS is still being built.  Tell the user and call again later.  Log: " + log.string() } };
+
+    s_pid = 0;
+
+    if( fs::exists( home / ".openems-ready" ) || pythonHasOpenEms( "python3" ) )
+        return nullptr;
+
+    if( fs::exists( home / ".openems-failed" ) )
+    {
+        std::ifstream     in( log );
+        std::stringstream ss;
+
+        ss << in.rdbuf();
+
+        std::string tail = ss.str();
+
+        throw TOOL_ERROR( "the openEMS build failed; delete " + home.string() + " to try again after installing what it asks for, "
+                          "or point PCBUDDY_OPENEMS_PYTHON at a python with openEMS.  End of the log:\n"
+                          + tail.substr( tail.size() > 1500 ? tail.size() - 1500 : 0 ) );
+    }
+
+    // Paths are arguments of the script, never part of it.  The upstream script checks the system
+    // libraries first and says what is missing.
+    const char* script = R"(exec >"$2" 2>&1
+set -e
+mkdir -p "$1"
+cd "$1"
+[ -d src ] || git clone --recursive https://github.com/thliebig/openEMS-Project.git src
+cd src
+if ./update_openEMS.sh "$1" --python --python-use-network --disable-GUI; then touch "$1/.openems-ready"
+else touch "$1/.openems-failed"; fi
+)";
+
+    std::error_code ec;
+    fs::create_directories( home.parent_path(), ec );
+
+    std::vector<std::string> args = { "sh", "-c", script, "sh", home.string(), log.string() };
+    std::vector<char*>       argv;
+
+    for( std::string& a : args )
+        argv.push_back( a.data() );
+
+    argv.push_back( nullptr );
+    s_pid = wxExecute( argv.data(), wxEXEC_ASYNC | wxEXEC_HIDE_CONSOLE );
+
+    if( s_pid <= 0 )
+        throw TOOL_ERROR( "could not start the openEMS build; it needs sh, git and the openEMS build dependencies" );
+
+    return { { "status", "installing" },
+             { "note", "openEMS is not installed; building it now (15 to 30 minutes, once; needs git, cmake, a C++ "
+                       "compiler, boost, hdf5, vtk, tinyxml and CGAL).  Tell the user and call simulate_rf again later.  Log: "
+                           + log.string() } };
+}
+
+
 json startRun( ROUTING_SESSION& aS, const json& aArgs )
 {
     json job = RfJobGeometry( *aS.board, aArgs );
+
+    if( json installing = ensureOpenEms(); !installing.is_null() )
+        return installing;
 
     static int s_count = 0;
 
@@ -490,7 +597,7 @@ json startRun( ROUTING_SESSION& aS, const json& aArgs )
     std::ofstream( dir / "job.json" ) << job.dump();
     std::ofstream( dir / "runner.py" ) << RUNNER;
 
-    std::vector<std::string> args = { "python3", ( dir / "runner.py" ).string(), ( dir / "job.json" ).string(), dir.string() };
+    std::vector<std::string> args = { openEmsPython(), ( dir / "runner.py" ).string(), ( dir / "job.json" ).string(), dir.string() };
     std::vector<char*>       argv;
 
     for( std::string& a : args )
@@ -504,7 +611,7 @@ json startRun( ROUTING_SESSION& aS, const json& aArgs )
     if( pid <= 0 )
     {
         fs::remove_all( dir );
-        throw TOOL_ERROR( "simulate_rf: could not run python3.  It needs python3 with openEMS and CSXCAD installed" );
+        throw TOOL_ERROR( "simulate_rf: could not run python at " + args[0] );
     }
 
     jobs()[id] = { pid, dir, std::chrono::steady_clock::now() };
@@ -602,7 +709,7 @@ json status( const json& aArgs )
     if( !wxProcess::Exists( job.pid ) )
     {
         finish();
-        throw TOOL_ERROR( "rf_sim_status: the solver exited without a result; is python3 with openEMS installed?" );
+        throw TOOL_ERROR( "rf_sim_status: the solver exited without a result; is openEMS installed for that python?" );
     }
 
     std::string phase = fs::exists( job.dir / "status.txt" ) ? read( job.dir / "status.txt" ) : "meshing";
@@ -627,8 +734,9 @@ void RegisterRfSimTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession )
             "layer in from the pad's layer unless reference_layer names one, so the pad transition is part of the "
             "result. Copper is a zero-thickness sheet; mask and silk are left out. Runs take about a minute for a "
             "short line at 1 to 3 GHz and far longer for a big region or a high top frequency; a model over max_cells "
-            "(default 15 million) is refused, so shrink the region or lower the top frequency. Needs python3 with "
-            "openEMS and CSXCAD. Use it for what calc_impedance cannot give: stubs, vias, bends, coupling, feed "
+            "(default 15 million) is refused, so shrink the region or lower the top frequency. The first call "
+            "builds openEMS in the background when it is missing (15 to 30 minutes, once); it then returns status "
+            "installing, so tell the user and call again later. Use it for what calc_impedance cannot give: stubs, vias, bends, coupling, feed "
             "transitions. A straight 50 ohm line reads about -21 dB S11 and -0.2 dB S21; trust S21 to a few tenths of a dB and S11 only down to about -20 dB.";
     start.inputSchema = json::parse( R"({"type":"object","required":["ports","freq_start_ghz","freq_stop_ghz"],"properties":{
             "ports":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,
