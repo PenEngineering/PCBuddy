@@ -148,6 +148,7 @@ struct JOB
     long                                  pid;
     fs::path                              dir;
     std::chrono::steady_clock::time_point start;
+    bool                                  stackupAssumed;
 };
 
 
@@ -188,12 +189,20 @@ struct COPPER_AT
 
 
 /// The coppers of the stackup top to bottom, and the dielectric between each pair of them.
-void readStackup( BOARD& aBoard, std::vector<COPPER_AT>& aCoppers, json& aDielectrics )
+/// True when the board has no stackup and the default for its copper count stood in.
+bool readStackup( BOARD& aBoard, std::vector<COPPER_AT>& aCoppers, json& aDielectrics )
 {
     BOARD_DESIGN_SETTINGS& bds = aBoard.GetDesignSettings();
 
-    if( !bds.m_HasStackup || bds.GetStackupDescriptor().GetList().empty() )
-        throw TOOL_ERROR( "simulate_rf: the board has no stackup defined" );
+    BOARD_STACKUP        fallback;
+    const BOARD_STACKUP* stackup = &bds.GetStackupDescriptor();
+    bool                 assumed = !bds.m_HasStackup || stackup->GetList().empty();
+
+    if( assumed )
+    {
+        fallback.BuildDefaultStackupList( &bds, aBoard.GetCopperLayerCount() );
+        stackup = &fallback;
+    }
 
     struct SLAB
     {
@@ -203,7 +212,7 @@ void readStackup( BOARD& aBoard, std::vector<COPPER_AT>& aCoppers, json& aDielec
     std::vector<double>              copperT; // mm, in order
     std::vector<std::vector<SLAB>>   between; // between[i] sits under copper i
 
-    for( BOARD_STACKUP_ITEM* item : bds.GetStackupDescriptor().GetList() )
+    for( BOARD_STACKUP_ITEM* item : stackup->GetList() )
     {
         if( item->GetType() == BS_ITEM_TYPE_COPPER )
         {
@@ -248,6 +257,8 @@ void readStackup( BOARD& aBoard, std::vector<COPPER_AT>& aCoppers, json& aDielec
         aCoppers[i].z = z;
         aDielectrics.push_back( { { "z0", lower }, { "z1", z }, { "er", er / t }, { "tand", tand / t } } );
     }
+
+    return assumed;
 }
 
 
@@ -292,7 +303,7 @@ json RfJobGeometry( BOARD& aBoard, const json& aArgs )
     std::vector<COPPER_AT> coppers;
     json                   dielectrics = json::array();
 
-    readStackup( aBoard, coppers, dielectrics );
+    bool stackupAssumed = readStackup( aBoard, coppers, dielectrics );
 
     // The reference plane is the next copper in from the port's outer layer, unless one is named
     PCB_LAYER_ID reference = UNDEFINED_LAYER;
@@ -467,6 +478,7 @@ json RfJobGeometry( BOARD& aBoard, const json& aArgs )
              { "end_criteria", aArgs.value( "end_criteria", 1e-3 ) },
              { "threads", std::max( 1u, std::thread::hardware_concurrency() / 2 ) },
              { "dielectrics", dielectrics },
+             { "stackup_assumed", stackupAssumed },
              { "layers", layers },
              { "vias", vias },
              { "ports", ports },
@@ -614,7 +626,7 @@ json startRun( BOARD& aBoard, const json& aArgs )
         throw TOOL_ERROR( "simulate_rf: could not run python at " + args[0] );
     }
 
-    jobs()[id] = { pid, dir, std::chrono::steady_clock::now() };
+    jobs()[id] = { pid, dir, std::chrono::steady_clock::now(), job.value( "stackup_assumed", false ) };
 
     return { { "job", id },
              { "status", "started" },
@@ -697,6 +709,10 @@ json status( const json& aArgs )
                                 "Each port is a lumped source between the pad and its reference plane, so the pad "
                                 "transition is part of the result",
                                 "Open boundaries (PML); the region is cropped around the ports' nets" } } };
+
+        if( job.stackupAssumed )
+            out["assumed"].push_back( "The board has no stackup, so KiCad's default for its copper count was used (FR4, 1.6 mm); "
+                                      "set one in Board Setup for real thicknesses and er" );
 
         if( aArgs.value( "full", false ) )
         {

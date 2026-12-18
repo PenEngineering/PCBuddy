@@ -127,6 +127,19 @@ struct RF_FIXTURE
 BOOST_FIXTURE_TEST_SUITE( RfSim, RF_FIXTURE )
 
 
+BOOST_AUTO_TEST_CASE( NoStackupFallsBackToTheDefault )
+{
+    line( 20 );
+    m_board.GetDesignSettings().m_HasStackup = false;
+    m_board.GetDesignSettings().GetStackupDescriptor().RemoveAll();
+
+    json job = RfJobGeometry( m_board, args() );
+
+    BOOST_CHECK( job["stackup_assumed"].get<bool>() );
+    BOOST_REQUIRE_EQUAL( job["dielectrics"].size(), 1u );
+    BOOST_CHECK_CLOSE( job["dielectrics"][0]["z1"].get<double>() - job["dielectrics"][0]["z0"].get<double>(), 1.545, 0.5 );
+}
+
 BOOST_AUTO_TEST_CASE( JobHoldsThePortsAndTheCopper )
 {
     line( 20 );
