@@ -1070,6 +1070,51 @@ BOOST_AUTO_TEST_CASE( KeepsOutFromUnderOtherNets )
 }
 
 
+BOOST_AUTO_TEST_CASE( DetoursAlongsideANeighbourTrack )
+{
+    // A wall of TEST_C sits across TEST_N's straight line, so TEST_N goes round one end or the
+    // other at equal length: it takes the end where its detour runs beside TEST_B at an even
+    // distance, as a bus does
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    newNet( wxS( "TEST_B" ) );
+    newNet( wxS( "TEST_C" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 10, OY );
+
+    std::shared_ptr<NETCLASS> nc = m_board->GetDesignSettings().m_NetSettings->GetDefaultNetclass();
+    double beside = ( mm( 0.25 ) + nc->GetTrackWidth() ) / 2.0 + nc->GetClearance() + mm( 0.1 ); // track's room
+    double end = OY + ( 1.5 + beside / mm( 1 ) + 0.025 ); // TEST_N's detour, a cell clear of the wall end's room
+    double y = end + ( beside / mm( 1 ) + 0.02 );                // TEST_B, its band on that detour
+
+    draw( wxS( "TEST_C" ), { { mm( OX + 5 ), mm( OY - 1.5 ) }, { mm( OX + 5 ), mm( OY + 1.5 ) } }, 0.25 );
+    draw( wxS( "TEST_B" ), { { mm( OX + 3 ), mm( y ) }, { mm( OX + 7 ), mm( y ) } }, 0.25 );
+
+    nlohmann::json report = call( "route_net", { { "net", "TEST_N" } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_REQUIRE( report["completed"].get<bool>() );
+
+    // TEST_N passes the wall on TEST_B's side, below it
+    std::optional<double> at;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        SEG s( t->GetStart(), t->GetEnd() );
+
+        if( t->GetNetCode() == net->GetNetCode() && t->Type() == PCB_TRACE_T
+            && std::min( s.A.x, s.B.x ) <= mm( OX + 5 ) && std::max( s.A.x, s.B.x ) >= mm( OX + 5 ) && s.A.y == s.B.y )
+        {
+            at = ( s.A.y - mm( OY ) ) / mm( 1 );
+        }
+    }
+
+    BOOST_REQUIRE( at );
+    BOOST_TEST_MESSAGE( "passes at " << *at << " mm, TEST_B at " << y - OY );
+    BOOST_CHECK_GT( *at, 0 );
+}
+
+
 BOOST_AUTO_TEST_CASE( ViasKeepOffOtherNetsPads )
 {
     // A front-only wall forces a layer change; TEST_B pads line the wall where a via would go

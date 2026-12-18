@@ -73,6 +73,8 @@ constexpr float OFF_CENTRE_COST = 4;   ///< per cell inside an end pad off both 
 constexpr float TUBE_COST = 0.05f;     ///< per cell step, per cell beyond the lane tube, up to TUBE_REACH
 constexpr int   TUBE_RADIUS = 24;      ///< cells (0.6 mm) either side of a lane that cost nothing
 constexpr int   TUBE_REACH = 80;       ///< cells beyond the tube at which the cost stops growing
+constexpr float HUG_DISCOUNT = 0.1f;   ///< per cell off a step run alongside another net's track, as a bus is
+constexpr int   HUG_BAND = 2 * 25000;  ///< width of that band, just beyond the track's room
 constexpr float UNDER_COST = 3;      ///< per cell over or under another net's copper on another layer
 constexpr float PLANE_COST = 1;        ///< per cell on another net's plane layer: cuts in the plane cost
 constexpr float POUR_COST = 4;         ///< per cell over another net's local pour: a nick beats two vias
@@ -102,6 +104,7 @@ struct ROUTE_GRID
     std::vector<std::vector<uint8_t>> soft;   ///< per layer: 1 where a track would hit rippable copper
     std::vector<uint8_t>              viaSoft;
     std::vector<std::vector<uint8_t>> under;  ///< per layer: 1 over or under other nets' copper
+    std::vector<std::vector<uint8_t>> hug;    ///< per layer: 1 alongside another net's track, just beyond its room
     std::vector<uint8_t>              offCentre; ///< bit per layer: inside an end pad, off its centre lines
     std::vector<std::vector<uint8_t>> planeLevel; ///< per layer: NET_ROUTER::PLANE_AREA level
 
@@ -874,6 +877,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     map.soft.assign( layers, std::vector<uint8_t>( aCongestion ? plane : 0, 0 ) );
     map.viaSoft.assign( aCongestion ? plane : 0, 0 );
     map.under.assign( layers, std::vector<uint8_t>( plane, 0 ) );
+    map.hug.assign( layers, std::vector<uint8_t>( plane, 0 ) );
     map.offCentre.assign( plane, 0 );
     map.planeLevel.assign( layers, std::vector<uint8_t>( plane, 0 ) );
 
@@ -961,7 +965,8 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         int trackReach = o.track < 0 ? 0 : o.track + MARGIN + halfW + ( o.copper ? ROOM : 0 );
         int viaReach = o.via < 0 ? 0 : o.via + MARGIN + halfV;
         int viaRoom = o.pad && o.via >= 0 ? viaReach + VIA_ROOM : viaReach;
-        int reach = std::max( trackReach, viaRoom );
+        bool hug = o.track >= 0 && o.copper && !o.pad && o.shape->Type() == SH_SEGMENT;
+        int  reach = std::max( hug ? trackReach + HUG_BAND : trackReach, viaRoom );
 
         if( !BOX2I( o.box ).Inflate( reach ).Intersects( aWindow ) )
             continue;
@@ -1004,6 +1009,9 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                                                                      : FREE;
                               uint8_t& cell = map.track[o.layer][aCell];
                               cell = std::max( cell, state );
+
+                              if( hug && aDist >= trackReach && aDist < trackReach + HUG_BAND )
+                                  map.hug[o.layer][aCell] = 1;
                           }
 
                           if( o.via >= 0 && aDist < viaReach )
@@ -1365,6 +1373,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
 
             step += len * ( state == ROOM_CELL ? ROOM_COST : state == NECK_CELL ? NECK_COST : 0 );
             step += len * ( map.under[l][ny * map.w + nx] ? UNDER_COST : 0 );
+            step -= len * ( map.hug[l][ny * map.w + nx] && state == FREE ? HUG_DISCOUNT : 0 );
 
             if( !tube.empty() )
                 step += len * TUBE_COST * tube[ny * map.w + nx];
