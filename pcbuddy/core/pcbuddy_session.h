@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -175,6 +176,13 @@ public:
     void  SetRunOwner( const void* aOwner ) { m_runOwner = aOwner; }
     const void* RunOwner() const { return m_runOwner; }
 
+    /// The mode of the run in progress, so an editor opened mid-run can join it; empty between runs.
+    std::optional<AGENT_MODE> ActiveRun() const
+    {
+        int mode = m_activeRun;
+        return mode < 0 ? std::nullopt : std::optional<AGENT_MODE>( static_cast<AGENT_MODE>( mode ) );
+    }
+
 private:
     PCBUDDY_SESSION() = default;
 
@@ -204,6 +212,7 @@ private:
     int                            m_nextHandle = 1;
     std::map<TOOL_DOMAIN, UI_DISPATCHER*> m_dispatchers;
     std::atomic<const void*>       m_runOwner{ nullptr };
+    std::atomic<int>               m_activeRun{ -1 }; ///< AGENT_MODE of the run in progress, -1 when none
 };
 
 #endif

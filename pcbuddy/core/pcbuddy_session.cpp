@@ -521,6 +521,12 @@ void PCBUDDY_SESSION::ResetDispatchers()
 void PCBUDDY_SESSION::publish( const nlohmann::json& aEvent )
 {
     std::vector<AGENT_EVENT_SINK> sinks;
+    std::string                   type = aEvent.value( "type", "" );
+
+    if( type == "user" )
+        m_activeRun = aEvent.value( "mode", 0 );
+    else if( type == "done" || type == "stopped" || type == "error" )
+        m_activeRun = -1;
 
     {
         std::lock_guard<std::mutex> lock( m_mutex );

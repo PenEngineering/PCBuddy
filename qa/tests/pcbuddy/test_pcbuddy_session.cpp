@@ -208,6 +208,22 @@ BOOST_AUTO_TEST_CASE( EverySubscriberSeesTheEvents )
 }
 
 
+BOOST_AUTO_TEST_CASE( ActiveRunLetsALateEditorJoin )
+{
+    auto s = PCBUDDY_SESSION::Get( "/proj/late" );
+    s->CreateAgent( std::make_unique<FAILING_BACKEND>(), "", "" );
+
+    std::optional<AGENT_MODE> during;
+    s->Subscribe( [&]( const nlohmann::json& e ) { if( e["type"] == "user" ) during = s->ActiveRun(); } );
+
+    BOOST_CHECK( !s->ActiveRun() );
+    s->Agent().Run( "hi", AGENT_MODE::AUTO );
+
+    BOOST_CHECK( during == AGENT_MODE::AUTO );
+    BOOST_CHECK( !s->ActiveRun() );
+}
+
+
 BOOST_AUTO_TEST_CASE( SetBackendKeepsTheConversationAndUsesTheNewBackend )
 {
     auto s = PCBUDDY_SESSION::Get( "/proj/six" );

@@ -248,6 +248,21 @@ public:
 
         m_review = std::make_unique<SCH_REVIEW>( m_frame->Schematic(),
                                                  [this]() { return std::make_unique<SCH_COMMIT>( m_frame ); } );
+
+        // Opened mid-run (the agent opening the schematic, say): the run's "user" event was missed, so join it now
+        m_frame->CallAfter(
+                [this, alive = std::weak_ptr<int>( m_alive )]()
+                {
+                    if( alive.expired() || m_running || m_foreign || m_session->RunOwner() == this )
+                        return;
+
+                    if( std::optional<AGENT_MODE> run = m_session->ActiveRun() )
+                    {
+                        m_foreign = true;
+                        beginRun( *run );
+                        m_changed();
+                    }
+                } );
     }
 
     ~SCH_PCBUDDY_HOST() { Shutdown(); }
