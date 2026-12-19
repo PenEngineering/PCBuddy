@@ -682,12 +682,25 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
         return std::min( deg, 45 - deg ) < 1;
     };
 
+    // Rows are of signal vias: a supply via is a stitch to its plane, not part of a bus
+    std::set<int> supplies;
+
+    for( NETINFO_ITEM* net : b.GetNetInfo() )
+    {
+        std::optional<NET_ROLE> role = NetRole( b, *net );
+
+        if( role == NET_ROLE::POWER || role == NET_ROLE::GROUND )
+            supplies.insert( net->GetNetCode() );
+    }
+
+    auto supply = [&]( PCB_TRACK* aVia ) { return supplies.count( aVia->GetNetCode() ) > 0; };
+
     for( PCB_TRACK* v : std::vector<PCB_TRACK*>( b.Tracks().begin(), b.Tracks().end() ) )
     {
         if( aEdits.expired() )
             break;
 
-        if( v->Type() != PCB_VIA_T || gone.count( v ) || !aEdits.movable( v ) )
+        if( v->Type() != PCB_VIA_T || gone.count( v ) || !aEdits.movable( v ) || supply( v ) )
             continue;
 
         VECTOR2I                at = v->GetPosition();
@@ -702,7 +715,7 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
                 continue;
 
             if( o->Type() == PCB_VIA_T && o->GetNetCode() != v->GetNetCode()
-                && ( o->GetPosition() - at ).EuclideanNorm() <= VIA_REACH )
+                && ( o->GetPosition() - at ).EuclideanNorm() <= VIA_REACH && !supply( o ) )
             {
                 near.push_back( o->GetPosition() );
                 lined |= onLine( at, o->GetPosition() );

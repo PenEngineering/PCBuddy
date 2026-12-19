@@ -1432,6 +1432,49 @@ BOOST_AUTO_TEST_CASE( TidyLeavesAThermalPadItsSpokes )
 }
 
 
+// A signal via already in line with a ground via still slides into line with a signal via of another net
+BOOST_AUTO_TEST_CASE( TidyLinesSignalViasUpWithEachOtherNotWithGround )
+{
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    NETINFO_ITEM* other = newNet( wxS( "TEST_B" ) );
+    NETINFO_ITEM* ground = newNet( wxS( "TEST_GND" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 10, OY );
+    pad( wxS( "R92" ), net, OX + 8, OY + 5 );
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 2, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 8, 0 ), at( 10, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 2, 0 ), at( 8, 0 ) }, 0.25, false, B_Cu );
+    draw( wxS( "TEST_N" ), { at( 8, 0 ), at( 8, 3 ) }, 0.25, false, B_Cu );
+    draw( wxS( "TEST_N" ), { at( 8, 3 ), at( 8, 5 ) }, 0.25 );
+    drawVia( wxS( "TEST_N" ), at( 2, 0 ), 0.6, 0.3 );
+    drawVia( wxS( "TEST_N" ), at( 8, 0 ), 0.6, 0.3 );
+    drawVia( wxS( "TEST_N" ), at( 8, 3 ), 0.6, 0.3 );
+    pad( wxS( "R93" ), other, OX + 9.5, OY + 4 );
+    drawVia( wxS( "TEST_B" ), at( 9.5, 4 ), 0.6, 0.3 );
+    pad( wxS( "R94" ), ground, OX + 6.5, OY + 4.5 );
+    drawVia( wxS( "TEST_GND" ), at( 6.5, 4.5 ), 0.6, 0.3 ); // on a 45 degree line from the TEST_N via
+    BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+    tidy();
+
+    VECTOR2I b = at( 9.5, 4 );
+    bool     lined = false;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T || t->GetNetCode() != net->GetNetCode() || ( t->GetPosition() - b ).EuclideanNorm() > mm( 2.5 ) )
+            continue;
+
+        VECTOR2I d = t->GetPosition() - b;
+        lined |= d.x == 0 || d.y == 0 || std::abs( d.x ) == std::abs( d.y );
+    }
+
+    BOOST_CHECK( lined );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( LengthMatchWithoutRoomFails )
 {
     // A channel 1.4 mm wide round the straight path leaves no room for meanders
