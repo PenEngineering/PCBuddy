@@ -203,4 +203,35 @@ BOOST_AUTO_TEST_CASE( EveryLinkCoverage )
 }
 
 
+// Four parallel 20 mm links 1 mm apart, at most three to a group: a bundle of three and one alone
+BOOST_AUTO_TEST_CASE( MaxGroupSplitsWideRibbon )
+{
+    BOARD      board;
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    for( int i = 0; i < 4; ++i )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), i ), i + 1 );
+        board.Add( net );
+
+        for( int x : { 0, 20 } )
+        {
+            PAD* pad = new PAD( fp );
+            pad->SetNumber( wxString::Format( wxS( "%d" ), 2 * i + x / 20 + 1 ) );
+            pad->SetNet( net );
+            pad->SetPosition( VECTOR2I( pcbIUScale.mmToIU( x ), pcbIUScale.mmToIU( i ) ) );
+            fp->Add( pad );
+        }
+    }
+
+    std::vector<BUNDLE> bundles = FindBundles( board, 6000000, 3000000, 1, 3 );
+
+    BOOST_REQUIRE_EQUAL( bundles.size(), 2 );
+    BOOST_CHECK_EQUAL( bundles[0].nets.size(), 3 );
+    BOOST_CHECK_EQUAL( bundles[1].nets.size(), 1 );
+    BOOST_CHECK_EQUAL( FindBundles( board, 6000000, 3000000, 1 ).size(), 1 );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

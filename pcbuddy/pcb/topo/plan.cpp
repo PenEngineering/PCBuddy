@@ -77,7 +77,7 @@ std::vector<int> byPlace( const std::vector<int>& aNets, const std::vector<VECTO
 } // namespace
 
 
-std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t aMinGroup )
+std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t aMinGroup, size_t aMaxGroup )
 {
     std::set<int> planes;
 
@@ -146,7 +146,7 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
         std::vector<LINK> group = { seed };
         std::vector<int>  member = { int( s ) };
 
-        for( size_t k = s + 1; k < links.size(); ++k )
+        for( size_t k = s + 1; k < links.size() && group.size() < aMaxGroup; ++k )
         {
             LINK l = links[k];
 

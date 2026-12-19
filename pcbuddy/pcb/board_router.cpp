@@ -1203,7 +1203,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     if( aArgs.value( "plan_lanes", false ) || aArgs.value( "place_lanes", true ) )
     {
         TOPO_MESH           mesh( b );
-        std::vector<BUNDLE> bundles = FindBundles( b, 4000000, 3000000, 1 );
+        // Ribbons of up to three nets from up to 6 mm apart: wider ribbons are laid badly or not at all,
+        // and choke later nets
+        std::vector<BUNDLE> bundles = FindBundles( b, 6000000, 3000000, 1, 3 );
         int                 clearance = b.GetDesignSettings().m_MinClearance;
         auto                plans = PlanBundles( mesh, bundles, clearance, b.GetDesignSettings().GetCurrentViaSize() );
         bool                place = aArgs.value( "place_lanes", true );
