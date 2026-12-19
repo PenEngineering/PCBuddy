@@ -1475,6 +1475,46 @@ BOOST_AUTO_TEST_CASE( TidyLinesSignalViasUpWithEachOtherNotWithGround )
 }
 
 
+// Every foot on a line through the neighbour is too close to it for a via: a spot further along the line is taken
+BOOST_AUTO_TEST_CASE( TidyLinesViaUpFurtherAlongTheLine )
+{
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    NETINFO_ITEM* other = newNet( wxS( "TEST_B" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 10, OY );
+    pad( wxS( "R92" ), net, OX + 8, OY + 5 );
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 2, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 8, 0 ), at( 10, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 2, 0 ), at( 8, 0 ) }, 0.25, false, B_Cu );
+    draw( wxS( "TEST_N" ), { at( 8, 0 ), at( 8, 3 ) }, 0.25, false, B_Cu );
+    draw( wxS( "TEST_N" ), { at( 8, 3 ), at( 8, 5 ) }, 0.25 );
+    drawVia( wxS( "TEST_N" ), at( 2, 0 ), 0.6, 0.3 );
+    drawVia( wxS( "TEST_N" ), at( 8, 0 ), 0.6, 0.3 );
+    drawVia( wxS( "TEST_N" ), at( 8, 3 ), 0.6, 0.3 );
+    pad( wxS( "R93" ), other, OX + 8.7, OY + 3.33 );
+    drawVia( wxS( "TEST_B" ), at( 8.7, 3.33 ), 0.6, 0.3 );
+    BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+    tidy();
+
+    VECTOR2I b = at( 8.7, 3.33 );
+    bool     lined = false;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T || t->GetNetCode() != net->GetNetCode() || ( t->GetPosition() - b ).EuclideanNorm() > mm( 2.5 ) )
+            continue;
+
+        VECTOR2I d = t->GetPosition() - b;
+        lined |= d.x == 0 || d.y == 0 || std::abs( d.x ) == std::abs( d.y );
+    }
+
+    BOOST_CHECK( lined );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( LengthMatchWithoutRoomFails )
 {
     // A channel 1.4 mm wide round the straight path leaves no room for meanders

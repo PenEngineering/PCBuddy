@@ -739,8 +739,10 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
         if( lined || !free || own.size() < 2 || near.empty() )
             continue;
 
-        // Points on a line through a neighbour, nearest the via first
+        // Points on a line through a neighbour, nearest the via first: the foot on the line and a
+        // few steps along it, since the foot often lands on the neighbour or a track between
         std::vector<VECTOR2I> spots;
+        int pitch = static_cast<PCB_VIA*>( v )->GetWidth( PADSTACK::ALL_LAYERS ) + b.GetDesignSettings().m_MinClearance;
 
         for( const VECTOR2I& w : near )
         {
@@ -748,11 +750,18 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
 
             for( VECTOR2D axis : { VECTOR2D( 1, 0 ), VECTOR2D( 0, 1 ), VECTOR2D( 1, 1 ), VECTOR2D( 1, -1 ) } )
             {
-                VECTOR2I p = w + KiROUND( axis * ( d.Dot( axis ) / axis.Dot( axis ) ) );
-                int      slide = ( p - at ).EuclideanNorm();
+                VECTOR2D foot = axis * ( d.Dot( axis ) / axis.Dot( axis ) );
+                VECTOR2D unit = axis / axis.EuclideanNorm();
 
-                if( slide > 0 && slide <= VIA_SLIDE && ( p - w ).EuclideanNorm() <= VIA_REACH )
-                    spots.push_back( p );
+                for( double step : { 0.0, 250000.0, -250000.0, 500000.0, -500000.0 } )
+                {
+                    VECTOR2I p = w + KiROUND( foot + unit * step );
+                    int      slide = ( p - at ).EuclideanNorm();
+                    int      gap = ( p - w ).EuclideanNorm();
+
+                    if( slide > 0 && slide <= VIA_SLIDE && gap >= pitch && gap <= VIA_REACH )
+                        spots.push_back( p );
+                }
             }
         }
 
@@ -765,6 +774,20 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
         {
             if( aEdits.expired() )
                 break;
+
+            BUILT hole = BuildVia( b, v->GetNetname(), p, via->TopLayer(), via->BottomLayer(),
+                                   pcbIUScale.IUTomm( via->GetWidth( PADSTACK::ALL_LAYERS ) ),
+                                   pcbIUScale.IUTomm( via->GetDrillValue() ) );
+
+            // A spot the via itself does not fit is not worth laying tracks to; its old hole is
+            // leaving, so a hit on it does not count
+            std::vector<UNCHECKED> unchecked;
+            std::vector<DRC_HIT>   hits = CheckItems( b, { hole.items[0].get() }, unchecked );
+
+            if( std::any_of( hits.begin(), hits.end(), [&]( const DRC_HIT& h )
+                             { return !h.kind.EndsWith( wxS( "_margin" ) )
+                                      && std::find( h.items.begin(), h.items.end(), v->m_Uuid ) == h.items.end(); } ) )
+                continue;
 
             std::vector<std::unique_ptr<BOARD_CONNECTED_ITEM>> made;
             double                                             was = 0, now = 0;
@@ -826,10 +849,6 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
 
             if( !ok || now > was + 1000000 )
                 continue;
-
-            BUILT hole = BuildVia( b, v->GetNetname(), p, via->TopLayer(), via->BottomLayer(),
-                                   pcbIUScale.IUTomm( via->GetWidth( PADSTACK::ALL_LAYERS ) ),
-                                   pcbIUScale.IUTomm( via->GetDrillValue() ) );
 
             std::vector<BOARD_ITEM*> check;
 
