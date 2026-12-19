@@ -773,7 +773,7 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
         PCB_TRACK* sideB = sides[1];
         double     len = ( ends[1] - ends[0] ).EuclideanNorm();
 
-        if( !sideA || !sideB || sideA == sideB || std::find( run.begin(), run.end(), sideA ) != run.end()
+        if( ( !sideA && !sideB ) || ( sideA && sideA == sideB ) || std::find( run.begin(), run.end(), sideA ) != run.end()
             || std::find( run.begin(), run.end(), sideB ) != run.end() || len < HUG_MIN )
         {
             continue;
@@ -819,9 +819,9 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
         if( shift == 0 || hugged )
             continue;
 
-        VECTOR2I farA = sideA->GetStart() == ends[0] ? sideA->GetEnd() : sideA->GetStart();
-        VECTOR2I farB = sideB->GetStart() == ends[1] ? sideB->GetEnd() : sideB->GetStart();
-        double   was = sideA->GetLength() + len + sideB->GetLength();
+        VECTOR2I farA = !sideA ? ends[0] : sideA->GetStart() == ends[0] ? sideA->GetEnd() : sideA->GetStart();
+        VECTOR2I farB = !sideB ? ends[1] : sideB->GetStart() == ends[1] ? sideB->GetEnd() : sideB->GetStart();
+        double   was = ( sideA ? sideA->GetLength() : 0 ) + len + ( sideB ? sideB->GetLength() : 0 );
 
         // A side segment heading the way of the slide shortens as the corner runs down it: the slide
         // stops before it is gone
@@ -832,7 +832,7 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
             VECTOR2D d = VECTOR2D( corner - far );
             double   across = d.Dot( normal );
 
-            if( across * shift < 0 )
+            if( far != corner && across * shift < 0 )
                 room = std::min( room, std::abs( across ) * ( 1 - 100000 / d.EuclideanNorm() ) - 1000 );
         }
 
@@ -846,8 +846,14 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
                 break;
 
             VECTOR2D                on = VECTOR2D( ends[0] ) + normal * by;
-            std::optional<VECTOR2I> c0 = meet( farA, ends[0], on, dir );
-            std::optional<VECTOR2I> c1 = meet( farB, ends[1], on, dir );
+            // An end with no side segment to run along (a via, a pad, a junction) stays put, and the run
+            // leaves it at 45 degrees
+            VECTOR2D                jog = normal * by + dir * std::abs( by );
+            std::optional<VECTOR2I> c0 = sideA ? meet( farA, ends[0], on, dir )
+                                               : std::optional<VECTOR2I>( ends[0] + VECTOR2I( KiROUND( jog ) ) );
+            std::optional<VECTOR2I> c1 =
+                    sideB ? meet( farB, ends[1], on, dir )
+                          : std::optional<VECTOR2I>( ends[1] + VECTOR2I( KiROUND( normal * by - dir * std::abs( by ) ) ) );
 
             if( !c0 || !c1 || VECTOR2D( *c1 - *c0 ).Dot( dir ) < 100000 )
                 continue;
@@ -891,8 +897,11 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
             auto                     stubs = loose( net );
             std::vector<BOARD_ITEM*> old( run.begin(), run.end() );
 
-            old.push_back( sideA );
-            old.push_back( sideB );
+            if( sideA )
+                old.push_back( sideA );
+
+            if( sideB )
+                old.push_back( sideB );
 
             for( BOARD_ITEM* item : old )
                 aEdits.take( item );

@@ -1552,6 +1552,43 @@ BOOST_AUTO_TEST_CASE( TidyHugsParallelTrack )
 }
 
 
+// A run ending on a pad leaves the pad at 45 degrees to slide over beside the parallel track
+BOOST_AUTO_TEST_CASE( TidyHugsParallelTrackFromPad )
+{
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    NETINFO_ITEM* other = newNet( wxS( "TEST_B" ) );
+    NETINFO_ITEM* wall = newNet( wxS( "TEST_C" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 20, OY + 3 );
+    pad( wxS( "R92" ), other, OX, OY + 6 );
+    pad( wxS( "R93" ), other, OX + 20, OY + 6 );
+
+    for( int x : { 4, 6, 8, 10, 12, 14, 16 } )
+        pad( wxString::Format( wxS( "R%d" ), 100 + x ), wall, OX + x, OY );
+
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 0, 2.5 ), at( 0.5, 3 ), at( 20, 3 ) }, 0.25 );
+    draw( wxS( "TEST_B" ), { at( 0, 6 ), at( 20, 6 ) }, 0.25 );
+    BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+    tidy();
+
+    bool hugs = false;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() == PCB_TRACE_T && t->GetNetCode() == net->GetNetCode() && t->GetStart().y == t->GetEnd().y
+            && t->GetLength() >= mm( 2 ) )
+        {
+            hugs |= t->GetStart().y > at( 0, 5 ).y && t->GetStart().y < at( 0, 6 ).y;
+        }
+    }
+
+    BOOST_CHECK( hugs );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( LengthMatchWithoutRoomFails )
 {
     // A channel 1.4 mm wide round the straight path leaves no room for meanders
