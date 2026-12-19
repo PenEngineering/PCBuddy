@@ -671,6 +671,251 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
         tryPath( { t }, {}, t->GetStart(), t->GetEnd(), t->GetLayer(), true );
     }
 
+    // A long segment with a parallel segment of another net a few mm off slides across to run beside
+    // it at clearance, its corners moving along the segments either side, so tracks run as buses
+    constexpr int HUG_REACH = 6000000;
+    constexpr int HUG_MIN = 2000000;
+    constexpr int HUG_NEAR = 2500000; ///< a parallel track this close already makes a bus
+
+    // The one segment of the net that ends at aAt on aLayer, if nothing else of the net is there
+    auto sideAt = [&]( PCB_TRACK* aSeg, const VECTOR2I& aAt ) -> PCB_TRACK*
+    {
+        PCB_TRACK* found = nullptr;
+        int        count = 0;
+
+        for( PCB_TRACK* o : b.Tracks() )
+        {
+            if( o != aSeg && o->GetNetCode() == aSeg->GetNetCode() && o->HitTest( aAt, 1000 ) )
+            {
+                found = o;
+                ++count;
+            }
+        }
+
+        for( FOOTPRINT* fp : b.Footprints() )
+        {
+            for( PAD* p : fp->Pads() )
+                count += p->GetNetCode() == aSeg->GetNetCode() && p->HitTest( aAt );
+        }
+
+        if( count != 1 || !found || gone.count( found ) || !eligible( found ) || found->GetLayer() != aSeg->GetLayer()
+            || ( found->GetStart() != aAt && found->GetEnd() != aAt ) )
+        {
+            return nullptr;
+        }
+
+        return found;
+    };
+
+    // Where the line from aFar through aCorner meets the line through aOn along aDir
+    auto meet = []( const VECTOR2I& aFar, const VECTOR2I& aCorner, const VECTOR2D& aOn, const VECTOR2D& aDir )
+            -> std::optional<VECTOR2I>
+    {
+        VECTOR2D d = VECTOR2D( aCorner - aFar );
+        double   cross = d.x * aDir.y - d.y * aDir.x;
+
+        if( std::abs( cross ) < 1e-6 * d.EuclideanNorm() )
+            return std::nullopt;
+
+        double s = ( ( aOn.x - aFar.x ) * aDir.y - ( aOn.y - aFar.y ) * aDir.x ) / cross;
+
+        if( s * d.EuclideanNorm() < 100000 ) // the side segment would vanish or turn back
+            return std::nullopt;
+
+        return VECTOR2I( aFar ) + KiROUND( d * s );
+    };
+
+    for( PCB_TRACK* t : std::vector<PCB_TRACK*>( b.Tracks().begin(), b.Tracks().end() ) )
+    {
+        if( aEdits.expired() )
+            break;
+
+        if( gone.count( t ) || !eligible( t ) || t->Type() != PCB_TRACE_T || t->GetLength() == 0 )
+            continue;
+
+        std::optional<NET_ROLE> role = NetRole( b, *t->GetNet() );
+
+        if( role == NET_ROLE::CLOCK || role == NET_ROLE::RF || role == NET_ROLE::USB || role == NET_ROLE::SDIO
+            || role == NET_ROLE::QSPI )
+        {
+            continue;
+        }
+
+        // The straight run t is part of, which may be split in pieces, and the segment either side of it
+        std::vector<PCB_TRACK*> run = { t };
+        VECTOR2I                ends[2] = { t->GetStart(), t->GetEnd() };
+        PCB_TRACK*              sides[2] = { nullptr, nullptr };
+        VECTOR2D                dir = VECTOR2D( t->GetEnd() - t->GetStart() ) / t->GetLength();
+
+        for( int e : { 0, 1 } )
+        {
+            PCB_TRACK* last = t;
+
+            while( PCB_TRACK* s = sideAt( last, ends[e] ) )
+            {
+                VECTOR2I far = s->GetStart() == ends[e] ? s->GetEnd() : s->GetStart();
+                VECTOR2D d = VECTOR2D( far - ends[e] );
+
+                if( s->Type() != PCB_TRACE_T || std::abs( d.x * dir.y - d.y * dir.x ) > 1000
+                    || std::find( run.begin(), run.end(), s ) != run.end() )
+                {
+                    sides[e] = s;
+                    break;
+                }
+
+                run.push_back( s );
+                ends[e] = far;
+                last = s;
+            }
+        }
+
+        PCB_TRACK* sideA = sides[0];
+        PCB_TRACK* sideB = sides[1];
+        double     len = ( ends[1] - ends[0] ).EuclideanNorm();
+
+        if( !sideA || !sideB || sideA == sideB || std::find( run.begin(), run.end(), sideA ) != run.end()
+            || std::find( run.begin(), run.end(), sideB ) != run.end() || len < HUG_MIN )
+        {
+            continue;
+        }
+        VECTOR2D normal( -dir.y, dir.x );
+        double   shift = 0;
+        double   best = HUG_REACH + 1;
+        bool     hugged = false;
+
+        for( PCB_TRACK* o : b.Tracks() )
+        {
+            if( o->Type() != PCB_TRACE_T || o->GetNetCode() == t->GetNetCode() || o->GetLayer() != t->GetLayer()
+                || o->GetLength() == 0 )
+            {
+                continue;
+            }
+
+            VECTOR2D od = VECTOR2D( o->GetEnd() - o->GetStart() ) / o->GetLength();
+
+            if( std::abs( dir.x * od.y - dir.y * od.x ) > 0.01 )
+                continue;
+
+            VECTOR2D rel = VECTOR2D( o->GetStart() - ends[0] );
+            double   offset = rel.Dot( normal );
+            double   s0 = rel.Dot( dir ), s1 = VECTOR2D( o->GetEnd() - ends[0] ).Dot( dir );
+
+            if( std::min( std::max( s0, s1 ), len ) - std::max( std::min( s0, s1 ), 0.0 ) < len / 2 )
+                continue;
+
+            double want = ( t->GetWidth() + o->GetWidth() ) / 2.0
+                          + std::max( t->GetOwnClearance( t->GetLayer() ), o->GetOwnClearance( t->GetLayer() ) ) + 10000;
+
+            hugged |= std::abs( offset ) <= HUG_NEAR;
+
+            if( std::abs( offset ) > want + 100000 && std::abs( offset ) < best )
+            {
+                best = std::abs( offset );
+                shift = ( offset > 0 ? 1 : -1 ) * ( best - want );
+            }
+        }
+
+        // Already beside a track of its bus: sliding to a farther one would only leave it
+        if( shift == 0 || hugged )
+            continue;
+
+        VECTOR2I farA = sideA->GetStart() == ends[0] ? sideA->GetEnd() : sideA->GetStart();
+        VECTOR2I farB = sideB->GetStart() == ends[1] ? sideB->GetEnd() : sideB->GetStart();
+        double   was = sideA->GetLength() + len + sideB->GetLength();
+
+        // A side segment heading the way of the slide shortens as the corner runs down it: the slide
+        // stops before it is gone
+        double room = std::abs( shift );
+
+        for( const auto& [far, corner] : { std::pair( farA, ends[0] ), std::pair( farB, ends[1] ) } )
+        {
+            VECTOR2D d = VECTOR2D( corner - far );
+            double   across = d.Dot( normal );
+
+            if( across * shift < 0 )
+                room = std::min( room, std::abs( across ) * ( 1 - 100000 / d.EuclideanNorm() ) - 1000 );
+        }
+
+        // The full slide first, then shorter ones that stop short of something in between; a slide
+        // that leaves it out of reach of the neighbour is no use
+        for( double step : { 0.0, 250000.0, 500000.0 } )
+        {
+            double by = ( shift > 0 ? 1 : -1 ) * ( std::min( std::abs( shift ), room ) - step );
+
+            if( by * shift <= 0 || best - std::abs( by ) > HUG_NEAR )
+                break;
+
+            VECTOR2D                on = VECTOR2D( ends[0] ) + normal * by;
+            std::optional<VECTOR2I> c0 = meet( farA, ends[0], on, dir );
+            std::optional<VECTOR2I> c1 = meet( farB, ends[1], on, dir );
+
+            if( !c0 || !c1 || VECTOR2D( *c1 - *c0 ).Dot( dir ) < 100000 )
+                continue;
+
+            std::vector<VECTOR2I> pts = { farA, *c0, *c1, farB };
+            double                now = 0;
+
+            for( size_t i = 1; i < pts.size(); ++i )
+                now += ( pts[i] - pts[i - 1] ).EuclideanNorm();
+
+            if( now > was + 2 * std::abs( by ) )
+                continue;
+
+            bool out = true;
+
+            for( size_t i = 1; i < pts.size(); ++i )
+                out &= keepsOut( SEG( pts[i - 1], pts[i] ), *t, t->GetLayer() );
+
+            if( !out )
+                continue;
+
+            TRACK_REQUEST req;
+            req.net = t->GetNetname();
+            req.layer = t->GetLayer();
+            req.widthMm = pcbIUScale.IUTomm( t->GetWidth() );
+            req.points = pts;
+            req.snap45 = false;
+            req.arcCorners = aEdits.arcCorners;
+
+            BUILT                    built = BuildTrack( b, req );
+            std::vector<BOARD_ITEM*> check;
+
+            for( auto& m : built.items )
+                check.push_back( m.get() );
+
+            if( !clear( b, check ) )
+                continue;
+
+            int                      net = t->GetNetCode();
+            size_t                   before = missing( net );
+            auto                     stubs = loose( net );
+            std::vector<BOARD_ITEM*> old( run.begin(), run.end() );
+
+            old.push_back( sideA );
+            old.push_back( sideB );
+
+            for( BOARD_ITEM* item : old )
+                aEdits.take( item );
+
+            for( auto& m : built.items )
+                aEdits.add( std::move( m ) );
+
+            if( missing( net ) > before || loose( net ) > stubs )
+            {
+                for( BOARD_ITEM* item : check )
+                    aEdits.take( item );
+
+                for( BOARD_ITEM* item : old )
+                    aEdits.put( item );
+
+                continue;
+            }
+
+            gone.insert( old.begin(), old.end() );
+            break;
+        }
+    }
+
     // A via with a neighbour of another net in reach slides onto a 0, 45 or 90 degree line from it,
     // the tracks into it re-laid, so vias stand in rows
     constexpr int VIA_REACH = 2500000;
