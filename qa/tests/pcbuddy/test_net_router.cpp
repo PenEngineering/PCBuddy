@@ -1239,6 +1239,37 @@ BOOST_AUTO_TEST_CASE( TidyStraightensADetour )
 }
 
 
+// A long 45 degree run goes along the axes, its corner cut by a diagonal of over a millimetre, not a jog
+BOOST_AUTO_TEST_CASE( TidySquaresALongSlantWithAMillimetreCut )
+{
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 6, OY + 6 );
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 6, 6 ) }, 0.25 );
+    BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+    tidy();
+
+    int cuts = 0;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        VECTOR2I d = t->GetEnd() - t->GetStart();
+
+        if( t->Type() == PCB_TRACE_T && t->GetNetCode() == net->GetNetCode() && std::abs( d.x ) == std::abs( d.y ) )
+        {
+            BOOST_CHECK_LT( t->GetLength(), mm( 2 ) );
+            BOOST_CHECK_GE( t->GetLength(), mm( 1 ) );
+            ++cuts;
+        }
+    }
+
+    BOOST_CHECK_EQUAL( cuts, 1 );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( TidyKeepsABranchThatJoinsMidSegment )
 {
     pad( wxS( "R92" ), detour(), OX + 5, OY - 6 );
