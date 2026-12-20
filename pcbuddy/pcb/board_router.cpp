@@ -1007,7 +1007,7 @@ void TidyTracks( BOARD& b, const TIDY_EDITS& aEdits )
                 VECTOR2D foot = axis * ( d.Dot( axis ) / axis.Dot( axis ) );
                 VECTOR2D unit = axis / axis.EuclideanNorm();
 
-                for( double step : { 0.0, 250000.0, -250000.0, 500000.0, -500000.0 } )
+                for( double step : { 0.0, 250000.0, -250000.0, 500000.0, -500000.0, 750000.0, -750000.0, 1000000.0, -1000000.0 } )
                 {
                     VECTOR2I p = w + KiROUND( foot + unit * step );
                     int      slide = ( p - at ).EuclideanNorm();

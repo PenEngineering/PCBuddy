@@ -1589,6 +1589,48 @@ BOOST_AUTO_TEST_CASE( TidyHugsParallelTrackFromPad )
 }
 
 
+// A track of another net covers the line within half a millimetre of the foot: the via goes a millimetre along it
+BOOST_AUTO_TEST_CASE( TidyLinesViaUpAMillimetreAlongTheLine )
+{
+    blank();
+    NETINFO_ITEM* net = newNet( wxS( "TEST_N" ) );
+    NETINFO_ITEM* other = newNet( wxS( "TEST_B" ) );
+    newNet( wxS( "TEST_C" ) );
+    pad( wxS( "R90" ), net, OX, OY );
+    pad( wxS( "R91" ), net, OX + 10, OY );
+    pad( wxS( "R92" ), net, OX + 8, OY + 5 );
+    draw( wxS( "TEST_N" ), { at( 0, 0 ), at( 2, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 8, 0 ), at( 10, 0 ) }, 0.25 );
+    draw( wxS( "TEST_N" ), { at( 2, 0 ), at( 8, 0 ) }, 0.25, false, B_Cu );
+    draw( wxS( "TEST_N" ), { at( 8, 0 ), at( 8, 3 ) }, 0.25, false, B_Cu );
+    draw( wxS( "TEST_N" ), { at( 8, 3 ), at( 8, 5 ) }, 0.25 );
+    drawVia( wxS( "TEST_N" ), at( 2, 0 ), 0.6, 0.3 );
+    drawVia( wxS( "TEST_N" ), at( 8, 0 ), 0.6, 0.3 );
+    drawVia( wxS( "TEST_N" ), at( 8, 3 ), 0.6, 0.3 );
+    pad( wxS( "R93" ), other, OX + 10.45, OY + 3.3 );
+    drawVia( wxS( "TEST_B" ), at( 10.45, 3.3 ), 0.6, 0.3 );
+    draw( wxS( "TEST_C" ), { at( 6.5, 3.85 ), at( 8.6, 3.85 ) }, 0.25, false, B_Cu );
+    BOOST_REQUIRE( connected( wxS( "TEST_N" ) ) );
+
+    tidy();
+
+    VECTOR2I b = at( 10.45, 3.3 );
+    bool     lined = false;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T || t->GetNetCode() != net->GetNetCode() || ( t->GetPosition() - b ).EuclideanNorm() > mm( 2.5 ) )
+            continue;
+
+        VECTOR2I d = t->GetPosition() - b;
+        lined |= d.x == 0 || d.y == 0 || std::abs( d.x ) == std::abs( d.y );
+    }
+
+    BOOST_CHECK( lined );
+    BOOST_CHECK( connected( wxS( "TEST_N" ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( LengthMatchWithoutRoomFails )
 {
     // A channel 1.4 mm wide round the straight path leaves no room for meanders
