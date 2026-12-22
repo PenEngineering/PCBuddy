@@ -28,6 +28,7 @@
 #include <zone.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <queue>
@@ -38,6 +39,7 @@ namespace
 {
 constexpr int ROUNDS = 3; ///< negotiation rounds
 constexpr double VIA_COST = 1500000; ///< a layer change costs as much as this much path, in nm
+constexpr double FAN_ANGLE = M_PI / 4; ///< the links of a fan head within this of each other
 
 struct LINK
 {
@@ -77,7 +79,7 @@ std::vector<int> byPlace( const std::vector<int>& aNets, const std::vector<VECTO
 } // namespace
 
 
-std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t aMinGroup, size_t aMaxGroup )
+std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t aMinGroup, size_t aMaxGroup, int aFar )
 {
     std::set<int> planes;
 
@@ -145,6 +147,7 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
         const LINK&       seed = links[s];
         std::vector<LINK> group = { seed };
         std::vector<int>  member = { int( s ) };
+        int               fanSide = -1;
 
         for( size_t k = s + 1; k < links.size() && group.size() < aMaxGroup; ++k )
         {
@@ -158,8 +161,18 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
                 > ( l.b - seed.a ).EuclideanNorm() + ( l.a - seed.b ).EuclideanNorm() )
                 std::swap( l.a, l.b );
 
-            if( ( l.a - seed.a ).EuclideanNorm() <= aReach && ( l.b - seed.b ).EuclideanNorm() <= aReach )
+            double nearA = ( l.a - seed.a ).EuclideanNorm(), nearB = ( l.b - seed.b ).EuclideanNorm();
+            VECTOR2D u( seed.b - seed.a ), v( l.b - l.a );
+            bool     sameWay = u.Dot( v ) >= std::cos( FAN_ANGLE ) * u.EuclideanNorm() * v.EuclideanNorm();
+            // A fan shares one end, the one its first member shares, and spreads at the other
+            int      side = nearA <= aReach && nearB <= aFar ? 0 : nearB <= aReach && nearA <= aFar ? 1 : -1;
+            bool     fan = aFar > aReach && sameWay && side >= 0 && ( fanSide < 0 || side == fanSide );
+
+            if( ( nearA <= aReach && nearB <= aReach ) || fan )
             {
+                if( fan && ( nearA > aReach || nearB > aReach ) )
+                    fanSide = side;
+
                 group.push_back( l );
                 member.push_back( int( k ) );
             }
@@ -171,8 +184,16 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
         for( int m : member )
             used[m] = true;
 
-        BUNDLE b;
-        VECTOR2I d = seed.b - seed.a;
+        // The shared end of a fan is its start: its lanes part towards the finish
+        if( fanSide == 1 )
+        {
+            for( LINK& l : group )
+                std::swap( l.a, l.b );
+        }
+
+        const LINK& head = group.front();
+        BUNDLE      b;
+        VECTOR2I    d = head.b - head.a;
 
         std::vector<int>      nets;
         std::vector<VECTOR2I> starts, ends;
@@ -185,7 +206,7 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
             byNet[l.net] = l;
         }
 
-        b.nets = byPlace( nets, starts, seed.a, d );
+        b.nets = byPlace( nets, starts, head.a, d );
 
         for( int n : b.nets )
         {

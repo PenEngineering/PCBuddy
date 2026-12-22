@@ -69,12 +69,14 @@ struct TOPO_PLAN
 
 /**
  * Groups of aMinGroup or more nets whose links (a net's pads joined by a spanning tree, at least aMinLink long)
- * have both ends within aReach of the longest link's ends, at most aMaxGroup to a group.  Nets that have a zone
+ * have both ends within aReach of the longest link's ends, at most aMaxGroup to a group; with aFar set, the
+ * far ends may lie up to aFar apart where the links head within 45 degrees of each other: a fan out of one
+ * part.  Nets that have a zone
  * are left out: a plane
  * connects them.
  */
 std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach = 4000000, int aMinLink = 3000000, size_t aMinGroup = 3,
-                                size_t aMaxGroup = SIZE_MAX );
+                                size_t aMaxGroup = SIZE_MAX, int aFar = 0 );
 
 /**
  * One plan per bundle: a path of mesh edges with room for the whole bundle, found by a negotiated

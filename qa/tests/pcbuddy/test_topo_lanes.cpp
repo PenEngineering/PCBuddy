@@ -224,4 +224,58 @@ BOOST_AUTO_TEST_CASE( TwoNetRibbonOnASlantIsLaid )
 }
 
 
+// Three nets leave one part 1 mm apart for pins 10 mm apart: one fan, whose outer lanes stop short of their pins
+BOOST_AUTO_TEST_CASE( FanPartsTowardItsPins )
+{
+    BOARD      board;
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    std::map<int, VECTOR2I> farPin;
+
+    for( int i = 0; i < 3; ++i )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), i ), i + 1 );
+        board.Add( net );
+
+        for( VECTOR2I at : { VECTOR2I( 0, i ), VECTOR2I( 20, 10 * i ) } )
+        {
+            PAD* pad = new PAD( fp );
+            pad->SetNumber( wxString::Format( wxS( "%d%d" ), i, at.x ) );
+            pad->SetAttribute( PAD_ATTRIB::SMD );
+            pad->SetLayerSet( LSET( { F_Cu } ) );
+            pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( 600000, 600000 ) );
+            pad->SetNet( net );
+            pad->SetPosition( VECTOR2I( pcbIUScale.mmToIU( at.x ), pcbIUScale.mmToIU( at.y ) ) );
+            fp->Add( pad );
+        }
+
+        farPin[i + 1] = VECTOR2I( pcbIUScale.mmToIU( 20 ), pcbIUScale.mmToIU( 10 * i ) );
+    }
+
+    BOOST_CHECK_EQUAL( FindBundles( board, 6000000, 3000000, 1, 3 ).size(), 3 );
+
+    TOPO_MESH              mesh( board );
+    std::vector<BUNDLE>    bundles = FindBundles( board, 6000000, 3000000, 1, 3, 25000000 );
+    std::vector<TOPO_PLAN> plans = PlanBundles( mesh, bundles, board.GetDesignSettings().m_MinClearance );
+
+    BOOST_REQUIRE_EQUAL( bundles.size(), 1 );
+    BOOST_REQUIRE_EQUAL( bundles[0].nets.size(), 3 );
+
+    auto lanes = BuildLanes( mesh, plans[0], bundles[0], pitchOf( board ) );
+
+    BOOST_REQUIRE_EQUAL( lanes.size(), 3 );
+
+    for( const auto& [net, list] : lanes )
+    {
+        VECTOR2I end = list.front().back().B;
+
+        if( net == 2 )
+            BOOST_CHECK( end == farPin[net] );
+        else
+            BOOST_CHECK( end != farPin[net] && ( end - farPin[net] ).EuclideanNorm() < 10000000 );
+    }
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

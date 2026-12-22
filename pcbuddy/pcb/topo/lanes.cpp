@@ -28,6 +28,7 @@
 
 namespace
 {
+constexpr double PEEL_MIN = 3000000; ///< a pin this far off its ribbon's finish is left to the router (nm)
 
 double cross( const VECTOR2D& aA, const VECTOR2D& aB )
 {
@@ -515,8 +516,37 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
         while( nets == 1 && change < aPlan.changes.size() )
             viaPoint();
 
-        pts.push_back( stub( aBundle.to[k], line.size() > 2 ? VECTOR2I( line[line.size() - 2].at ) : VECTOR2I( start ), endLayer ) );
-        pts.push_back( aBundle.to[k] );
+        // A pin of a fan far off the finish takes the lane only to the point of it nearest the pin: the
+        // router goes on from there
+        if( ( VECTOR2D( aBundle.to[k] ) - finish ).EuclideanNorm() > PEEL_MIN )
+        {
+            VECTOR2D d = ( finish - line[line.size() - 2].at ).Resize( 1.0 );
+            double   rank = double( k ) - middle;
+
+            pts.push_back( VECTOR2I( finish + VECTOR2D( -d.y, d.x ) * ( rank * aPitch ) ) );
+
+            size_t   cut = pts.size() - 2;
+            VECTOR2I end = pts.back();
+
+            for( size_t i = 1; i + 1 < pts.size(); ++i )
+            {
+                VECTOR2I q = SEG( pts[i], pts[i + 1] ).NearestPoint( aBundle.to[k] );
+
+                if( ( q - aBundle.to[k] ).EuclideanNorm() < ( end - aBundle.to[k] ).EuclideanNorm() )
+                {
+                    cut = i;
+                    end = q;
+                }
+            }
+
+            pts.resize( cut + 1 );
+            pts.push_back( end );
+        }
+        else
+        {
+            pts.push_back( stub( aBundle.to[k], line.size() > 2 ? VECTOR2I( line[line.size() - 2].at ) : VECTOR2I( start ), endLayer ) );
+            pts.push_back( aBundle.to[k] );
+        }
 
         std::vector<SEG> lane;
 
