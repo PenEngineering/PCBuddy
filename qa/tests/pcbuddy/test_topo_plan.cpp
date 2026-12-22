@@ -234,4 +234,66 @@ BOOST_AUTO_TEST_CASE( MaxGroupSplitsWideRibbon )
 }
 
 
+BOOST_AUTO_TEST_CASE( PlanKeepsOutOfGapsNarrowerThanTheBundle )
+{
+    // Three nets cross a row of pads 1 mm apart that has one 4 mm hole well off the straight line:
+    // the plan goes through the hole, not between two pads
+    BOARD      board;
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    auto add = [&]( NETINFO_ITEM* aNet, int aX, int aY )
+    {
+        PAD* pad = new PAD( fp );
+        pad->SetNumber( wxString::Format( wxS( "%d_%d" ), aX, aY ) );
+        pad->SetAttribute( PAD_ATTRIB::SMD );
+        pad->SetLayerSet( LSET( { F_Cu } ) );
+        pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( 600000, 600000 ) );
+
+        if( aNet )
+            pad->SetNet( aNet );
+
+        pad->SetPosition( VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) ) );
+        fp->Add( pad );
+    };
+
+    for( int i = 0; i < 3; ++i )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), i ), i + 1 );
+        board.Add( net );
+        add( net, 0, i );
+        add( net, 20, i );
+    }
+
+    for( int y = -4; y <= 20; ++y )
+    {
+        if( y < 13 || y > 15 )
+            add( nullptr, 10, y );
+    }
+
+    TOPO_MESH              mesh( board );
+    std::vector<BUNDLE>    bundles = FindBundles( board, 6000000, 3000000, 1, 3 );
+    int                    clearance = board.GetDesignSettings().m_MinClearance;
+    std::vector<TOPO_PLAN> plans = PlanBundles( mesh, bundles, clearance );
+
+    BOOST_REQUIRE_EQUAL( bundles.size(), 1 );
+    BOOST_REQUIRE( !plans[0].steps.empty() );
+
+    int need = clearance;
+
+    for( int w : bundles[0].width )
+        need += w + clearance;
+
+    for( const TOPO_PLAN::STEP& s : plans[0].steps )
+    {
+        const TOPO_EDGE& e = mesh.Edges()[s.edge];
+        bool             column = mesh.Nodes()[e.a].pos.x == pcbIUScale.mmToIU( 10 )
+                                  && mesh.Nodes()[e.b].pos.x == pcbIUScale.mmToIU( 10 );
+
+        if( column )
+            BOOST_CHECK_GE( mesh.Gap( s.edge, s.layer ), need );
+    }
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

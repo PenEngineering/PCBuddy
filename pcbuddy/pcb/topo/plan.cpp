@@ -374,7 +374,8 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
                 bool free = pinNodes.count( edges[e].a ) || pinNodes.count( edges[e].b );
                 int  gap = aMesh.Gap( e, layer );
 
-                if( aMesh.Blocked( e, layer, ownNets ) )
+                // A gap narrower than the bundle is no way through: its lanes cannot be laid there
+                if( aMesh.Blocked( e, layer, ownNets ) || ( !free && gap < need ) )
                     continue;
 
                 size_t slot = size_t( e ) * layers + layer;
