@@ -93,6 +93,13 @@ constexpr int    ISLAND_SLACK = 50000;   ///< beyond the thermal gap, copper sti
 constexpr int    MIN_SPOKES = 2;         ///< KiCad's default minimum; fewer and DRC calls a thermal starved
 constexpr int    CAP_REACH = 5000000;    ///< a supply pin's decoupling cap is at most this far (nm)
 constexpr size_t IC_PADS = 8;           ///< a part with more pads is an IC: its plane pins get their own via
+constexpr int    RIBBON_REACH = 6000000;   ///< pins of a ribbon lie this near each other at an end it shares (nm)
+constexpr int    FAN_REACH = 25000000;     ///< and at the end a fan spreads to, this near (nm)
+constexpr int    LANE_MIN = 3000000;       ///< shorter links get no lane (nm)
+constexpr size_t RIBBON_NETS = 3;          ///< nets side by side in a ribbon
+constexpr double NET_DETOUR = 1.3;         ///< a longer lane, for its pins' distance, wanders: one net alone
+constexpr double RIBBON_DETOUR = 2.0;      ///< and a ribbon, which goes round to stay together
+constexpr int    DETOUR_SLACK = 3000000;   ///< on top of either (nm)
 
 
 /// Temporary edits to the board while it is routed; Stage() undoes them and stages their net
@@ -1489,29 +1496,73 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     if( aArgs.value( "plan_lanes", false ) || aArgs.value( "place_lanes", true ) )
     {
         TOPO_MESH           mesh( b );
-        // Ribbons of up to three nets from up to 6 mm apart: wider ribbons are laid badly or not at all,
-        // and choke later nets
-        std::vector<BUNDLE> bundles = FindBundles( b, 6000000, 3000000, 1, 3 );
+        // Ribbons of a few nets, their pins close at both ends or fanning out at one: wider
+        // ribbons are laid badly or not at all, and choke later nets
+        std::vector<BUNDLE> bundles = FindBundles( b, RIBBON_REACH, LANE_MIN, 1, RIBBON_NETS, FAN_REACH );
         int                 clearance = b.GetDesignSettings().m_MinClearance;
         auto                plans = PlanBundles( mesh, bundles, clearance, b.GetDesignSettings().GetCurrentViaSize() );
         bool                place = aArgs.value( "place_lanes", true );
 
-        for( size_t i = 0; i < bundles.size(); ++i )
+        auto pitchFor = [&]( const TOPO_PLAN& aPlan )
         {
-            int pitch = b.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth() + clearance;
+            int track = b.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth();
 
             // Lanes that swap by a via are spaced for it: the via and the track beside it need their clearance
-            if( !plans[i].vias.empty() )
-            {
-                int track = b.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth();
+            if( !aPlan.vias.empty() )
+                return std::max( track + clearance, b.GetDesignSettings().GetCurrentViaSize() / 2 + clearance + track / 2 );
 
-                pitch = std::max( pitch, b.GetDesignSettings().GetCurrentViaSize() / 2 + clearance + track / 2 );
+            return track + clearance;
+        };
+
+        // A ribbon that finds no way through, or none its lanes fit, loses its last net and is planned
+        // again: two nets pass where three do not, and one where two do not
+        for( size_t round = 1; round < RIBBON_NETS; ++round )
+        {
+            std::vector<BUNDLE> split;
+
+            for( size_t i = 0; i < bundles.size(); ++i )
+            {
+                const BUNDLE& bundle = bundles[i];
+                size_t        cut = bundle.nets.size() - 1;
+
+                if( cut == 0 || BuildLanes( mesh, plans[i], bundle, pitchFor( plans[i] ) ).size() == bundle.nets.size() )
+                {
+                    split.push_back( bundle );
+                    continue;
+                }
+
+                for( auto [lo, hi] : { std::pair<size_t, size_t>( 0, cut ), std::pair<size_t, size_t>( cut, cut + 1 ) } )
+                {
+                    BUNDLE part;
+
+                    for( size_t k = lo; k < hi; ++k )
+                    {
+                        part.nets.push_back( bundle.nets[k] );
+                        part.from.push_back( bundle.from[k] );
+                        part.to.push_back( bundle.to[k] );
+                        part.width.push_back( bundle.width[k] );
+                    }
+
+                    split.push_back( part );
+                }
             }
 
+            if( split.size() == bundles.size() )
+                break;
+
+            bundles = std::move( split );
+            plans = PlanBundles( mesh, bundles, clearance, b.GetDesignSettings().GetCurrentViaSize() );
+        }
+
+        for( size_t i = 0; i < bundles.size(); ++i )
+        {
+            int                   pitch = pitchFor( plans[i] );
             std::vector<VECTOR2I> viaPts;
             auto                  lanes = BuildLanes( mesh, plans[i], bundles[i], pitch, &viaPts );
 
             // A lane far longer than its pins are apart wanders round obstacles: its nets are routed like any other
+            const double detour = bundles[i].nets.size() > 1 ? RIBBON_DETOUR : NET_DETOUR;
+
             for( const auto& [net, list] : lanes )
             {
                 for( const std::vector<SEG>& line : list )
@@ -1521,7 +1572,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                     for( const SEG& s : line )
                         length += s.Length();
 
-                    if( !line.empty() && length > 1.3 * ( line.back().B - line.front().A ).EuclideanNorm() + 3000000 )
+                    if( !line.empty() && length > detour * ( line.back().B - line.front().A ).EuclideanNorm() + DETOUR_SLACK )
                     {
                         lanes.clear();
                         break;
