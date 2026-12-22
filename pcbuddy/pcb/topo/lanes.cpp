@@ -218,7 +218,9 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
         mid.push_back( a + dir * ( ( ( b - a ).EuclideanNorm() + reachA - reachB ) / 2 ) );
     }
 
-    std::vector<PORTAL> portals = { { start, start, 0, 0 } };
+    // The ends are not gaps: the bends added on the first and last legs take their room from them
+    const double        open = std::numeric_limits<double>::max();
+    std::vector<PORTAL> portals = { { start, start, open, 0 } };
 
     for( size_t j = 0; j < aPlan.steps.size(); ++j )
     {
@@ -283,7 +285,7 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
         portals.push_back( p );
     }
 
-    portals.push_back( { finish, finish, 0, aPlan.steps.size() - 1 } );
+    portals.push_back( { finish, finish, open, aPlan.steps.size() - 1 } );
 
     std::vector<BEND> line = pull( portals );
 

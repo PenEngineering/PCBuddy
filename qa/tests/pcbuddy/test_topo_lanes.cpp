@@ -27,6 +27,7 @@
 
 #include <board.h>
 #include <board_design_settings.h>
+#include <footprint.h>
 #include <netclass.h>
 #include <pad.h>
 #include <project/net_settings.h>
@@ -184,6 +185,42 @@ BOOST_AUTO_TEST_CASE( LanesAvoidOtherPads )
 
     std::cout << "LANE vertices " << vertices << " inside other pads " << inside << std::endl;
     BOOST_CHECK_EQUAL( inside, 0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( TwoNetRibbonOnASlantIsLaid )
+{
+    // Two nets from one pin pair to another 8 mm over: the corner that squares the slant must not
+    // squeeze the lanes onto one point
+    BOARD      board;
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    for( int i = 0; i < 2; ++i )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), i ), i + 1 );
+        board.Add( net );
+
+        for( VECTOR2I at : { VECTOR2I( 0, i ), VECTOR2I( 20, 8 + i ) } )
+        {
+            PAD* pad = new PAD( fp );
+            pad->SetNumber( wxString::Format( wxS( "%d%d" ), i, at.x ) );
+            pad->SetAttribute( PAD_ATTRIB::SMD );
+            pad->SetLayerSet( LSET( { F_Cu } ) );
+            pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( 600000, 600000 ) );
+            pad->SetNet( net );
+            pad->SetPosition( VECTOR2I( pcbIUScale.mmToIU( at.x ), pcbIUScale.mmToIU( at.y ) ) );
+            fp->Add( pad );
+        }
+    }
+
+    TOPO_MESH              mesh( board );
+    std::vector<BUNDLE>    bundles = FindBundles( board, 6000000, 3000000, 1, 3 );
+    std::vector<TOPO_PLAN> plans = PlanBundles( mesh, bundles, board.GetDesignSettings().m_MinClearance );
+
+    BOOST_REQUIRE_EQUAL( bundles.size(), 1 );
+    BOOST_REQUIRE_EQUAL( bundles[0].nets.size(), 2 );
+    BOOST_CHECK_EQUAL( BuildLanes( mesh, plans[0], bundles[0], pitchOf( board ) ).size(), 2 );
 }
 
 
