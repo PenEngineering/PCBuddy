@@ -97,7 +97,12 @@ add_library( pcbuddy_pcb STATIC
     pcb/heat_sim.cpp
     pcb/power_sim.cpp
     pcb/topo/lanes.cpp
+    pcb/topo/draw_plan.cpp
+    pcb/topo/pin_rows.cpp
+    pcb/topo/roads.cpp
+    pcb/topo/room_map.cpp
     pcb/topo/plan.cpp
+    pcb/topo/sketch.cpp
     pcb/topo/topo_mesh.cpp
 )
 set_target_properties( pcbuddy_pcb PROPERTIES POSITION_INDEPENDENT_CODE ON )

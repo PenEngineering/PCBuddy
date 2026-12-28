@@ -176,6 +176,10 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
 {
     std::map<int, std::vector<std::vector<SEG>>> lanes;
 
+    // Pins that share a triangle have no edge to cross: the lane joins them straight
+    if( aPlan.steps.empty() && aPlan.found && aBundle.nets.size() == 1 )
+        lanes[aBundle.nets[0]] = { { SEG( aBundle.from[0], aBundle.to[0] ) } };
+
     if( aPlan.steps.empty() )
         return lanes;
 
@@ -383,9 +387,6 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
 
         if( clear )
             break;
-
-        if( pass == 59 )
-            return lanes;
     }
 
     // The ribbon runs at multiples of 45 degrees; its lanes, offset from it, stay parallel
@@ -393,7 +394,7 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
     {
         VECTOR2D before = v > 0 ? line[v].at - line[v - 1].at : VECTOR2D();
 
-        if( std::optional<VECTOR2D> corner = OctilinearCorner( line[v].at, line[v + 1].at, before ) )
+        if( std::optional<VECTOR2D> corner = nets > 1 ? OctilinearCorner( line[v].at, line[v + 1].at, before ) : std::nullopt )
         {
             line.insert( line.begin() + v + 1, BEND{ *corner, line[v].portal } );
             ++v;
@@ -456,11 +457,23 @@ std::map<int, std::vector<std::vector<SEG>>> BuildLanes( const TOPO_MESH& aMesh,
         // A layer change is a point at the middle of its triangle, between the bends before and after it
         auto viaPoint = [&]()
         {
-            const std::array<int, 3>& tri = aMesh.Triangles()[aPlan.changes[change].triangle];
-            VECTOR2D                  at;
+            const int triangle = aPlan.changes[change].triangle;
+            VECTOR2D  at;
 
-            for( int node : tri )
-                at += VECTOR2D( aMesh.Nodes()[node].pos ) / 3.0;
+            if( triangle >= 0 )
+            {
+                for( int node : aMesh.Triangles()[triangle] )
+                    at += VECTOR2D( aMesh.Nodes()[node].pos ) / 3.0;
+            }
+            else
+            {
+                // On an edge: the middle of the stretch the order gives this net there
+                const TOPO_PLAN::STEP& s = aPlan.steps[aPlan.changeAt[change] - 1];
+                const TOPO_EDGE&       e = aMesh.Edges()[s.edge];
+                VECTOR2D               a( aMesh.Nodes()[e.a].pos );
+
+                at = a + ( VECTOR2D( aMesh.Nodes()[e.b].pos ) - a ).Resize( ( s.slotLo + s.slotHi ) / 2.0 );
+            }
 
             pts.emplace_back( at );
 

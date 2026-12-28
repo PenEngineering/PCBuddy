@@ -20,9 +20,12 @@
 #ifndef PCBUDDY_TOPO_PLAN_H
 #define PCBUDDY_TOPO_PLAN_H
 
+#include <geometry/seg.h>
 #include <math/vector2d.h>
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <vector>
 
 class BOARD;
@@ -49,6 +52,7 @@ struct TOPO_PLAN
         std::vector<int> nets; ///< in order along the edge, from its first node to its second
         int              slotLo = 0; ///< the bundle's stretch of an edge it shares, from its first node; none when
         int              slotHi = 0; ///< slotHi is not above slotLo
+        std::optional<SEG> lane; ///< the piece of its road's lane it is on there, if on any: it is drawn as that line
     };
 
     /// Two neighbouring nets trade places in a triangle.
@@ -62,8 +66,9 @@ struct TOPO_PLAN
 
     std::vector<STEP>   steps;
     std::vector<VIA_AT> vias;
-    std::vector<VIA_AT> changes; ///< a net alone changes layer in a triangle; .nets is empty
+    std::vector<VIA_AT> changes; ///< a net alone changes layer; .triangle -1 is on the edge of the step before
     std::vector<size_t> changeAt; ///< steps before each change
+    bool                found = false; ///< a way exists; it has no steps when both pins share a triangle
 };
 
 
@@ -77,6 +82,19 @@ struct TOPO_PLAN
  */
 std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach = 4000000, int aMinLink = 3000000, size_t aMinGroup = 3,
                                 size_t aMaxGroup = SIZE_MAX, int aFar = 0 );
+
+/// For nets side by side, how long the road is from any of the pins aFrom to the nearest of each group of aTo
+using PART_LENGTHS = std::function<std::vector<double>( const std::vector<int>& aNets, const std::vector<VECTOR2I>& aFrom,
+                                                        const std::vector<std::vector<VECTOR2I>>& aTo )>;
+
+/**
+ * Every signal link in exactly one bus: the links that join the same two pin rows.  Each net joins its pads by
+ * a spanning tree; nets that share parts join them in one order, so that they can run beside each other.
+ * A row is one side of a part; two-pin parts lying near each other make one row together.
+ * Nets are in pin order along the start row.  Nets that have a zone are left out.
+ * @param aLengths how far apart parts are for the nets of a bus; as the crow flies when not given
+ */
+std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths = {} );
 
 /**
  * One plan per bundle: a path of mesh edges with room for the whole bundle, found by a negotiated

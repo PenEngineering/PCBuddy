@@ -22,9 +22,11 @@
 
 #include <board.h>
 #include <board_design_settings.h>
+#include <footprint.h>
 #include <netclass.h>
 #include <pad.h>
 #include <project/net_settings.h>
+#include <trigo.h>
 #include <zone.h>
 
 #include <algorithm>
@@ -40,6 +42,14 @@ namespace
 constexpr int ROUNDS = 3; ///< negotiation rounds
 constexpr double VIA_COST = 1500000; ///< a layer change costs as much as this much path, in nm
 constexpr double FAN_ANGLE = M_PI / 4; ///< the links of a fan head within this of each other
+constexpr size_t SMALL_PART_PADS = 2; ///< a resistor or capacitor: its pads make rows only with their neighbours'
+constexpr size_t BUS_PARTS = 3; ///< nets that have this many parts in common are one bus
+constexpr double ROW_GAP = 2500000; ///< two-pin parts this near stand in one row, in nm (two 1.27 mm pitches)
+constexpr double HUB_COST = 0.3; ///< what the way back to the main part counts, against the length of the new piece
+
+constexpr double UNSHARED = 1e9; ///< added between parts of a bus that no net joins, in nm: farther than any way on a board
+
+constexpr double JOINED = -1; ///< the way between pins that copper joins already: nearer than any other
 
 struct LINK
 {
@@ -222,7 +232,328 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
 }
 
 
-std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aBundles, int aClearance, int aVia )
+std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths )
+{
+    std::set<int> planes;
+
+    for( ZONE* zone : aBoard.Zones() )
+        planes.insert( zone->GetNetCode() );
+
+    int width = aBoard.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth();
+
+    // Each pad's row: the side of its part it is nearest, in the part's own frame.  A small part's pads
+    // take their rows from the small parts around them instead
+    std::vector<PAD*>   pads;
+    std::vector<int>    row;
+    std::vector<size_t> small;
+    int                 rows = 0;
+
+    for( FOOTPRINT* fp : aBoard.Footprints() )
+    {
+        std::vector<VECTOR2I> local;
+        BOX2I                 box;
+
+        for( PAD* pad : fp->Pads() )
+        {
+            VECTOR2I p = pad->GetPosition() - fp->GetPosition();
+            RotatePoint( p, -fp->GetOrientation() );
+
+            if( local.empty() )
+                box = BOX2I( p, VECTOR2I( 0, 0 ) );
+            else
+                box.Merge( p );
+
+            local.push_back( p );
+        }
+
+        bool isSmall = local.size() <= SMALL_PART_PADS;
+
+        for( size_t i = 0; i < local.size(); ++i )
+        {
+            const int off[4] = { local[i].x - box.GetLeft(), box.GetRight() - local[i].x,
+                                 local[i].y - box.GetTop(), box.GetBottom() - local[i].y };
+
+            if( isSmall )
+                small.push_back( pads.size() );
+
+            row.push_back( isSmall ? -1 : rows + int( std::min_element( off, off + 4 ) - off ) );
+            pads.push_back( fp->Pads()[i] );
+        }
+
+        rows += isSmall ? 0 : 4;
+    }
+
+    const int bigRows = rows;
+
+    for( size_t s : small )
+    {
+        if( row[s] >= 0 )
+            continue;
+
+        std::vector<size_t> open = { s };
+        row[s] = rows;
+
+        while( !open.empty() )
+        {
+            size_t a = open.back();
+            open.pop_back();
+
+            for( size_t b : small )
+            {
+                if( row[b] < 0 && ( pads[a]->GetPosition() - pads[b]->GetPosition() ).EuclideanNorm() <= ROW_GAP )
+                {
+                    row[b] = rows;
+                    open.push_back( b );
+                }
+            }
+        }
+
+        ++rows;
+    }
+
+    std::map<int, std::vector<std::pair<VECTOR2I, int>>> pins; ///< per net: place, row
+    std::set<std::tuple<int, int, int>>                  seen;
+
+    for( size_t i = 0; i < pads.size(); ++i )
+    {
+        int      net = pads[i]->GetNetCode();
+        VECTOR2I p = pads[i]->GetPosition();
+
+        if( net > 0 && !planes.count( net ) && seen.insert( { net, p.x, p.y } ).second )
+            pins[net].push_back( { p, row[i] } );
+    }
+
+    // The nets of a bus visit the same parts, and side by side only when all do so in the same order: they
+    // hang on one tree of parts, grown from the one that serves the most nets by short ways back to it
+    auto partOf = [&]( int aRow ) { return aRow < bigRows ? aRow / 4 : aRow; };
+
+    std::map<int, std::set<int>> parts;  ///< per net
+    std::map<int, int>           busOf;  ///< per net, the first net of its bus
+    std::map<int, int>           served; ///< per part that is not small, how many nets
+
+    for( const auto& [net, p] : pins )
+    {
+        busOf[net] = net;
+
+        for( const auto& [at, r] : p )
+            served[partOf( r )] += parts[net].insert( partOf( r ) ).second && r < bigRows;
+    }
+
+    for( const auto& [net, own] : parts )
+    {
+        for( const auto& [other, theirs] : parts )
+        {
+            std::vector<int> common;
+            std::set_intersection( own.begin(), own.end(), theirs.begin(), theirs.end(), std::back_inserter( common ) );
+
+            if( other >= net || common.size() < BUS_PARTS || busOf[other] == busOf[net] )
+                continue;
+
+            for( int from = std::max( busOf[net], busOf[other] ), to = std::min( busOf[net], busOf[other] ); auto& [n, bus] : busOf )
+                bus = bus == from ? to : bus;
+        }
+    }
+
+    // Per bus, how far apart its parts are along its tree
+    std::map<int, std::map<std::pair<int, int>, double>> along;
+
+    for( const auto& [first, bus] : busOf )
+    {
+        if( bus != first )
+            continue;
+
+        std::map<int, std::pair<VECTOR2D, int>> sum; ///< per part, the bus's pins on it
+        std::map<int, std::map<int, std::vector<VECTOR2I>>> pinsOn; ///< per net, its pins on each part
+        std::map<std::pair<int, int>, double>   apart;
+        std::vector<int>                        nets;
+
+        for( const auto& [net, p] : pins )
+        {
+            for( const auto& [at, r] : p )
+            {
+                if( busOf[net] != bus )
+                    break;
+
+                auto& [total, n] = sum[partOf( r )];
+                total += VECTOR2D( at );
+                ++n;
+                pinsOn[net][partOf( r )].push_back( at );
+            }
+
+            if( busOf[net] == bus )
+                nets.push_back( net );
+        }
+
+        for( const auto& [a, pinA] : sum )
+        {
+            for( const auto& [b, pinB] : sum )
+                apart[{ a, b }] = UNSHARED + ( pinA.first / pinA.second - pinB.first / pinB.second ).EuclideanNorm();
+        }
+
+        // Two parts are as far apart as their pins on one net are: pins of two nets are never joined
+        for( const auto& [net, onPart] : pinsOn )
+        {
+            std::vector<std::vector<VECTOR2I>> groups;
+
+            for( const auto& [part, at] : onPart )
+                groups.push_back( at );
+
+            for( const auto& [a, at] : onPart )
+            {
+                const std::vector<double> lengths = aLengths ? aLengths( nets, at, groups ) : std::vector<double>();
+                size_t                    k = 0;
+
+                for( const auto& [b, pin] : onPart )
+                {
+                    const double length = aLengths ? lengths[k++]
+                                                   : ( sum[a].first / sum[a].second - sum[b].first / sum[b].second ).EuclideanNorm();
+                    apart[{ a, b }] = std::min( apart[{ a, b }], length );
+                }
+            }
+        }
+
+        std::map<std::pair<int, int>, double>& tree = along[bus];
+        std::vector<int>                       in = { std::max_element( sum.begin(), sum.end(),
+                [&]( const auto& a, const auto& b ) { return served[a.first] < served[b.first]; } )->first };
+
+        while( in.size() < sum.size() )
+        {
+            double best = std::numeric_limits<double>::max();
+            int    from = 0, to = 0;
+
+            for( int a : in )
+            {
+                for( const auto& [b, pin] : sum )
+                {
+                    const double d = apart[{ a, b }] + HUB_COST * tree[{ in.front(), a }];
+
+                    if( d < best && std::find( in.begin(), in.end(), b ) == in.end() )
+                    {
+                        best = d;
+                        from = a;
+                        to = b;
+                    }
+                }
+            }
+
+            for( int a : in )
+                tree[{ a, to }] = tree[{ to, a }] = tree[{ a, from }] + apart[{ from, to }];
+
+            in.push_back( to );
+        }
+    }
+
+    // Pins of a net that touch the same drawn copper are joined by it
+    std::map<int, std::vector<std::set<VECTOR2I>>> touching; ///< per net, the pins on each piece of drawn copper
+
+    for( auto& [key, shape] : CopperAreas( aBoard ) )
+    {
+        for( int o = 0; o < shape.OutlineCount(); ++o )
+        {
+            const SHAPE_POLY_SET piece( shape.COutline( o ) );
+            std::set<VECTOR2I>&  on = touching[key.first].emplace_back();
+
+            for( PAD* pad : pads )
+            {
+                if( pad->GetNetCode() == key.first && pad->IsOnLayer( key.second )
+                    && piece.Collide( pad->GetEffectiveShape( key.second ).get() ) )
+                {
+                    on.insert( pad->GetPosition() );
+                }
+            }
+        }
+    }
+
+    auto joined = [&]( int aNet, const VECTOR2I& aFrom, const VECTOR2I& aTo )
+    {
+        return std::ranges::any_of( touching[aNet], [&]( const std::set<VECTOR2I>& aOn )
+                                                    { return aOn.count( aFrom ) && aOn.count( aTo ); } );
+    };
+
+    // Each net's spanning tree links, filed under the two rows they join; a second link of a net between
+    // the same rows goes to a bus of its own
+    std::map<std::tuple<int, int, int>, std::vector<LINK>> buses;
+
+    for( const auto& [net, p] : pins )
+    {
+        std::vector<bool>                  in( p.size(), false );
+        std::map<std::pair<int, int>, int> count;
+        in[0] = true;
+
+        auto far = [&]( const std::pair<VECTOR2I, int>& a, const std::pair<VECTOR2I, int>& b )
+        {
+            if( joined( net, a.first, b.first ) )
+                return std::pair<double, double>( JOINED, 0 );
+
+            return std::pair<double, double>( along[busOf[net]][{ partOf( a.second ), partOf( b.second ) }],
+                                              ( a.first - b.first ).EuclideanNorm() );
+        };
+
+        for( size_t k = 1; k < p.size(); ++k )
+        {
+            std::pair<double, double> best( std::numeric_limits<double>::max(), 0 );
+            size_t bi = 0, bj = 0;
+
+            for( size_t i = 0; i < p.size(); ++i )
+            {
+                for( size_t j = 0; j < p.size(); ++j )
+                {
+                    if( in[i] && !in[j] && far( p[i], p[j] ) < best )
+                    {
+                        best = far( p[i], p[j] );
+                        bi = i;
+                        bj = j;
+                    }
+                }
+            }
+
+            in[bj] = true;
+
+            if( best.first == JOINED )
+                continue;
+
+            if( p[bi].second > p[bj].second )
+                std::swap( bi, bj );
+
+            std::pair<int, int> ends( p[bi].second, p[bj].second );
+
+            buses[{ ends.first, ends.second, count[ends]++ }].push_back( { net, p[bi].first, p[bj].first, width } );
+        }
+    }
+
+    std::vector<BUNDLE> result;
+
+    for( const auto& [key, group] : buses )
+    {
+        std::vector<int>      nets;
+        std::vector<VECTOR2I> starts;
+        std::map<int, LINK>   byNet;
+
+        for( const LINK& l : group )
+        {
+            nets.push_back( l.net );
+            starts.push_back( l.a );
+            byNet[l.net] = l;
+        }
+
+        BUNDLE bus;
+        bus.nets = byPlace( nets, starts, group.front().a, group.front().b - group.front().a );
+
+        for( int n : bus.nets )
+        {
+            bus.from.push_back( byNet[n].a );
+            bus.to.push_back( byNet[n].b );
+            bus.width.push_back( byNet[n].width );
+        }
+
+        result.push_back( bus );
+    }
+
+    return result;
+}
+
+
+std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH&aMesh, const std::vector<BUNDLE>& aBundles, int aClearance, int aVia )
 {
     const std::vector<TOPO_NODE>&           nodes = aMesh.Nodes();
     const std::vector<TOPO_EDGE>&           edges = aMesh.Edges();
@@ -603,7 +934,7 @@ std::vector<TOPO_PLAN> PlanBundles( const TOPO_MESH& aMesh, const std::vector<BU
 
         auto reach = [&]( int aNode )
         {
-            return std::abs( dir.x ) * nodes[aNode].half.x + std::abs( dir.y ) * nodes[aNode].half.y;
+            return nodes[aNode].Reach( dir );
         };
 
         double lo = reach( e.a );
