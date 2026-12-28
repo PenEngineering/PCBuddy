@@ -42,7 +42,8 @@ struct ROUTING_SESSION;
  * shortest nets.  Connections that find no free path are routed again over rippable copper
  * (unlocked, not in keep, not a differential pair) with PathFinder-style negotiated congestion:
  * the nets they cross are ripped up and routed again, with a history cost growing where nets
- * keep competing.  Improvement passes then reroute each net against the rest and keep the result
+ * keep competing.  roads gives buses the way they take: their nets are planned within it only.
+ * Improvement passes then reroute each net against the rest and keep the result
  * when the cost (unrouted, vias, length, segments) drops, until no gain or time_s runs out.
  * Everything is staged in the session's commit and pushed once.
  */
@@ -52,6 +53,8 @@ nlohmann::json RouteBoard( ROUTING_SESSION& aSession, const nlohmann::json& aArg
 struct TIDY_EDITS
 {
     std::function<bool( BOARD_ITEM* )>                              movable; ///< a track or via it may take
+    std::function<bool( BOARD_ITEM* )>                              planned; ///< else only a long slant running alone may go
+    std::function<void( BOARD_ITEM* )>                              plan; ///< an added item takes the place of a planned one
     std::function<void( BOARD_ITEM* )>                              take;
     std::function<void( BOARD_ITEM* )>                              put; ///< put a taken item back
     std::function<void( std::unique_ptr<BOARD_CONNECTED_ITEM> )>    add;
@@ -65,6 +68,12 @@ struct TIDY_EDITS
  * crystals and leaves other nets' thermal pads their spokes.
  */
 void TidyTracks( BOARD& aBoard, const TIDY_EDITS& aEdits );
+
+/**
+ * Cut every movable track that hangs loose back to where its net joins it, and take up those joined
+ * at one end only.
+ */
+void TakeLooseEnds( BOARD& aBoard, const TIDY_EDITS& aEdits );
 
 /**
  * Push and shove, limited: move each victim, a straight track or a via that aMovable allows,

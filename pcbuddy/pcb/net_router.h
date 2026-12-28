@@ -20,6 +20,7 @@
 #ifndef PCBUDDY_NET_ROUTER_H
 #define PCBUDDY_NET_ROUTER_H
 
+#include <pcbuddy/pcb/topo/sketch.h>
 #include <pcbuddy/pcb/track_builder.h>
 
 #include <kiid.h>
@@ -82,7 +83,7 @@ class NET_ROUTER
 {
 public:
     /// aRippable: other nets' tracks and vias a rip-up search may run over.  On an inner plane layer
-    /// a fast net takes no track and others take none under a fast net, unless aUsePlaneLayers.
+    /// a signal takes no track and power takes none under a fast net, unless aUsePlaneLayers.
     NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> aArcCorners,
                 const std::set<KIID>& aRippable = {}, bool aUsePlaneLayers = false );
 
@@ -101,8 +102,45 @@ public:
     /// A connection whose path hops layers is searched again over the whole board for a way round
     void SetWide( bool aWide ) { m_wide = aWide; }
 
+    /// A route may end anywhere on the net's filled pours that aFrom is not joined to, by a via into them too
+    void SetIntoPour( bool aInto ) { m_intoPour = aInto; }
+
     /// Polylines of a planned bundle: the connection whose ends match one of them is kept near it
-    void SetLanes( std::vector<std::vector<SEG>> aLanes ) { m_lanes = std::move( aLanes ); }
+    /// With aOn, the planned layer of each segment of the only lane, the search also pays for running on another;
+    /// a segment marked in aHold is a line to stay on, not only to run near
+    void SetLanes( std::vector<std::vector<SEG>> aLanes, std::vector<PCB_LAYER_ID> aOn = {}, std::vector<char> aHold = {} )
+    {
+        m_lanes = std::move( aLanes );
+        m_laneLayers = std::move( aOn );
+        m_laneHold = std::move( aHold );
+    }
+
+    /// The roads given to nets: a net with one runs along it only, and round the two ends as far as the road is
+    /// away.  With aMayLeave a connection that finds no way there is routed anywhere
+    void SetRoads( const std::vector<GIVEN_ROAD>& aRoads, bool aMayLeave );
+
+    /// A line planned for another net but not laid yet: a track, or a via on each layer when it has no length
+    struct RESERVED
+    {
+        SEG          line;
+        PCB_LAYER_ID layer;
+        int          width;
+        float        cost = 0; ///< not 0: a spot lanes fought over, paid per cell whether taken now or not
+        bool         drawn = false; ///< a track as it will be laid: worth running beside
+    };
+
+    /// What a cell across the way out of another net's fine-pitch pin costs, for a search into the pour
+    void SetWayOutCost( float aCost ) { m_wayOutCost = aCost; }
+
+    /// The search pays aCost per cell to come within aClearance of one of aLines.  With aGather it also
+    /// pays a little to run anywhere but right beside one, so that lanes drawn together form buses.
+    void SetReserved( std::vector<RESERVED> aLines, int aClearance, float aCost = 30, bool aGather = false )
+    {
+        m_reserved = std::move( aLines );
+        m_reservedClearance = aClearance;
+        m_reservedCost = aCost;
+        m_gather = aGather;
+    }
 
     /// One item's copper, hole or keepout on one layer, with the clearance the net keeps to it.
     struct OBSTACLE
@@ -119,14 +157,21 @@ public:
     };
 
 private:
+    /// Route in wider and wider windows, with aOnRoad on the net's roads only
+    NET_ROUTE route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
+                     const VECTOR2I& aToPos, const CONGESTION* aCongestion, bool aOnRoad );
+
     /// One search in aWindow; aRetry is set when a larger window might find a path.  A path found
     /// sets aCost to its search cost and aStrip when it runs over a cap-to-IC return strip.
     NET_ROUTE routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
                        const VECTOR2I& aToPos, const BOX2I& aWindow, int aNeck, const CONGESTION* aCongestion,
-                       bool& aRetry, float& aCost, bool& aStrip );
+                       bool aOnRoad, bool& aRetry, float& aCost, bool& aStrip );
 
     BOARD&                    m_board;
     NETINFO_ITEM&             m_net;
+    /// Some 8 cells lie across a way out: the two vias that pin then has to take
+    static constexpr float    WAY_OUT_COST = 750;
+
     std::optional<bool>       m_arcCorners;
     std::vector<PCB_LAYER_ID> m_layers;
     int                       m_width;
@@ -135,8 +180,19 @@ private:
     float                     m_returnCost; ///< per cell over a cap-to-IC return strip
     float                     m_viaScale = 1;
     bool                      m_wide = false;
+    bool                      m_intoPour = false;
+    float                     m_wayOutCost = WAY_OUT_COST;
     std::vector<std::vector<SEG>> m_lanes; ///< see SetLanes
+    std::vector<PCB_LAYER_ID>     m_laneLayers; ///< see SetLanes
+    std::vector<char>             m_laneHold;   ///< see SetLanes
+    std::vector<RESERVED>         m_reserved; ///< see SetReserved
+    int                           m_reservedClearance = 0;
+    float                         m_reservedCost = 0;
+    bool                          m_gather = false;
+    std::vector<std::pair<GIVEN_ROAD::LEG, int>> m_roads; ///< the net's, with how far each reaches; see SetRoads
+    bool                          m_mayLeave = false;
     std::vector<OBSTACLE>     m_obstacles;
+    std::vector<std::pair<SEG, size_t>> m_waysOut; ///< straight out from other nets' fine-pitch pins, with the layer
 
     /// Area of another net's copper that tracks pay to cross: level 1 over a plane that is not on
     /// the parts' side, 2 a local pour, 3 that plane under a multi-pin part, 4 between a
@@ -152,6 +208,7 @@ private:
     std::vector<bool>         m_plane;  ///< per layer: an inner plane to keep whole under fast nets
     bool                      m_fast = false;
     bool                      m_switching = false;
+    bool                      m_signal = false; ///< neither power nor ground
     int                       m_stubScale = 1;
     std::vector<std::shared_ptr<SHAPE>> m_fastCopper; ///< other fast nets' tracks and pads
 

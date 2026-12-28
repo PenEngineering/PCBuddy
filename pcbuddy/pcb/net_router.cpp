@@ -28,9 +28,11 @@
 #include <geometry/shape_poly_set.h>
 #include <geometry/shape_segment.h>
 #include <geometry/shape_simple.h>
+#include <netclass.h>
 #include <pad.h>
 #include <pcb_shape.h>
 #include <pcb_track.h>
+#include <project/net_settings.h>
 #include <zone.h>
 
 #include <pcbuddy/agent/tool_progress.h>
@@ -62,6 +64,7 @@ constexpr float WIDEN_EXCESS = 180; ///< a path this much dearer than the straig
 constexpr float VIA_ROOM_COST = 400; ///< a via inside another pad's extra room blocks that pad's escape
 constexpr float BEND_COST[] = { 0, 4, 20, 60 }; ///< turning 0, 45, 90 or 135 degrees; never 180
 constexpr float RIP_COST = 30;         ///< per cell over rippable copper: crossing a track costs ~20 mm
+constexpr float MAKEWAY_RIP = 4;       ///< times dearer once the board is full: a net to route anew is worth a via
 constexpr float HISTORY_STEP = 8;      ///< history cost added per conflict at a contested place
 constexpr int   CONGESTION_PITCH = 200000; ///< history is kept per 0.2 mm
 constexpr float GREED = 1.2f;          ///< heuristic weight: paths at most 20% dearer, found far faster
@@ -72,9 +75,12 @@ constexpr float PAD_COST = 20;         ///< leaving or entering a pad off its lo
 constexpr float OFF_CENTRE_COST = 4;   ///< per cell inside an end pad off both its centre lines
 constexpr float TUBE_COST = 0.05f;     ///< per cell step, per cell beyond the lane tube, up to TUBE_REACH
 constexpr int   TUBE_RADIUS = 24;      ///< cells (0.6 mm) either side of a lane that cost nothing
+constexpr float OFF_LAYER_COST = 1;    ///< per cell step off the layer the plan has the lane on
+constexpr int   HOLD_COST = 4;         ///< cells beyond the tube that one cell off a line to stay on counts for
 constexpr int   TUBE_REACH = 80;       ///< cells beyond the tube at which the cost stops growing
 constexpr float HUG_DISCOUNT = 0.1f;   ///< per cell off a step run alongside another net's track, as a bus is
 constexpr int   HUG_BAND = 2 * 25000;  ///< width of that band, just beyond the track's room
+constexpr float APART_COST = 0.3f;     ///< per cell away from every line planned beside, when lanes are drawn to gather
 constexpr float UNDER_COST = 3;      ///< per cell over or under another net's copper on another layer
 constexpr float PLANE_COST = 1;        ///< per cell on another net's plane layer: cuts in the plane cost
 constexpr float POUR_COST = 4;         ///< per cell over another net's local pour: a nick beats two vias
@@ -91,6 +97,9 @@ const int DY[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
 
 /// What a track centred on a cell would do, worst last.
 enum : uint8_t { FREE, ROOM_CELL, NECK_CELL, BLOCKED };
+
+/// How a cell lies to the lines planned for other nets.
+enum : uint8_t { APART, BESIDE, TAKEN };
 
 
 /// The search window: per copper layer a track state per cell, and one via map for all layers.
@@ -324,7 +333,6 @@ void land( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget )
 
     aPts[n] = aTarget;
 }
-
 } // namespace
 
 
@@ -416,7 +424,9 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
 
     // Nets that carry current take the whole of a small pad's width, not half of it
     m_switching = IsSwitchingNet( aBoard, aNet );
-    m_stubScale = m_switching || NetRole( aBoard, aNet ) == NET_ROLE::POWER ? 2 : 1;
+    const std::optional<NET_ROLE> role = NetRole( aBoard, aNet );
+    m_stubScale = m_switching || role == NET_ROLE::POWER ? 2 : 1;
+    m_signal = role != NET_ROLE::POWER && role != NET_ROLE::GROUND;
 
     m_minWidth = std::max( bds.m_TrackMinWidth,
                            drc->EvalRules( TRACK_WIDTH_CONSTRAINT, &probe, nullptr, F_Cu ).GetValue().Min() );
@@ -476,6 +486,9 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
             }
         }
 
+        // A pin with copper that stays has its way out already
+        auto mayGo = [&]( const PCB_TRACK* aJoined ) { return m_rippable.count( aJoined->m_Uuid ) > 0; };
+
         // A fine-pitch pin's escape lane, from its tip outward, takes no via: the via would box
         // the pin in before its own track has fanned out
         if( !sameNet && pad && static_cast<PAD*>( aItem )->GetParentFootprint() )
@@ -494,8 +507,15 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
                     axis = -axis;
 
                 VECTOR2I tip = p->GetPosition() + VECTOR2I( axis * ( std::max( size.x, size.y ) / 2.0 ) );
-                add( std::make_shared<SHAPE_SEGMENT>( tip, tip + VECTOR2I( axis * double( ESCAPE_LANE ) ), 0 ),
-                     -1, -1, 0, false );
+                const SEG way( tip, tip + VECTOR2I( axis * double( ESCAPE_LANE ) ) );
+                add( std::make_shared<SHAPE_SEGMENT>( way, 0 ), -1, -1, 0, false );
+
+                for( size_t l = 0; l < m_layers.size(); ++l )
+                {
+                    if( p->IsOnLayer( m_layers[l] ) && aBoard.GetConnectivity()->GetPadCount( p->GetNetCode() ) > 1
+                        && std::ranges::all_of( aBoard.GetConnectivity()->GetConnectedTracks( p ), mayGo ) )
+                        m_waysOut.push_back( { way, l } );
+                }
             }
         }
 
@@ -508,6 +528,13 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
                 int clr = rule( HOLE_CLEARANCE_CONSTRAINT, aItem, m_layers[l] );
                 add( hole, int( l ), clr, clr, false, soft );
             }
+        }
+
+        // A drill keeps off other drills by the shape the check takes
+        if( aItem->HasHole() && !soft && !( sameNet && aItem->Type() == PCB_VIA_T ) )
+        {
+            add( aItem->GetEffectiveHoleShape( UNDEFINED_LAYER, HOLE_TO_HOLE_CONSTRAINT ), -1, -1,
+                 std::max( 0, bds.m_HoleToHoleMin - ( dflt.viaSizeIU - dflt.viaDrillIU ) / 2 ), false );
         }
     };
 
@@ -772,8 +799,41 @@ NET_ROUTER::NET_ROUTER( BOARD& aBoard, NETINFO_ITEM& aNet, std::optional<bool> a
 }
 
 
+void NET_ROUTER::SetRoads( const std::vector<GIVEN_ROAD>& aRoads, bool aMayLeave )
+{
+    const int clearance = m_board.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetClearance();
+
+    m_roads.clear();
+    m_mayLeave = aMayLeave;
+
+    for( const GIVEN_ROAD& road : aRoads )
+    {
+        if( std::ranges::count( road.nets, m_net.GetNetCode() ) == 0 )
+            continue;
+
+        for( const GIVEN_ROAD::LEG& leg : road.legs )
+            m_roads.push_back( { leg, KiROUND( road.Reach( m_width, clearance ) ) } );
+    }
+}
+
+
 NET_ROUTE NET_ROUTER::Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
                               const VECTOR2I& aToPos, const CONGESTION* aCongestion )
+{
+    if( !m_roads.empty() )
+    {
+        NET_ROUTE out = route( aFrom, aFromPos, aTo, aToPos, aCongestion, true );
+
+        if( out.failure.empty() || !m_mayLeave )
+            return out;
+    }
+
+    return route( aFrom, aFromPos, aTo, aToPos, aCongestion, false );
+}
+
+
+NET_ROUTE NET_ROUTER::route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
+                              const VECTOR2I& aToPos, const CONGESTION* aCongestion, bool aOnRoad )
 {
     // Near the end pads a track may narrow to the rules' minimum, as fine-pitch pins need
     int neck = std::min( m_width, m_minWidth );
@@ -786,12 +846,30 @@ NET_ROUTE NET_ROUTER::Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromP
     {
         BOX2I window = endBox( aFrom, aFromPos );
         window.Merge( endBox( aTo, aToPos ) );
+
+        // Lanes drawn together may go a long way round: the whole lane is searched along
+        for( const std::vector<SEG>& lane : m_lanes )
+        {
+            for( const SEG& s : lane )
+            {
+                if( m_gather )
+                    window.Merge( s.B );
+            }
+        }
+
         window.Inflate( reach );
+
+        // A road may go a long way round: in the end all of it is searched along
+        if( aOnRoad && reach == std::rbegin( WINDOWS )[0] )
+        {
+            for( const auto& [leg, side] : m_roads )
+                window.Merge( leg.line.BBox( side ) );
+        }
 
         bool  retry = false;
         float pathCost = 0;
         bool  strip = false;
-        out = routeIn( aFrom, aFromPos, aTo, aToPos, window, neck, aCongestion, retry, pathCost, strip );
+        out = routeIn( aFrom, aFromPos, aTo, aToPos, window, neck, aCongestion, aOnRoad, retry, pathCost, strip );
 
         if( out.failure.empty() )
         {
@@ -811,10 +889,10 @@ NET_ROUTE NET_ROUTER::Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromP
                                        + 0.414 * std::min( std::abs( d.x ), std::abs( d.y ) ) )
                              / CELL;
 
-            if( !strip && ( reach >= WINDOWS[1] || pathCost - straight < WIDEN_EXCESS ) )
+            if( m_gather || !strip && ( reach >= WINDOWS[1] || pathCost - straight < WIDEN_EXCESS ) )
                 break;
         }
-        else if( !retry )
+        else if( !retry || m_gather )
         {
             break;
         }
@@ -829,8 +907,8 @@ NET_ROUTE NET_ROUTER::Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromP
         bool  retry = false;
         float pathCost = 0;
         bool  strip = false;
-        out = routeIn( aFrom, aFromPos, aTo, aToPos, m_board.GetBoardEdgesBoundingBox(), neck, aCongestion, retry,
-                       pathCost, strip );
+        out = routeIn( aFrom, aFromPos, aTo, aToPos, m_board.GetBoardEdgesBoundingBox(), neck, aCongestion, aOnRoad,
+                       retry, pathCost, strip );
 
         if( out.failure.empty() && pathCost < bestCost )
         {
@@ -845,7 +923,8 @@ NET_ROUTE NET_ROUTER::Route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromP
 
 NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
                                const VECTOR2I& aToPos, const BOX2I& aWindow, int aNeck,
-                               const CONGESTION* aCongestion, bool& aRetry, float& aCost, bool& aStrip )
+                               const CONGESTION* aCongestion, bool aOnRoad, bool& aRetry, float& aCost,
+                               bool& aStrip )
 {
     size_t layers = m_layers.size();
     int    halfW = m_width / 2;
@@ -882,7 +961,8 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     map.planeLevel.assign( layers, std::vector<uint8_t>( plane, 0 ) );
 
     // How far each cell lies beyond the tube of the planned lane this connection belongs to
-    std::vector<uint8_t> tube;
+    std::vector<uint8_t>      tube;
+    std::vector<PCB_LAYER_ID> tubeLayer; ///< the planned layer of the lane where it passes nearest each cell
 
     for( const std::vector<SEG>& lane : m_lanes )
     {
@@ -893,6 +973,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         {
             // Beyond the reach of the lane the cost is the same everywhere: only its surroundings are measured
             tube.assign( plane, TUBE_REACH );
+            tubeLayer.assign( m_laneLayers.empty() ? 0 : plane, UNDEFINED_LAYER );
 
             BOX2I near( lane.front().A );
 
@@ -914,17 +995,78 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                         continue;
 
                     int64_t best = INT64_MAX;
+                    int64_t held = INT64_MAX;
 
-                    for( const SEG& s : lane )
-                        best = std::min<int64_t>( best, s.SquaredDistance( p ) );
+                    for( size_t k = 0; k < lane.size(); ++k )
+                    {
+                        const int64_t distance = lane[k].SquaredDistance( p );
 
-                    int cells = int( std::sqrt( double( best ) ) / CELL ) - TUBE_RADIUS;
+                        if( distance < std::min( best, held ) && !tubeLayer.empty() )
+                            tubeLayer[y * map.w + x] = m_laneLayers[k];
+
+                        int64_t& nearest = !m_laneHold.empty() && m_laneHold[k] ? held : best;
+                        nearest = std::min( nearest, distance );
+                    }
+
+                    int cells = int( std::sqrt( double( std::min( best, held ) ) ) / CELL ) - TUBE_RADIUS;
+
+                    // Off a line to stay on, but not so far that the lane may not pass
+                    if( held < best && cells < TUBE_REACH )
+                        cells = std::min( int( std::sqrt( double( held ) ) / CELL ) * HOLD_COST, TUBE_REACH - 1 );
+
                     tube[y * map.w + x] = uint8_t( std::clamp( cells, 0, TUBE_REACH ) );
                 }
             }
 
             break;
         }
+    }
+
+    // Per layer, the cells that would crowd a line planned for another net
+    std::vector<std::vector<uint8_t>> reserved( m_reserved.empty() ? 0 : layers, std::vector<uint8_t>( plane, 0 ) );
+    std::vector<uint8_t>              viaReserved( m_reserved.empty() ? 0 : plane, 0 );
+    std::vector<std::vector<float>>   fought( m_gather ? layers : 0, std::vector<float>( plane, 0 ) );
+
+    for( const RESERVED& r : m_reserved )
+    {
+        const size_t l = std::find( m_layers.begin(), m_layers.end(), r.layer ) - m_layers.begin();
+
+        if( l == m_layers.size() )
+            continue;
+
+        const SHAPE_SEGMENT shape( r.line, r.width );
+        const int           room = m_reservedClearance + MARGIN + halfW;
+        const int           viaRoom = m_reservedClearance + MARGIN + halfV;
+
+        if( !shape.BBox( viaRoom ).Intersects( aWindow ) )
+            continue;
+
+        if( r.cost > 0 && m_gather )
+        {
+            map.ForCells( shape, room, [&]( int aCell, int aDist ) { fought[l][aCell] += r.cost; } );
+            continue;
+        }
+
+        map.ForCells( shape, std::max( room + HUG_BAND, viaRoom ),
+                      [&]( int aCell, int aDist )
+                      {
+                          if( aDist < room )
+                              reserved[l][aCell] = TAKEN;
+                          else if( r.drawn && aDist < room + HUG_BAND )
+                              reserved[l][aCell] = std::max<uint8_t>( reserved[l][aCell], BESIDE );
+
+                          if( aDist < viaRoom )
+                              viaReserved[aCell] = 1;
+                      } );
+    }
+
+    // Per layer, the cells where a track would wall in another net's pin
+    std::vector<std::vector<uint8_t>> wayOut( m_intoPour ? layers : 0, std::vector<uint8_t>( plane, 0 ) );
+
+    for( const auto& [way, l] : m_waysOut )
+    {
+        if( !wayOut.empty() )
+            map.ForCells( SHAPE_SEGMENT( way, 0 ), halfW + MARGIN, [&]( int aCell, int ) { wayOut[l][aCell] = 1; } );
     }
 
     for( const PLANE_AREA& a : m_planeAreas )
@@ -1021,13 +1163,13 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                       } );
     }
 
-    // Plane layers: no track for a fast net, none under a fast net for the rest; vias still pass
+    // Plane layers: no track for a signal, none under a fast net for power; vias still pass
     for( size_t l = 0; l < layers; ++l )
     {
         if( !m_plane[l] )
             continue;
 
-        if( m_fast || m_switching )
+        if( m_fast || m_switching || m_signal )
             map.track[l].assign( plane, BLOCKED );
 
         for( const std::shared_ptr<SHAPE>& copper : m_fastCopper )
@@ -1090,8 +1232,44 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     int stubFrom = stubOf( aFrom );
     int stubTo = stubOf( aTo );
 
+    // Kept to its roads, the net may run along them and round its two ends as far as they are away: per layer,
+    // whether each cell is on them, found out when the search first asks
+    enum : uint8_t { UNASKED, ON_ROAD, OFF_ROAD };
+    std::vector<std::vector<uint8_t>> rides( aOnRoad ? layers : 0, std::vector<uint8_t>( plane, UNASKED ) );
+    double                            fromAway = std::numeric_limits<double>::max();
+    double                            toAway = std::numeric_limits<double>::max();
+
+    for( const auto& [leg, side] : m_roads )
+    {
+        fromAway = std::min( fromAway, double( leg.line.Distance( aFromPos ) ) + side );
+        toAway = std::min( toAway, double( leg.line.Distance( aToPos ) ) + side );
+    }
+
+    auto onRoad = [&]( size_t aLayer, int aCell )
+    {
+        uint8_t& known = rides[aLayer][aCell];
+
+        if( known == UNASKED )
+        {
+            const VECTOR2I p = map.At( aCell );
+            const bool     on = ( p - aFromPos ).EuclideanNorm() <= fromAway || ( p - aToPos ).EuclideanNorm() <= toAway
+                            || std::ranges::any_of( m_roads, [&]( const auto& ride )
+                                       { return ride.first.layer == m_layers[aLayer] && ride.first.line.Distance( p ) <= ride.second; } );
+            known = on ? ON_ROAD : OFF_ROAD;
+        }
+
+        return known == ON_ROAD;
+    };
+
     auto passable = [&]( size_t aLayer, int aCell )
     {
+        // A lane drawn with others stays in the corridor of its plan
+        if( m_gather && !tube.empty() && tube[aCell] == TUBE_REACH )
+            return false;
+
+        if( aOnRoad && !onRoad( aLayer, aCell ) )
+            return false;
+
         uint8_t s = map.track[aLayer][aCell];
 
         if( s != NECK_CELL )
@@ -1182,9 +1360,9 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         return out;
     }
 
-    // The tracks and vias already joined to aFrom are starts too: a route leaves its side's copper
+    // The tracks and vias already joined to aFrom, through a pour too, are starts too: a route leaves its side's copper
     // where that is best, instead of running along it and touching it twice, closing a loop
-    std::vector<BOARD_CONNECTED_ITEM*> fromSide = m_board.GetConnectivity()->GetConnectedItems( &aFrom, EXCLUDE_ZONES );
+    std::vector<BOARD_CONNECTED_ITEM*> fromSide = m_board.GetConnectivity()->GetConnectedItems( &aFrom );
 
     for( BOARD_CONNECTED_ITEM* item : fromSide )
     {
@@ -1237,6 +1415,70 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                                   goal.Merge( BOX2I( map.At( aCell ), VECTOR2I( 0, 0 ) ) );
                               }
                           } );
+        }
+    }
+
+    // So is each filled piece of its pours that nothing on aFrom's side lies in (3)
+    for( const ZONE* zone : m_board.Zones() )
+    {
+        if( !m_intoPour || zone->GetIsRuleArea() || zone->GetNetCode() != m_net.GetNetCode() )
+            continue;
+
+        for( size_t l = 0; l < layers; ++l )
+        {
+            if( !zone->IsOnLayer( m_layers[l] ) || !zone->HasFilledPolysForLayer( m_layers[l] ) )
+                continue;
+
+            const std::shared_ptr<SHAPE_POLY_SET>& fill = zone->GetFilledPolysList( m_layers[l] );
+
+            for( int i = 0; i < fill->OutlineCount(); ++i )
+            {
+                const SHAPE_LINE_CHAIN& outline = fill->COutline( i );
+
+                if( !outline.BBox().Intersects( aWindow )
+                    || std::any_of( fromSide.begin(), fromSide.end(),
+                                    [&]( BOARD_CONNECTED_ITEM* item )
+                                    {
+                                        return item->Type() != PCB_ZONE_T && item->IsOnLayer( m_layers[l] )
+                                               && item->GetEffectiveShape( m_layers[l] )->Collide( &outline );
+                                    } ) )
+                {
+                    continue;
+                }
+
+                // Row by row, between the crossings of the outline
+                for( int y = 0; y < map.h; ++y )
+                {
+                    const VECTOR2I   row = map.At( y * map.w );
+                    std::vector<int> crossings;
+
+                    for( int s = 0; s < outline.SegmentCount(); ++s )
+                    {
+                        const SEG side = outline.CSegment( s );
+
+                        if( ( side.A.y > row.y ) != ( side.B.y > row.y ) )
+                            crossings.push_back( side.A.x + KiROUND( double( side.B.x - side.A.x ) * ( row.y - side.A.y ) / ( side.B.y - side.A.y ) ) );
+                    }
+
+                    std::sort( crossings.begin(), crossings.end() );
+
+                    for( size_t c = 0; c + 1 < crossings.size(); c += 2 )
+                    {
+                        const int first = std::max( 0, ( crossings[c] - row.x + CELL - 1 ) / CELL );
+
+                        for( int x = first; x < map.w && map.At( y * map.w + x ).x <= crossings[c + 1]; ++x )
+                        {
+                            const int cell = y * map.w + x;
+
+                            if( passable( l, cell ) && !target[l * plane + cell] )
+                            {
+                                target[l * plane + cell] = 3;
+                                goal.Merge( BOX2I( map.At( cell ), VECTOR2I( 0, 0 ) ) );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1304,6 +1546,8 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     std::vector<int>    parent( target.size(), -1 );
     int64_t             viaGap2 = SEG::Square( m_board.GetDesignSettings().m_HoleToHoleMin + m_via );
     std::vector<int8_t> dir( target.size(), -1 );
+    std::vector<int>    lastVia( target.size(), -1 ); ///< the last via of the path to a cell
+    const float         ripCost = RIP_COST * ( m_intoPour ? MAKEWAY_RIP : 1 );
 
     using ENTRY = std::pair<float, int>;
     std::priority_queue<ENTRY, std::vector<ENTRY>, std::greater<ENTRY>> open;
@@ -1348,6 +1592,9 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
 
         closed[node] = 1;
 
+        if( parent[node] >= 0 )
+            lastVia[node] = parent[node] % plane == node % plane ? node : lastVia[parent[node]];
+
         if( target[node] )
         {
             found = node;
@@ -1378,6 +1625,22 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
             if( !tube.empty() )
                 step += len * TUBE_COST * tube[ny * map.w + nx];
 
+            if( !tubeLayer.empty() && tubeLayer[ny * map.w + nx] != UNDEFINED_LAYER
+                && m_layers[l] != tubeLayer[ny * map.w + nx] )
+                step += len * OFF_LAYER_COST;
+
+            if( !reserved.empty() )
+            {
+                uint8_t lies = reserved[l][ny * map.w + nx];
+                step += len * ( lies == TAKEN ? m_reservedCost : m_gather && lies == APART ? APART_COST : 0 );
+            }
+
+            if( !wayOut.empty() && wayOut[l][ny * map.w + nx] )
+                step += len * m_wayOutCost;
+
+            if( m_gather )
+                step += len * fought[l][ny * map.w + nx];
+
             step += len * ( map.offCentre[ny * map.w + nx] >> l & 1 ? OFF_CENTRE_COST : 0 );
             step += len * ( map.planeLevel[l][ny * map.w + nx] == 4   ? m_returnCost
                             : map.planeLevel[l][ny * map.w + nx] == 3 ? PLANE_IC_COST
@@ -1393,22 +1656,18 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
             if( aCongestion && map.soft[l][ny * map.w + nx] )
             {
                 auto it = aCongestion->find( congestionKey( l, map.At( ny * map.w + nx ) ) );
-                step += len * ( RIP_COST + ( it == aCongestion->end() ? 0 : it->second ) );
+                step += len * ( ripCost + ( it == aCongestion->end() ? 0 : it->second ) );
             }
 
             relax( next, node, cost[node] + step, d );
         }
 
-        // A via of the path itself just behind: their drills would be closer than hole-to-hole
-        // Walking the path back is dear, so it is done only for a via that would be taken
+        // A via of the path itself so near that their drills would be closer than hole-to-hole
         auto viaBehind = [&]()
         {
-            for( int n = node, p = parent[node]; p >= 0; n = p, p = parent[p] )
+            for( int v = lastVia[node]; v >= 0; v = lastVia[parent[v]] )
             {
-                if( ( map.At( int( p % plane ) ) - map.At( cell ) ).SquaredEuclideanNorm() > viaGap2 )
-                    break;
-
-                if( p % plane == n % plane )
+                if( ( map.At( int( v % plane ) ) - map.At( cell ) ).SquaredEuclideanNorm() <= viaGap2 )
                     return true;
             }
 
@@ -1428,7 +1687,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                 // that keeps being ripped moves elsewhere
                 if( aCongestion && map.viaSoft[cell] )
                 {
-                    rip = RIP_COST * 10;
+                    rip = ripCost * 10;
 
                     for( size_t lh = 0; lh < layers; ++lh )
                     {
@@ -1438,6 +1697,12 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                 }
 
                 float crowd = map.via[cell] == 2 ? VIA_ROOM_COST : 0;
+
+                if( !viaReserved.empty() && viaReserved[cell] )
+                    crowd += m_reservedCost * 10;
+
+                if( m_gather )
+                    crowd += ( fought[l][cell] + fought[l2][cell] ) * 10;
 
                 relax( int( l2 * plane + cell ), node, cost[node] + VIA_COST * m_viaScale + rip + crowd, -1 );
             }
@@ -1456,10 +1721,11 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     // via met, so the joint overlaps solidly instead of touching at an edge
     std::optional<SEG> joined;
 
-    if( target[found] == 2 )
-    {
+    if( target[found] != 1 )
         toExact = false;
 
+    if( target[found] == 2 )
+    {
         PCB_LAYER_ID layer = m_layers[found / plane];
         VECTOR2I     at = map.At( int( found % plane ) );
 
@@ -1539,7 +1805,10 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
                 return false;
 
             aTight += ( map.track[aLayer][c] != FREE ) + map.under[aLayer][c] + ( map.offCentre[c] >> aLayer & 1 )
-                      + ( map.planeLevel[aLayer][c] == 2 ) + ( map.planeLevel[aLayer][c] == 4 );
+                      + ( map.planeLevel[aLayer][c] == 2 ) + ( map.planeLevel[aLayer][c] == 4 )
+                      + ( !reserved.empty() && reserved[aLayer][c] == TAKEN )
+                      + ( m_gather && !reserved.empty() && reserved[aLayer][c] != BESIDE )
+                      + ( m_gather && fought[aLayer][c] > 0 );
         }
 
         return true;
