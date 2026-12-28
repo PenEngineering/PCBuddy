@@ -48,6 +48,8 @@
 #include <pcbuddy/pcb/rules/register_first_set.h>
 #include <pcbuddy/pcb/view_tools.h>
 
+#include <fstream>
+
 #include <wx/base64.h>
 #include <wx/ffile.h>
 #include <wx/filename.h>
@@ -121,6 +123,10 @@ BOOST_AUTO_TEST_CASE( RouteLabBoard )
         args["place_lanes"] = std::string( lanes ) == "place";
         args["plan_lanes"] = std::string( lanes ) == "plan";
     }
+
+    // PCBUDDY_LAB_ROADS=<file>: the roads argument, as JSON
+    if( const char* roads = std::getenv( "PCBUDDY_LAB_ROADS" ) )
+        args["roads"] = nlohmann::json::parse( std::ifstream( roads ) );
 
     if( std::getenv( "PCBUDDY_LAB_PLANE_LAYERS" ) )
         args["use_plane_layers"] = true;
