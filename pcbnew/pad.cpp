@@ -1241,8 +1241,8 @@ std::shared_ptr<SHAPE_SEGMENT> PAD::GetEffectiveHoleShape( PCB_LAYER_ID aLayer, 
     {
         int maxHoleSize = Padstack().GetMaxHoleSize();
 
-        // If it's bigger than the pad's hole, return it
-        if( maxHoleSize > getDrawCache().m_effectiveHoleShape->GetWidth() )
+        // If it's bigger than the pad's hole, return it.  A slot is as wide as its long side one way only
+        if( maxHoleSize > std::max( GetDrillSize().x, GetDrillSize().y ) )
             return std::make_shared<SHAPE_SEGMENT>( GetPosition(), GetPosition(), maxHoleSize );
     }
 
