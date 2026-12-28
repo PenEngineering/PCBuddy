@@ -580,7 +580,7 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
          "Autoroute: connect every unconnected pad of a net, of several nets, or one from -> to pad pair (REF.PIN). A grid "
          "search over the copper layers keeps every other net's clearance, the board edge and keepouts, adds "
          "vias to change layer and draws 45 degree tracks at the net's width; it never shorts. If a connection "
-         "On an inner plane layer fast nets (clock, SPI, USB, RF) take no track and other nets none under a "
+         "On an inner plane layer signals take no track and power nets none under a "
          "fast net (use_plane_layers lifts this). If a connection "
          "has no path, completed is false with the reason and nothing is drawn: move parts or clear room, "
          "then call again. A net with a copper zone is left to its pour: only plane vias and short stubs are "
@@ -593,7 +593,7 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "to":{"type":"string","description":"End pad of the same net"},
             "arc_corners":{"type":"boolean","description":"Round the corners with tangent arcs"},
             "via_scale":{"type":"number","description":"What a via costs against track, 1 by default; below 1 a short hop through another layer beats a detour"},
-            "use_plane_layers":{"type":"boolean","description":"Lift the plane-layer limits; cuts planes under fast nets"},
+            "use_plane_layers":{"type":"boolean","description":"Lift the plane-layer limits; cuts the planes"},
             "target_length_mm":{"type":"number","description":"Add meanders until the net is this long"},
             "match_to":{"type":"string","description":"Add meanders until the net is as long as this net"},
             "tolerance_mm":{"type":"number","description":"For target_length_mm or match_to, default 0.1"}}})",
@@ -656,6 +656,8 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
          "route; to route before a pour exists, name its nets in plane_nets. Ground nets are always left to a pour: "
          "add_zone for the ones listed in pour_needed (route_ground=true tracks them instead). Power and short nets go first; congestion is negotiated, then nets "
          "are rerouted while that cuts unrouted connections, vias and length, for up to time_s (default 60). "
+         "roads says where the buses go: the router keeps each named net on its road and only settles the details, "
+         "so plan them before a from_scratch run (see the routing rule on roads). "
          "The best result is committed even when incomplete. Returns completion_pct, unrouted_count, unrouted "
          "(first 10, with reasons), vias, length_mm, time_s, skipped_pairs, plane_nets.",
          R"({"type":"object","properties":{
@@ -663,9 +665,18 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
             "keep":{"type":"array","items":{"type":"string"},"description":"Nets whose copper is never ripped up"},
             "plane_nets":{"type":"array","items":{"type":"string"},"description":"Nets left to a pour you will add, routed with no tracks"},
             "route_ground":{"type":"boolean","description":"Track ground nets; only for a board that will have no ground pour"},
+            "roads":{"type":"array","description":"One entry per bus: nets that run side by side, and the rough way they take",
+              "items":{"type":"object","properties":{
+                "nets":{"type":"array","items":{"type":"string"}},
+                "path":{"type":"array","description":"Stretches of the way, each on one layer; a new stretch where the bus changes layer",
+                  "items":{"type":"object","properties":{
+                    "layer":{"type":"string"},
+                    "points":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"[x_mm, y_mm] of the middle of the bus, a few points are enough"}},
+                    "required":["layer","points"]}}},
+                "required":["nets","path"]}},
             "time_s":{"type":"number"},
             "arc_corners":{"type":"boolean"},
-            "use_plane_layers":{"type":"boolean","description":"Lift the plane-layer limits; cuts planes under fast nets"}}})",
+            "use_plane_layers":{"type":"boolean","description":"Lift the plane-layer limits; cuts the planes"}}})",
          true, [&aS]( const json& a ) { return RouteBoard( aS, a ); } );
 
     add( aTools, "place_via", "Place one via." + reportNote,
