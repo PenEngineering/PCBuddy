@@ -22,6 +22,9 @@
 #include <pcb_track.h>
 #include <zone.h>
 
+#include <drc/drc_engine.h>
+#include <footprint.h>
+#include <pad.h>
 #include <pcbuddy/pcb/clearance_check.h>
 
 #include <algorithm>
@@ -52,6 +55,82 @@ int drcCodeOf( const wxString& aKind )
 
 
 BOOST_FIXTURE_TEST_SUITE( ClearanceCheck, AKIRA_BOARD )
+
+
+/// The milled oval of a slot keeps its shape: a via beside its long side is far enough away
+BOOST_AUTO_TEST_CASE( AViaBesideASlotKeepsOffItsRealShape )
+{
+    BOARD     board;
+    const int MM = pcbIUScale.mmToIU( 1 );
+
+    board.GetDesignSettings().m_HoleToHoleMin = pcbIUScale.mmToIU( 0.25 );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    PAD*       slot = new PAD( fp );
+    slot->SetAttribute( PAD_ATTRIB::NPTH );
+    slot->SetLayerSet( PAD::UnplatedHoleMask() );
+    slot->SetDrillShape( PAD_DRILL_SHAPE::OBLONG );
+    slot->SetDrillSize( { 12 * MM, 2 * MM } );
+    fp->Add( slot );
+    board.Add( fp );
+
+    const std::shared_ptr<SHAPE_SEGMENT> hole = slot->GetEffectiveHoleShape( UNDEFINED_LAYER, HOLE_TO_HOLE_CONSTRAINT );
+
+    BOOST_CHECK_EQUAL( hole->GetWidth(), 2 * MM );
+    BOOST_CHECK_EQUAL( hole->GetSeg().Length(), 10 * MM );
+}
+
+
+/// A pour of another net in the way must not hide the keepout of a footprint behind it
+BOOST_AUTO_TEST_CASE( AFootprintKeepoutUnderAPourIsSeen )
+{
+    BOARD     board;
+    const int MM = pcbIUScale.mmToIU( 1 );
+
+    auto square = [&]( BOARD_ITEM_CONTAINER* aParent )
+    {
+        ZONE* zone = new ZONE( aParent );
+        zone->SetLayer( F_Cu );
+
+        for( const VECTOR2I& corner : { VECTOR2I( 0, 0 ), VECTOR2I( 10, 0 ), VECTOR2I( 10, 10 ), VECTOR2I( 0, 10 ) } )
+            zone->AppendCorner( corner * MM, -1 );
+
+        aParent->Add( zone );
+        return zone;
+    };
+
+    auto net = [&]( const wxString& aName )
+    {
+        NETINFO_ITEM* made = new NETINFO_ITEM( &board, aName );
+        board.Add( made );
+        return made;
+    };
+
+    square( &board )->SetNet( net( wxS( "GND" ) ) );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+    ZONE* keepout = square( fp );
+    keepout->SetIsRuleArea( true );
+    keepout->SetDoNotAllowTracks( true );
+
+    PCB_TRACK* track = new PCB_TRACK( &board );
+    track->SetLayer( F_Cu );
+    track->SetNet( net( wxS( "SIG" ) ) );
+    track->SetWidth( MM / 5 );
+    track->SetStart( { 2 * MM, 5 * MM } );
+    track->SetEnd( { 8 * MM, 5 * MM } );
+    board.Add( track );
+
+    auto drc = std::make_shared<DRC_ENGINE>( &board, &board.GetDesignSettings() );
+    drc->InitEngine( wxFileName() );
+    board.GetDesignSettings().m_DRCEngine = drc;
+
+    std::vector<UNCHECKED> unchecked;
+    const auto             hits = CheckItems( board, { track }, unchecked );
+
+    BOOST_CHECK_EQUAL( std::ranges::count( hits, wxString( wxS( "keepout" ) ), &DRC_HIT::kind ), 1 );
+}
 
 
 /// The measurement must find exactly what a full DRC run finds for the items it was given.

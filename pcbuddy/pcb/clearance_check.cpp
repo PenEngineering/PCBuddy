@@ -276,14 +276,6 @@ private:
         SHAPE* itemShape = aItemShape;
         SHAPE* otherShape = otherShapeOwner ? otherShapeOwner.get() : preparedOther.get();
 
-        // Same well-defined order the DRC uses, so EvalRules sees the same argument order
-        if( item->m_Uuid > other->m_Uuid )
-        {
-            std::swap( item, other );
-            std::swap( itemShape, otherShape );
-            std::swap( itemNet, otherNet );
-        }
-
         DRC_CONSTRAINT constraint;
         int            clearance = -1;
         int            actual = 0;
@@ -291,7 +283,10 @@ private:
 
         if( testClearance || testShorting )
         {
-            constraint = m_drc->EvalRules( CLEARANCE_CONSTRAINT, item, other, aLayer );
+            // Rules see the pair in the order the DRC uses. The hit itself is measured from the checked item:
+            // ids are random, so its place would otherwise differ from run to run
+            const bool swapped = item->m_Uuid > other->m_Uuid;
+            constraint = m_drc->EvalRules( CLEARANCE_CONSTRAINT, swapped ? other : item, swapped ? item : other, aLayer );
             clearance = constraint.GetValue().Min();
         }
 
@@ -439,6 +434,7 @@ private:
     void checkZones( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer, const BOX2I& aReach )
     {
         NETINFO_ITEM* net = netOf( aItem );
+        bool          fills = false;
 
         for( ZONE* zone : m_zones )
         {
@@ -470,9 +466,11 @@ private:
             if( !aReach.Intersects( zone->GetBoundingBox() ) )
                 continue;
 
-            m_unchecked.push_back( { "MFG-002", { aItem->m_Uuid }, wxS( "zone fill, refill moves it" ) } );
-            return;
+            fills = true;
         }
+
+        if( fills )
+            m_unchecked.push_back( { "MFG-002", { aItem->m_Uuid }, wxS( "zone fill, refill moves it" ) } );
     }
 
     void checkEdges( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer, SHAPE* aShape )
