@@ -2649,6 +2649,46 @@ BOOST_AUTO_TEST_CASE( RouteBoardPutsTwoViasAtAPowerLayerChange )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardTakesNoLongWayRoundToSaveVias )
+{
+    // Two vias lead under the wall; the way round its end, on one layer, is some 60 mm
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  wall = 30, apart = 10, edgeAt = 40, in = 3;
+
+    newNet( wxS( "TEST_B" ) );
+    pad( wxS( "R1" ), a, 0, 0 );
+    pad( wxS( "R2" ), a, apart, 0 );
+    draw( wxS( "TEST_B" ), { { mm( apart / 2 ), mm( -wall ) }, { mm( apart / 2 ), mm( wall ) } }, 0.25 ).front()->SetLocked( true );
+
+    draw( wxS( "TEST_A" ), { { mm( 0 ), mm( 0 ) }, { mm( in ), mm( 0 ) } }, 0.25 );
+    draw( wxS( "TEST_A" ), { { mm( in ), mm( 0 ) }, { mm( apart - in ), mm( 0 ) } }, 0.25, false, B_Cu );
+    draw( wxS( "TEST_A" ), { { mm( apart - in ), mm( 0 ) }, { mm( apart ), mm( 0 ) } }, 0.25 );
+
+    for( double x : { in, apart - in } )
+    {
+        PCB_VIA* via = new PCB_VIA( m_board.get() );
+        via->SetPosition( { mm( x ), mm( 0 ) } );
+        via->SetWidth( PADSTACK::ALL_LAYERS, mm( 0.6 ) );
+        via->SetDrill( mm( 0.3 ) );
+        via->SetNet( a );
+        m_board->Add( via );
+    }
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( { mm( -edgeAt ), mm( -edgeAt ) } );
+    edge->SetEnd( { mm( edgeAt ), mm( edgeAt ) } );
+    m_board->Add( edge );
+    m_board->BuildConnectivity();
+
+    call( "route_board", { { "mode", "improve" }, { "time_s", 5 } } );
+
+    BOOST_CHECK( connected( wxS( "TEST_A" ) ) );
+    BOOST_CHECK_LT( netLength( wxS( "TEST_A" ) ), 2 * apart );
+}
+
+
 BOOST_AUTO_TEST_CASE( BridgePinsMakeANetSwitching )
 {
     blank();

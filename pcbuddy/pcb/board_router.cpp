@@ -110,6 +110,7 @@ constexpr size_t MAKEWAY_MOVES = 24;    ///< nets routed again, at most, to let 
 constexpr int    CUT_REACH = 2000000;    ///< of a track in the way this much more is taken out either side, room to lead it round (nm)
 constexpr int    CUT_SAMPLE = 100000;    ///< steps along a track in which what comes too near is looked for (nm)
 constexpr float  POUR_VIA_SCALE = 0.05f;  ///< a via that joins a net to its own pour is its proper way, dear only to signals
+constexpr double VIA_LENGTH = 8e6;       ///< nm of track a via is worth, as in the plan: a longer way round to save one is no gain
 constexpr float  PLAN_VIA_SCALE = 8.0f / 75; ///< leading a planned lane round a spot, a via costs the 8 mm of track it does in the plan, so its vias stay
 constexpr int    ISLAND_SLACK = 50000;   ///< beyond the thermal gap, copper still counts as on a patch
 constexpr int    MIN_SPOKES = 2;         ///< KiCad's default minimum; fewer and DRC calls a thermal starved
@@ -275,8 +276,20 @@ std::string itemName( BOARD_CONNECTED_ITEM* aItem )
 }
 
 
-/// What a net's copper costs: unrouted connections first, then vias, length and segments.
+/// What a net's copper costs: unrouted connections, vias, length and segments.
 using COST = std::tuple<int, int, double, int>;
+
+
+/// True when aOne beats aOther: fewer unrouted connections, else less track with each via counted as the track it is worth
+bool cheaper( const COST& aOne, const COST& aOther )
+{
+    auto key = []( const COST& aCost )
+    {
+        return std::make_tuple( std::get<0>( aCost ), std::get<1>( aCost ) * VIA_LENGTH + std::get<2>( aCost ), std::get<3>( aCost ) );
+    };
+
+    return key( aOne ) < key( aOther );
+}
 
 
 /// True when none of aItems breaks a clearance (margins aside).
@@ -5430,7 +5443,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         COST cost = boardCost();
 
-        if( best.empty() || cost < bestCost )
+        if( best.empty() || cheaper( cost, bestCost ) )
         {
             best = snapshot();
             bestCost = cost;
@@ -5449,8 +5462,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         nets = bestNets;
     }
 
-    // Improvement: reroute each net against the rest, keep it only when its cost drops, fewer vias
-    // first: so a via is priced high here and a longer way round is taken to save one
+    // Improvement: reroute each net against the rest, keep it only when its cost drops. A via
+    // is priced high in the search, so that a way without one is found; the cost says whether it is worth it
     viaScale = IMPROVE_VIA_SCALE;
     mayLeave = false;
 
@@ -5478,7 +5491,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             std::map<std::string, std::string> had = failures[code];
             routeNet( net, false, none );
 
-            if( costOf( code ) < before )
+            if( cheaper( costOf( code ), before ) )
             {
                 gain = true;
                 continue;
@@ -5502,7 +5515,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     wideSearch = false;
 
     // A net that hops layers may push through other nets' copper to stop hopping; they route
-    // again, and the whole is kept only when the board has fewer vias and nothing opened
+    // again, and the whole is kept only when the board costs less and nothing opened
     viaScale = PUSH_VIA_SCALE;
 
     for( bool gain = true; gain && elapsed() < deadline + timeCap * IMPROVE_SHARE; )
@@ -5557,8 +5570,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                                                   || std::find( nets.begin(), nets.end(), other ) == nets.end();
                                        } );
 
-            if( !unseen && std::make_pair( std::get<0>( after ), std::get<1>( after ) )
-                < std::make_pair( std::get<0>( before ), std::get<1>( before ) ) )
+            if( !unseen && cheaper( after, before ) )
             {
                 gain = true;
                 continue;
