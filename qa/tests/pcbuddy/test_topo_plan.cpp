@@ -2620,6 +2620,94 @@ BOOST_AUTO_TEST_CASE( NetsOfARoadLeaveItOnlyWhereItIsShut )
 }
 
 
+// A net gets off its road before a gap that has room for the others alone.  Each of those has a lane of its own and looks
+// for its own room there, not for that of the whole bus: they stay in their lanes instead of going round
+BOOST_AUTO_TEST_CASE( NetsOfARoadPassAGapThatIsTooNarrowForAllOfThem )
+{
+    const int    NETS = 3;
+    const int    WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int    CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int    VIA = pcbIUScale.mmToIU( 0.5 );
+    const double ROAD_Y = 20.0;
+    const double WALL_X = 32.0, WALL_END = 8.0, WALL_STEP = 0.6;
+    const double PAD_SIZE = 0.5;
+    const double SPARE = 0.05;       // room left over beside the outer tracks in the gap
+    const double FIRST = 26.0, LAST = 38.0; // where the lanes are looked at
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    BOARD      board;
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 50, 40 ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    auto pad = [&]( const VECTOR2I& aAt, NETINFO_ITEM* aNet, const LSET& aLayers )
+    {
+        PAD* p = new PAD( fp );
+        p->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+        p->SetAttribute( PAD_ATTRIB::SMD );
+        p->SetLayerSet( aLayers );
+        p->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::RECTANGLE );
+        p->SetSize( PADSTACK::ALL_LAYERS, at( PAD_SIZE, PAD_SIZE ) );
+
+        if( aNet )
+            p->SetNet( aNet );
+
+        p->SetPosition( aAt );
+        fp->Add( p );
+    };
+
+    std::vector<BUNDLE> links;
+    std::vector<int>    nets;
+
+    for( int i = 0; i < NETS; ++i )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), i + 1 ), i + 1 );
+        board.Add( net );
+
+        const bool     last = i == NETS - 1;
+        const VECTOR2I from = at( 4, ROAD_Y + 2 * ( i - 1 ) ), to = last ? at( 22, 26 ) : at( 46, ROAD_Y + 2 * ( i - 1 ) );
+        pad( from, net, LSET( { F_Cu } ) );
+        pad( to, net, LSET( { F_Cu } ) );
+        links.push_back( { { net->GetNetCode() }, { from }, { to }, { WIDTH } } );
+        nets.push_back( net->GetNetCode() );
+    }
+
+    const double pitch = LanePitch( WIDTH, CLEARANCE, VIA ) / pcbIUScale.IU_PER_MM;
+    const double beside = ( WIDTH / 2 + CLEARANCE ) / pcbIUScale.IU_PER_MM + SPARE + PAD_SIZE / 2;
+
+    for( double off = 0; off < WALL_END; off += WALL_STEP )
+    {
+        pad( at( WALL_X, ROAD_Y - pitch - beside - off ), nullptr, LSET( { F_Cu, B_Cu } ) );
+        pad( at( WALL_X, ROAD_Y + beside + off ), nullptr, LSET( { F_Cu, B_Cu } ) );
+    }
+
+    const GIVEN_ROAD       road{ nets, { { F_Cu, SHAPE_LINE_CHAIN( { at( 8, ROAD_Y ), at( 42, ROAD_Y ) } ) } } };
+    TOPO_MESH              mesh( board );
+    std::vector<TOPO_PLAN> plans = RouteSketch( mesh, links, CLEARANCE, VIA, {}, { { 0, 1, 2 } }, { road } );
+
+    for( int i = 0; i < NETS; ++i )
+    {
+        BOOST_REQUIRE( plans[i].found );
+        BOOST_CHECK( plans[i].vias.empty() && plans[i].changes.empty() );
+
+        for( const VECTOR2D& p : lineOf( mesh, plans[i], links[i] ) )
+        {
+            if( p.x > pcbIUScale.mmToIU( FIRST ) && p.x < pcbIUScale.mmToIU( LAST ) )
+                BOOST_CHECK_LE( std::abs( p.y - pcbIUScale.mmToIU( ROAD_Y ) ), road.Reach( WIDTH, CLEARANCE ) );
+        }
+    }
+}
+
+
 // Two roads run through one gap that has room for a single track.  Each is open until the net of the other one is in
 // its lane there: then that road is shut for its own net, which goes round instead of being left out
 BOOST_AUTO_TEST_CASE( NetLeavesARoadThatOthersHaveShut )

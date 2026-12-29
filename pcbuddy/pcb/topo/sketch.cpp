@@ -1812,9 +1812,9 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 || edges[aEdge].b == finish )
                 return aMesh.Blocked( aEdge, aLayer, own, !aLane ) ? SHUT : 0.0;
 
-            // A bus narrows to single links at its pins
+            // A bus narrows to single links at its pins, and where a link runs in a lane of its own it needs that alone
             const double wide = berth[index];
-            const bool   single = ( midOf( aEdge ) - VECTOR2D( nodes[start].pos ) ).EuclideanNorm() < wide
+            const bool   single = aLane || ( midOf( aEdge ) - VECTOR2D( nodes[start].pos ) ).EuclideanNorm() < wide
                                || ( midOf( aEdge ) - VECTOR2D( nodes[finish].pos ) ).EuclideanNorm() < wide;
 
             return room( aEdge, aLayer, single ? link.width[0] : berth[index], aGap, own, aOut, aLane );
