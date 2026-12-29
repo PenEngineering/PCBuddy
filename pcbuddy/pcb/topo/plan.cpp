@@ -89,14 +89,30 @@ std::vector<int> byPlace( const std::vector<int>& aNets, const std::vector<VECTO
 } // namespace
 
 
+int NetWidth( BOARD& aBoard, int aNet )
+{
+    return aBoard.GetDesignSettings().m_NetSettings->GetEffectiveNetClass( aBoard.FindNet( aNet )->GetNetname() )->GetTrackWidth();
+}
+
+
+int UsualWidth( const std::vector<BUNDLE>& aLinks )
+{
+    std::map<int, size_t> count;
+
+    for( const BUNDLE& link : aLinks )
+        ++count[link.width[0]];
+
+    const auto most = std::ranges::max_element( count, {}, []( const auto& aOne ) { return aOne.second; } );
+    return most == count.end() ? 0 : most->first;
+}
+
+
 std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t aMinGroup, size_t aMaxGroup, int aFar )
 {
     std::set<int> planes;
 
     for( ZONE* zone : aBoard.Zones() )
         planes.insert( zone->GetNetCode() );
-
-    int width = aBoard.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth();
 
     std::map<int, std::set<std::pair<int, int>>> pins;
 
@@ -140,7 +156,7 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
             in[bj] = true;
 
             if( best >= aMinLink )
-                links.push_back( { net, p[bi], p[bj], width } );
+                links.push_back( { net, p[bi], p[bj], NetWidth( aBoard, net ) } );
         }
     }
 
@@ -238,8 +254,6 @@ std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths )
 
     for( ZONE* zone : aBoard.Zones() )
         planes.insert( zone->GetNetCode() );
-
-    int width = aBoard.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth();
 
     // Each pad's row: the side of its part it is nearest, in the part's own frame.  A small part's pads
     // take their rows from the small parts around them instead
@@ -517,7 +531,7 @@ std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths )
 
             std::pair<int, int> ends( p[bi].second, p[bj].second );
 
-            buses[{ ends.first, ends.second, count[ends]++ }].push_back( { net, p[bi].first, p[bj].first, width } );
+            buses[{ ends.first, ends.second, count[ends]++ }].push_back( { net, p[bi].first, p[bj].first, NetWidth( aBoard, net ) } );
         }
     }
 

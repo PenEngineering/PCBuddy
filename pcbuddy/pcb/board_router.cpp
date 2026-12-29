@@ -25,6 +25,7 @@
 #include <connectivity/connectivity_data.h>
 #include <drc/drc_engine.h>
 #include <footprint.h>
+#include <geometry/circle.h>
 #include <math/util.h>
 #include <netclass.h>
 #include <pad.h>
@@ -2680,7 +2681,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         std::unique_ptr<TOPO_MESH>             meshed;
         std::vector<GIVEN_ROAD>                laned = roads; ///< with the lanes the nets got, once their junctions are laid
         std::vector<TOPO_PLAN>                 plans;
-        const int                              trackWidth = b.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth();
+        const int                              trackWidth = bundles.empty() ? usual.GetTrackWidth() : UsualWidth( bundles );
         const auto                             turns = RoadTurns( roads, trackWidth, clearance );
 
         for( size_t i = 0; i < bundles.size(); ++i )
@@ -2769,10 +2770,49 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             return item;
         };
 
+        // A track is no wider than the pin it leaves, so pins side by side can all have theirs
+        auto neckAt = [&]( const PAD& aPad )
+        {
+            const VECTOR2I size = aPad.GetSize( aPad.GetPrincipalLayer() );
+            const int      width = NetWidth( b, aPad.GetNetCode() );
+            return std::min( width, std::max( trackWidth, std::min( size.x, size.y ) ) );
+        };
+
         auto addExit = [&]( const PIN_EXIT& aExit, std::vector<BOARD_ITEM*>& aItems )
         {
             for( size_t k = 1; k < aExit.way.size(); ++k )
-                aItems.push_back( addTrack( aExit.way[k - 1], aExit.way[k], aExit.pad->IsOnLayer( F_Cu ) ? F_Cu : B_Cu, trackWidth, aExit.pad->GetNet() ) );
+                aItems.push_back( addTrack( aExit.way[k - 1], aExit.way[k], aExit.pad->IsOnLayer( F_Cu ) ? F_Cu : B_Cu, neckAt( *aExit.pad ), aExit.pad->GetNet() ) );
+        };
+
+        // A straight track of aWidth, as wide as their pins only within STUB_REACH of aNecks
+        auto addNecked = [&]( const VECTOR2I& aFrom, const VECTOR2I& aTo, PCB_LAYER_ID aLayer, int aWidth, NETINFO_ITEM* aNet,
+                              const std::vector<PAD*>& aNecks, std::vector<BOARD_ITEM*>& aItems )
+        {
+            std::vector<VECTOR2I> cuts = { aFrom, aTo };
+
+            for( const PAD* pad : aNecks )
+            {
+                for( const VECTOR2I& at : CIRCLE( pad->GetPosition(), STUB_REACH ).Intersect( SEG( aFrom, aTo ) ) )
+                    cuts.push_back( at );
+            }
+
+            std::ranges::sort( cuts, {}, [&]( const VECTOR2I& aAt ) { return ( aAt - aFrom ).SquaredEuclideanNorm(); } );
+
+            for( size_t k = 1; k < cuts.size(); ++k )
+            {
+                if( cuts[k] == cuts[k - 1] )
+                    continue;
+
+                int width = aWidth;
+
+                for( const PAD* pad : aNecks )
+                {
+                    if( pad->IsOnLayer( aLayer ) && ( ( cuts[k - 1] + cuts[k] ) / 2 - pad->GetPosition() ).EuclideanNorm() < STUB_REACH )
+                        width = std::min( width, neckAt( *pad ) );
+                }
+
+                aItems.push_back( addTrack( cuts[k - 1], cuts[k], aLayer, width, aNet ) );
+            }
         };
 
         auto freeWay = [&]( const PIN_EXIT& aExit )
@@ -3876,7 +3916,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         auto pitchFor = [&]( const TOPO_PLAN& )
         {
-            return b.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth() + clearance;
+            return trackWidth + clearance;
         };
 
         // Every lane is worked out first: one that has to be searched for keeps out of the room of the
@@ -3946,19 +3986,45 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                         NETINFO_ITEM*            net = b.FindNet( bundles[i].nets[0] );
                         std::vector<BOARD_ITEM*> items;
 
-                        for( const DRAWN_LINK::RUN& run : lane.runs )
+                        auto put = [&]( const std::vector<PAD*>& aNecks )
                         {
-                            for( size_t k = 1; k < run.points.size(); ++k )
-                                items.push_back( addTrack( run.points[k - 1], run.points[k], copper[run.layer], bundles[i].width[0], net ) );
+                            for( const DRAWN_LINK::RUN& run : lane.runs )
+                            {
+                                for( size_t k = 1; k < run.points.size(); ++k )
+                                    addNecked( run.points[k - 1], run.points[k], copper[run.layer], bundles[i].width[0], net, aNecks, items );
+                            }
+
+                            for( const VECTOR2I& at : lane.vias )
+                            {
+                                if( std::ranges::none_of( b.Tracks(), [&]( const PCB_TRACK* t ) { return t->Type() == PCB_VIA_T && t->GetPosition() == at && t->GetNet() == net; } ) )
+                                    items.push_back( addVia( at, net ) );
+                            }
+
+                            return lane.drawn && clear( b, items );
+                        };
+
+                        bool laid = put( {} );
+
+                        // One too wide to leave its pins between their neighbours does so at the width of the pins
+                        if( std::vector<PAD*> necks; !laid && lane.drawn )
+                        {
+                            for( PAD* pad : b.GetPads() )
+                            {
+                                if( pad->GetNet() == net && neckAt( *pad ) < bundles[i].width[0] )
+                                    necks.push_back( pad );
+                            }
+
+                            if( !necks.empty() )
+                            {
+                                for( BOARD_ITEM* item : items )
+                                    scratch.Take( item );
+
+                                items.clear();
+                                laid = put( necks );
+                            }
                         }
 
-                        for( const VECTOR2I& at : lane.vias )
-                        {
-                            if( std::ranges::none_of( b.Tracks(), [&]( const PCB_TRACK* t ) { return t->Type() == PCB_VIA_T && t->GetPosition() == at && t->GetNet() == net; } ) )
-                                items.push_back( addVia( at, net ) );
-                        }
-
-                        if( lane.drawn && clear( b, items ) )
+                        if( laid )
                         {
                             for( BOARD_ITEM* item : items )
                                 held.insert( item->m_Uuid );

@@ -42,6 +42,13 @@ struct BUNDLE
 };
 
 
+/// The track width the class of aNet asks for.
+int NetWidth( BOARD& aBoard, int aNet );
+
+/// The width most of aLinks have, 0 for none.
+int UsualWidth( const std::vector<BUNDLE>& aLinks );
+
+
 /// The plan of one bundle: the mesh edges it crosses, in order, and the nets in order on each.
 struct TOPO_PLAN
 {

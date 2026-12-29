@@ -2155,7 +2155,7 @@ std::vector<DRAWN_LINK> DrawPlan( const TOPO_MESH& aMesh, const std::vector<BUND
     std::vector<LEG>&      legs = sketch.legs;
 
     sketch.clearance = aClearance;
-    sketch.pitch = aLinks.empty() ? 0 : LanePitch( aLinks[0].width[0], aClearance, aVia );
+    sketch.pitch = aLinks.empty() ? 0 : LanePitch( UsualWidth( aLinks ), aClearance, aVia );
 
     for( const TOPO_NODE& n : aMesh.Nodes() )
     {

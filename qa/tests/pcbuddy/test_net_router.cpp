@@ -877,6 +877,76 @@ BOOST_AUTO_TEST_CASE( RouteBoardPlansLanesRoundThePlaneVias )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardLaysEachNetAtTheWidthOfItsClass )
+{
+    // TEST_W asks for a wide track: it gets it all the way where its pins stand alone, and is as wide as its
+    // pin only beside the next pins of a fine row
+    const int WIDE = mm( 0.6 );
+    const int PIN = mm( 0.25 );
+
+    NETINFO_ITEM* w = newNet( wxS( "TEST_W" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* c = newNet( wxS( "TEST_C" ) );
+
+    for( bool fine : { false, true } )
+    {
+        blank();
+
+        const std::shared_ptr<NET_SETTINGS>& settings = m_board->GetDesignSettings().m_NetSettings;
+        auto                                 wide = std::make_shared<NETCLASS>( wxS( "Wide" ) );
+        wide->SetTrackWidth( WIDE );
+        settings->SetNetclass( wxS( "Wide" ), wide );
+        settings->SetNetclassPatternAssignment( wxS( "TEST_W" ), wxS( "Wide" ) );
+
+        const int usual = settings->GetDefaultNetclass()->GetTrackWidth();
+
+        for( auto [ref, x, side] : { std::tuple{ "U90", 0.0, 1.0 }, std::tuple{ "U91", 20.0, -1.0 } } )
+        {
+            const double pitch = fine ? 0.5 : 2;
+
+            addPart( ref, wxS( "IC" ), at( x, 0 ),
+                     { { "1", a, "passive", { 0, mm( -pitch ) } }, { "2", w, "passive", { 0, 0 } }, { "3", c, "passive", { 0, mm( pitch ) } },
+                       { "4", nullptr, "passive", { mm( -4 * side ), mm( -pitch ) } }, { "5", nullptr, "passive", { mm( -4 * side ), 0 } },
+                       { "6", nullptr, "passive", { mm( -4 * side ), mm( pitch ) } } } );
+
+            if( fine )
+            {
+                for( PAD* pad : m_board->FindFootprintByReference( ref )->Pads() )
+                    pad->SetSize( PADSTACK::ALL_LAYERS, { mm( 0.8 ), PIN } );
+            }
+        }
+
+        PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+        edge->SetLayer( Edge_Cuts );
+        edge->SetStart( at( -8, -8 ) );
+        edge->SetEnd( at( 28, 8 ) );
+        m_board->Add( edge );
+
+        m_board->BuildConnectivity();
+
+        nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+        BOOST_TEST_MESSAGE( report.dump() );
+        BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+        BOOST_CHECK_EQUAL( report["lanes"]["placed"], 3 );
+
+        double atWidth = 0;
+
+        for( PCB_TRACK* t : m_board->Tracks() )
+        {
+            if( t->GetNet() != w )
+                BOOST_CHECK_EQUAL( t->GetWidth(), usual );
+            else if( t->GetWidth() == WIDE )
+                atWidth += t->GetLength();
+            else
+                BOOST_CHECK( fine && t->GetWidth() >= std::min( PIN, usual ) );
+        }
+
+        BOOST_CHECK_GT( atWidth, mm( 17 ) );
+    }
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardKeepsPlaneViasOffTheRoads )
 {
     // R1 sits over a road of which only the middle lane is in use: its via down to the inner plane
