@@ -122,6 +122,9 @@ constexpr int    ENTRY_STEP = 50000;     ///< places tried for it along the lane
 constexpr int    LANE_SLACK = 1000;      ///< lanes side by side may be that much closer than they should, from rounding (nm)
 constexpr size_t PIN_ROW_PADS = 4;       ///< a part with no more pads than this has no pin rows
 constexpr int    CAP_REACH = 5000000;    ///< a supply pin's decoupling cap is at most this far (nm)
+constexpr size_t TWO_PADS = 2;           ///< a part with no more pads than this has no supply pins to decouple
+constexpr double CAP_DETOUR = 2.0;        ///< and the track to it at most this many times as long as the way straight there
+constexpr float  SUPPLY_VIA_SCALE = 0.05f; ///< a supply between pins of its IC stays short: its via costs 4 mm of track, not 75
 constexpr float  LANE_CROSS_COST = 1e5f; ///< per cell in a lane still free: dearer than any way round, so it is cut only when there is none
 constexpr size_t IC_PADS = 8;           ///< a part with more pads is an IC: its plane pins get their own via
 constexpr int    RIBBON_REACH = 6000000;   ///< pins of a ribbon lie this near each other at an end it shares (nm)
@@ -2224,7 +2227,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         return count;
     };
 
-    std::set<PAD*> sharing; ///< joined by a short track to a pad beside them that has the via
+    std::set<PAD*>       sharing; ///< joined by a short track to a pad beside them that has the via
+    std::map<PAD*, PAD*> atCap;   ///< supply pins of ICs led to their decoupling cap, which gets the via for both
 
     // A via of aPad's net joined to it by track
     auto joined = [&]( PAD* aPad )
@@ -2455,7 +2459,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     // A plane pad that still has to get its via
     auto needsVia = [&]( PAD* aPad )
     {
-        return planePad( aPad ) && ( tight( aPad ) || dry( aPad ) )
+        return planePad( aPad ) && !atCap.count( aPad ) && ( tight( aPad ) || dry( aPad ) )
                && !( dry( aPad ) ? joined( aPad ) : covered( aPad, false, std::nullopt ) );
     };
 
@@ -3272,11 +3276,87 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             }
         }
 
+        // The ways out of the signal pins of the parts, on their layers
+        auto signalWays = [&]()
+        {
+            std::vector<NET_ROUTER::RESERVED> ways;
+
+            for( PAD* pad : b.GetPads() )
+            {
+                const int code = pad->GetNetCode();
+
+                if( pad->GetParentFootprint()->Pads().size() <= TWO_PADS || pad->HasHole() || poured.count( code ) || chipSupplies.count( code )
+                    || edgesOf( code ).empty() )
+                {
+                    continue;
+                }
+
+                const VECTOR2I size = pad->GetSize( pad->GetPrincipalLayer() );
+                const VECTOR2D ahead = PinOutward( *pad ) * ( std::max( size.x, size.y ) / 2 + PINS_AHEAD );
+                ways.push_back( { SEG( pad->GetPosition(), pad->GetPosition() + KiROUND( ahead ) ), pad->GetPrincipalLayer(), 0 } );
+            }
+
+            return ways;
+        };
+
+        // The links short enough to go straight from pad to pad, on the layers both have
+        auto shortLinks = [&]()
+        {
+            std::vector<NET_ROUTER::RESERVED> links;
+
+            for( NETINFO_ITEM* net : b.GetNetInfo() )
+            {
+                if( net->GetNetCode() <= 0 || poured.count( net->GetNetCode() ) )
+                    continue;
+
+                for( const CN_EDGE& e : edgesOf( net->GetNetCode() ) )
+                {
+                    if( ( e.GetTargetPos() - e.GetSourcePos() ).EuclideanNorm() > CAP_REACH )
+                        continue;
+
+                    for( PCB_LAYER_ID layer : { F_Cu, B_Cu } )
+                    {
+                        if( e.GetSourceNode()->Parent()->IsOnLayer( layer ) && e.GetTargetNode()->Parent()->IsOnLayer( layer ) )
+                            links.push_back( { SEG( e.GetSourcePos(), e.GetTargetPos() ), layer, 0 } );
+                    }
+                }
+            }
+
+            return links;
+        };
+
         // The supplies of a single IC are in no plan: the shortest first, they are joined
         // off the roads before anything is planned: a plane pad has many spots for its via and a lane many ways, the
-        // supply between the pins of its IC has few
+        // supply between the pins of its IC has few.  Past a signal pin they go on another layer: round it they would shut it in
         auto joinSupplies = [&]()
         {
+            std::vector<NET_ROUTER::RESERVED> reserved = signalWays();
+
+            // And on from there to where the pin is linked: a loop round the end of its way out shuts it in as well
+            for( NET_ROUTER::RESERVED& way : std::vector( reserved ) )
+            {
+                const PAD* pin = nullptr;
+
+                for( PAD* pad : b.GetPads() )
+                {
+                    if( pad->GetPosition() == way.line.A && pad->IsOnLayer( way.layer ) )
+                        pin = pad;
+                }
+
+                for( const CN_EDGE& e : edgesOf( pin->GetNetCode() ) )
+                {
+                    if( e.GetSourceNode()->Parent() != pin && e.GetTargetNode()->Parent() != pin )
+                        continue;
+
+                    const VECTOR2I to = e.GetSourceNode()->Parent() == pin ? e.GetTargetPos() : e.GetSourcePos();
+
+                    if( ( to - way.line.B ).Dot( way.line.B - way.line.A ) > 0 )
+                        reserved.push_back( { SEG( way.line.B, to ), way.layer, 0 } );
+                }
+            }
+
+            reserved.insert( reserved.end(), roadLanes.begin(), roadLanes.end() );
+
             struct SUPPLY_LINK
             {
                 BOARD_CONNECTED_ITEM* from;
@@ -3310,7 +3390,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                     const auto& [from, to, fromPos, toPos] = links[k];
                     NET_ROUTER  search( b, *from->GetNet(), arcs, {}, planeLayers );
 
-                    search.SetReserved( roadLanes, clearance, LANE_CROSS_COST );
+                    search.SetReserved( reserved, clearance, LANE_CROSS_COST );
+                    search.SetViaScale( SUPPLY_VIA_SCALE );
                     search.SetIntoPour( true );
                     search.SetWayOutCost( LANE_CROSS_COST ); // no via fits on the way out of a pin shut in here
                     NET_ROUTE route = search.Route( *from, fromPos, *to, toPos );
@@ -3360,6 +3441,77 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             lay();
         };
 
+        // A supply pin whose net has a plane goes to its decoupling cap by a short track on its layer, and the
+        // via down to the plane is at the cap: the current passes the cap, and the room at the pins stays free.  Each pin
+        // takes a cap of its own while there is one, and no track shuts in a pin beside it or cuts a short link
+        auto joinCaps = [&]()
+        {
+            std::vector<std::pair<PAD*, PAD*>> links;
+
+            auto apart = []( const std::pair<PAD*, PAD*>& aLink ) { return ( aLink.first->GetPosition() - aLink.second->GetPosition() ).EuclideanNorm(); };
+
+            for( PAD* pin : b.GetPads() )
+            {
+                if( pin->GetParentFootprint()->Pads().size() <= TWO_PADS || !needsVia( pin ) || NetRole( b, *pin->GetNet() ) != NET_ROLE::POWER )
+                    continue;
+
+                for( PAD* cap : b.GetPads() )
+                {
+                    if( cap->GetNetCode() == pin->GetNetCode() && cap->IsOnLayer( pin->GetPrincipalLayer() ) && planePad( cap )
+                        && IsDecouplingCap( *cap->GetParentFootprint() ) && apart( { pin, cap } ) <= CAP_REACH )
+                    {
+                        links.emplace_back( pin, cap );
+                    }
+                }
+            }
+
+            std::ranges::stable_sort( links, {}, apart );
+
+            std::vector<NET_ROUTER::RESERVED> others = signalWays();
+            std::ranges::move( shortLinks(), std::back_inserter( others ) );
+
+            std::set<PAD*> taken;
+
+            auto join = [&]( PAD* pin, PAD* cap )
+            {
+                NET_ROUTER search( b, *pin->GetNet(), arcs, {}, planeLayers );
+                search.SetReserved( roadLanes, clearance, LANE_CROSS_COST );
+                search.SetWayOutCost( LANE_CROSS_COST );
+                NET_ROUTE route = search.Route( *pin, pin->GetPosition(), *cap, cap->GetPosition() );
+                double    length = 0;
+                bool      flat = route.failure.empty();
+
+                for( const auto& item : route.built.items )
+                {
+                    const PCB_TRACK* track = static_cast<const PCB_TRACK*>( item.get() );
+                    const SEG        way( track->GetStart(), track->GetEnd() );
+
+                    flat &= track->Type() != PCB_VIA_T
+                            && std::ranges::none_of( others, [&]( const auto& o ) { return track->IsOnLayer( o.layer ) && o.line.Intersects( way ); } );
+                    length += track->GetLength();
+                }
+
+                if( !flat || length > CAP_DETOUR * apart( { pin, cap } ) )
+                    return;
+
+                for( auto& item : route.built.items )
+                    scratch.Add( std::move( item ) );
+
+                atCap[pin] = cap;
+                taken.insert( cap );
+                b.GetConnectivity()->RecalculateRatsnest();
+            };
+
+            for( const bool shared : { false, true } )
+            {
+                for( const auto& [pin, cap] : links )
+                {
+                    if( !atCap.count( pin ) && ( shared || !taken.count( cap ) ) )
+                        join( pin, cap );
+                }
+            }
+        };
+
         bool powered = false; ///< the plane pads have their vias
         bool shut = false;    ///< the last plan left out a link at a closed-in pin: the next one starts it at its via
 
@@ -3377,6 +3529,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             b.GetConnectivity()->RecalculateRatsnest();
             joinSupplies();
             b.GetConnectivity()->RecalculateRatsnest();
+            joinCaps();
         }
 
         for( int round = 0; round < PIN_ROW_ROUNDS || shut; ++round )
@@ -3673,6 +3826,16 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 planLines.clear();
                 laneRoom = looseRoom;
                 b.GetConnectivity()->RecalculateRatsnest();
+                stitchPads();
+                b.GetConnectivity()->RecalculateRatsnest();
+
+                // A pin whose cap found no spot for a via gets its own after all
+                for( const auto& [pin, cap] : std::exchange( atCap, {} ) )
+                {
+                    if( !needsVia( cap ) )
+                        sharing.insert( pin );
+                }
+
                 stitchPads();
                 powered = true;
                 changed = true;

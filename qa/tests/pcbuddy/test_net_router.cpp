@@ -1285,6 +1285,205 @@ BOOST_AUTO_TEST_CASE( RouteBoardJoinsAnIcsSupplyBeforeThePlaneVias )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardLeadsASupplyPinToItsCapBeforeThePlane )
+{
+    // The plane of TEST_VDD lies inside.  Pin 1 of U1 goes to C1 on the front and shares its via there; pin 6, with no cap
+    // within reach, has its own
+    blank();
+    m_board->SetCopperLayerCount( 4 );
+    m_board->SetEnabledLayers( m_board->GetEnabledLayers() | LSET( { In1_Cu, In2_Cu } ) );
+    NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
+    NETINFO_ITEM* g = newNet( wxS( "TEST_GND" ) );
+    const double  halfX = 14, halfY = 10, capX = -7;
+
+    const char* const     numbers[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
+    std::vector<PART_PAD> pins;
+
+    for( int n = 0; n < 10; ++n )
+    {
+        const bool supply = n == 0 || n == 5;
+        pins.push_back( { numbers[n], supply ? v : nullptr, supply ? "power_in" : "passive",
+                          { mm( n < 5 ? -4 : 4 ), mm( n % 5 - 2 ) } } );
+    }
+
+    addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), pins );
+    addPart( wxS( "C1" ), wxS( "100n" ), VECTOR2I( 0, 0 ),
+             { { "1", v, "passive", { mm( capX ), mm( -2 ) } }, { "2", g, "passive", { mm( capX ), mm( -3.5 ) } } } );
+
+    PCB_SHAPE* outline = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( mm( -halfX ), mm( -halfY ) ) );
+    outline->SetEnd( VECTOR2I( mm( halfX ), mm( halfY ) ) );
+    m_board->Add( outline );
+
+    for( auto [net, layer] : { std::pair{ g, In1_Cu }, { v, In2_Cu } } )
+    {
+        ZONE* zone = new ZONE( m_board.get() );
+        zone->SetLayerSet( LSET( { layer } ) );
+        zone->SetNet( net );
+
+        for( auto [x, y] : { std::pair( -halfX, -halfY ), { halfX, -halfY }, { halfX, halfY }, { -halfX, halfY } } )
+            zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+        m_board->Add( zone );
+    }
+
+    m_board->BuildConnectivity();
+
+    const nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+
+    int atCap = 0, atPin = 0;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T || t->GetNet() != v )
+            continue;
+
+        ( t->GetPosition().x < 0 ? atCap : atPin )++;
+        BOOST_CHECK( t->GetPosition().x > 0 || std::abs( t->GetPosition().x - mm( capX ) ) < std::abs( t->GetPosition().x - mm( -4 ) ) );
+    }
+
+    BOOST_CHECK_EQUAL( atCap, 1 );
+    BOOST_CHECK_EQUAL( atPin, 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardLeadsEverySupplyPinToACapOfItsOwn )
+{
+    // Pins 1 and 3 of U1 are supply pins and C1 is the nearest cap of both, but a track from pin 3 to it would shut in pin 2
+    // between them, which goes to R2: pin 3 goes to C2.  The pin of the small U3 goes to its cap C3 too
+    blank();
+    m_board->SetCopperLayerCount( 4 );
+    m_board->SetEnabledLayers( m_board->GetEnabledLayers() | LSET( { In1_Cu, In2_Cu } ) );
+    NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
+    NETINFO_ITEM* g = newNet( wxS( "TEST_GND" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  halfX = 14, halfY = 10, pinX = -4, capX = -7, firstY = -2, lastY = 2.5;
+
+    const char* const     numbers[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
+    std::vector<PART_PAD> pins;
+
+    for( int n = 0; n < 10; ++n )
+    {
+        NETINFO_ITEM* net = n == 0 || n == 2 ? v : n == 1 ? a : nullptr;
+        pins.push_back( { numbers[n], net, net == v ? "power_in" : "passive",
+                          { mm( n < 5 ? pinX : -pinX ), mm( n % 5 + firstY ) } } );
+    }
+
+    addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), pins );
+    addPart( wxS( "C1" ), wxS( "100n" ), VECTOR2I( 0, 0 ),
+             { { "1", v, "passive", { mm( capX ), mm( firstY ) } }, { "2", g, "passive", { mm( capX ), mm( firstY - 1.5 ) } } } );
+    addPart( wxS( "C2" ), wxS( "100n" ), VECTOR2I( 0, 0 ),
+             { { "1", v, "passive", { mm( capX ), mm( lastY ) } }, { "2", g, "passive", { mm( capX ), mm( lastY + 1.5 ) } } } );
+    pad( wxS( "R2" ), a, capX, firstY + 1.5 );
+
+    const double smallX = 9, smallY = -6, small = 1.5;
+    addPart( wxS( "U3" ), wxS( "SENSOR" ), VECTOR2I( 0, 0 ),
+             { { "1", v, "power_in", { mm( smallX ), mm( smallY ) } }, { "2", g, "passive", { mm( smallX ), mm( smallY + small ) } },
+               { "3", nullptr, "passive", { mm( smallX + small ), mm( smallY ) } } } );
+    addPart( wxS( "C3" ), wxS( "100n" ), VECTOR2I( 0, 0 ),
+             { { "1", v, "passive", { mm( smallX - 2 * small ), mm( smallY ) } },
+               { "2", g, "passive", { mm( smallX - 2 * small ), mm( smallY - small ) } } } );
+
+    PCB_SHAPE* outline = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( mm( -halfX ), mm( -halfY ) ) );
+    outline->SetEnd( VECTOR2I( mm( halfX ), mm( halfY ) ) );
+    m_board->Add( outline );
+
+    for( auto [net, layer] : { std::pair{ g, In1_Cu }, { v, In2_Cu } } )
+    {
+        ZONE* zone = new ZONE( m_board.get() );
+        zone->SetLayerSet( LSET( { layer } ) );
+        zone->SetNet( net );
+
+        for( auto [x, y] : { std::pair( -halfX, -halfY ), { halfX, -halfY }, { halfX, halfY }, { -halfX, halfY } } )
+            zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+        m_board->Add( zone );
+    }
+
+    m_board->BuildConnectivity();
+
+    const nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        BOOST_CHECK( t->Type() != PCB_VIA_T || t->GetNet() != a );
+
+    auto padOf = [&]( const char* aRef, const char* aPad ) { return m_board->FindFootprintByReference( aRef )->FindPadByNumber( aPad ); };
+
+    for( auto [pin, cap] : { std::pair{ padOf( "U1", "3" ), padOf( "C2", "1" ) }, { padOf( "U3", "1" ), padOf( "C3", "1" ) } } )
+    {
+        std::set<BOARD_CONNECTED_ITEM*> reached{ pin };
+
+        for( size_t before = 0; before < reached.size(); )
+        {
+            before = reached.size();
+
+            for( BOARD_CONNECTED_ITEM* item : std::vector<BOARD_CONNECTED_ITEM*>( reached.begin(), reached.end() ) )
+            {
+                if( item != pin && item->Type() != PCB_TRACE_T )
+                    continue;
+
+                for( BOARD_CONNECTED_ITEM* next : m_board->GetConnectivity()->GetConnectedItems( item, EXCLUDE_ZONES ) )
+                    reached.insert( next );
+            }
+        }
+
+        BOOST_CHECK( reached.count( cap ) );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardTakesAnIcsSupplyUnderASignalPin )
+{
+    // The supply pins 1 and 3 of U1 have the signal pin 2 between them: joined round it on their layer they would shut
+    // it in, so the supply goes under its way out and pin 2 needs no via
+    blank();
+    NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  halfX = 14, halfY = 10, outerX = -4, innerX = -3.1;
+
+    const char* const     numbers[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
+    std::vector<PART_PAD> pins;
+
+    for( int n = 0; n < 10; ++n )
+    {
+        NETINFO_ITEM* net = n == 0 || n == 2 ? v : n == 1 ? a : nullptr;
+        pins.push_back( { numbers[n], net, net == v ? "power_in" : "passive", { mm( n < 5 ? outerX : innerX ), mm( n % 5 - 2 ) } } );
+    }
+
+    addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), pins );
+    pad( wxS( "R2" ), a, -12, -1 );
+
+    PCB_SHAPE* outline = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( mm( -halfX ), mm( -halfY ) ) );
+    outline->SetEnd( VECTOR2I( mm( halfX ), mm( halfY ) ) );
+    m_board->Add( outline );
+    m_board->BuildConnectivity();
+
+    const nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+
+    std::map<NETINFO_ITEM*, int> vias;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        vias[t->GetNet()] += t->Type() == PCB_VIA_T;
+
+    BOOST_CHECK_GT( vias[v], 0 );
+    BOOST_CHECK_EQUAL( vias[a], 0 );
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardKeepsPinStubsOutOfTheLanesOfOtherRoads )
 {
     // The lane of TEST_N lies on the back past a road of three on the front, its pins on the near side of that: a stub
