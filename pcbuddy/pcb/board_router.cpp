@@ -2783,8 +2783,34 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             return free;
         };
 
+        std::set<std::tuple<PAD*, int, int>> blocked; ///< pins and the spots their vias do not fit at; more rows do not free them
+
+        auto fitsAlone = [&]( const PIN_EXIT& aExit )
+        {
+            const std::tuple spot( aExit.pad, aExit.way.back().x, aExit.way.back().y );
+
+            if( blocked.count( spot ) )
+                return false;
+
+            std::vector<BOARD_ITEM*> items;
+            addExit( aExit, items );
+            items.push_back( addVia( aExit.way.back(), aExit.pad->GetNet() ) );
+            const bool free = clear( b, items );
+
+            for( BOARD_ITEM* item : items )
+                scratch.Take( item );
+
+            if( !free )
+                blocked.insert( spot );
+
+            return free;
+        };
+
         auto layRow = [&]( const std::vector<PIN_EXIT>& aRow )
         {
+            if( !std::ranges::all_of( aRow, fitsAlone ) )
+                return false;
+
             std::vector<BOARD_ITEM*> items;
 
             for( const PIN_EXIT& exit : aRow )
@@ -3361,6 +3387,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 scratch.Take( item );
 
             rowItems.clear();
+            blocked.clear();
             bundles = pinLinks;
 
             std::vector<PIN_EXIT>    pins;

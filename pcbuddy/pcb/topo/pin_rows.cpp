@@ -27,6 +27,8 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <optional>
+#include <set>
 
 namespace
 {
@@ -241,6 +243,7 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
 
     const int             most = aPitch / ROW_STEP * ROW_STEP; ///< the furthest along the side, in whole steps
     std::vector<PIN_EXIT> laid;
+    std::set<std::pair<PAD*, std::vector<int>>> shut; ///< ways off a pin with no room for them; more rows do not free them
 
     while( !rows.empty() )
     {
@@ -258,10 +261,34 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
             shift = std::max( shift, std::abs( row.pins[i].spot - row.pins[i].along ) );
         }
 
-        // The ways a pin beside it can take past a row this deep, among what stands there already
-        std::map<std::pair<PAD*, int>, std::vector<PIN_EXIT>> known;
+        struct WAY
+        {
+            PIN_EXIT            exit;
+            std::optional<bool> free; ///< among what stands there already, once that is asked
+        };
 
-        auto waysPast = [&]( const PIN& aPin, double aDepth ) -> const std::vector<PIN_EXIT>&
+        auto isFree = [&]( WAY& aWay )
+        {
+            if( !aWay.free )
+            {
+                std::pair<PAD*, std::vector<int>> key{ aWay.exit.pad, {} };
+
+                for( const VECTOR2I& at : aWay.exit.way )
+                    key.second.insert( key.second.end(), { at.x, at.y } );
+
+                aWay.free = !shut.count( key ) && aFree( aWay.exit );
+
+                if( !*aWay.free )
+                    shut.insert( std::move( key ) );
+            }
+
+            return *aWay.free;
+        };
+
+        // The ways a pin beside it could take past a row this deep
+        std::map<std::pair<PAD*, int>, std::vector<WAY>> known;
+
+        auto waysPast = [&]( const PIN& aPin, double aDepth ) -> std::vector<WAY>&
         {
             auto [at, fresh] = known.try_emplace( { aPin.exit.pad, KiROUND( aDepth ) } );
 
@@ -278,9 +305,7 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
 
                     exit.way = wayOff( pin, row, deep, aside );
                     exit.way.push_back( exit.way.back() + VECTOR2I( row.out * double( way * aPitch ) ) );
-
-                    if( aFree( exit ) )
-                        at->second.push_back( std::move( exit ) );
+                    at->second.push_back( { std::move( exit ), {} } );
                 }
             }
 
@@ -322,9 +347,9 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
                 if( pin.along < row.pins.front().along - 2 * aPitch || pin.along > row.pins.back().along + 2 * aPitch )
                     continue;
 
-                const std::vector<PIN_EXIT>& ways = waysPast( pin, aDepth );
+                std::vector<WAY>& ways = waysPast( pin, aDepth );
 
-                if( !ways.empty() && std::ranges::none_of( ways, apart ) )
+                if( std::ranges::none_of( ways, [&]( WAY& w ) { return apart( w.exit ) && isFree( w ); } ) && std::ranges::any_of( ways, isFree ) )
                     return false;
             }
 
