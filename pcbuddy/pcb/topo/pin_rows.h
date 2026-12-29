@@ -43,6 +43,7 @@ struct PIN_EXIT
  * line, in pin order, on the side of the pins where the copper is shortest.  Pins of different roads choose
  * their side apart, and so do pins on no road that would go opposite ways.  A row with no room for all
  * its vias is split at its widest gap.  Pins of parts with few pads are left out.
+ * Where the pins stand closer than vias can, the row leaves room for a track between them and it, if there is any.
  * The pins between and beside them that stay on their layer keep room for a track past the vias, among
  * what stands there already too: a row that would shut one in moves along its side.
  *

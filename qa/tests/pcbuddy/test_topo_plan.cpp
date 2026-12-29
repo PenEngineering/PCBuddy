@@ -5366,6 +5366,56 @@ BOOST_AUTO_TEST_CASE( PinRowLeavesRoomForThePinsBetween )
 }
 
 
+// Pins closer than vias can stand fan out first, a track's room off the pads, or as near as before where only that fits;
+// pins with room between them have their vias at the pads
+BOOST_AUTO_TEST_CASE( PinRowOfATightSideStandsATrackOffItsPins )
+{
+    const int PINS = 6;
+    const int VIA_PITCH = pcbIUScale.mmToIU( 0.65 );
+    const int TRACK_PITCH = pcbIUScale.mmToIU( 0.35 );
+    const int START = pcbIUScale.mmToIU( 0.4 );
+    const int DEPTH = pcbIUScale.mmToIU( 8 );
+    const int HALF = pcbIUScale.mmToIU( 0.5 );
+    const int STEP = pcbIUScale.mmToIU( 0.05 );
+
+    for( auto [pitch, room, off] : { std::tuple( 0.5, true, START + TRACK_PITCH ), { 0.5, false, START }, { 1.27, true, START } } )
+    {
+        BOARD                 board;
+        const int             PITCH = pcbIUScale.mmToIU( pitch );
+        const int             asks = PINS / 2;
+        std::vector<PIN_EXIT> asked;
+
+        FOOTPRINT* fp = new FOOTPRINT( &board );
+        board.Add( fp );
+
+        for( int y : { 0, DEPTH } )
+        {
+            for( int i = 0; i < PINS; ++i )
+            {
+                PAD* p = new PAD( fp );
+                p->SetAttribute( PAD_ATTRIB::SMD );
+                p->SetLayerSet( LSET( { F_Cu } ) );
+                p->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::RECTANGLE );
+                p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 0.25 ), 2 * HALF ) );
+                p->SetPosition( VECTOR2I( i * PITCH, y ) );
+                fp->Add( p );
+
+                if( !y && i == asks )
+                    asked.push_back( { p, VECTOR2I( i * PITCH, HALF ), {} } );
+            }
+        }
+
+        const int  most = room ? DEPTH : HALF + START + TRACK_PITCH - STEP;
+        const auto fits = [&]( const std::vector<PIN_EXIT>& aRow ) { return std::abs( aRow.front().way.back().y ) < most; };
+
+        const std::vector<PIN_EXIT> exits = PlanPinRows( board, asked, {}, VIA_PITCH, TRACK_PITCH, START, fits, []( const PIN_EXIT& ) { return true; } );
+
+        BOOST_REQUIRE_EQUAL( exits.size(), 1 );
+        BOOST_CHECK_LE( std::abs( exits[0].way.back().y - ( HALF + off ) ), STEP );
+    }
+}
+
+
 // Copper beside a pin that stays on its layer leaves it one narrow way out: the via of the pin next to it moves
 // along the side, not into that way
 BOOST_AUTO_TEST_CASE( PinRowLeavesAWayBesideWhatStandsThere )

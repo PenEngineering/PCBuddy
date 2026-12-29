@@ -52,6 +52,7 @@ struct SIDE
     VECTOR2D         along; ///< the way the pins follow each other
     std::vector<PIN> pins;
     std::vector<PIN> others; ///< all of the side: those beside and between them need a way out too
+    bool             tight;  ///< the pins stand closer than vias can
 };
 
 
@@ -233,7 +234,7 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
                 for( const PIN& pin : pins )
                 {
                     if( &pin == &pins.front() || pin.along - rows.back().pins.back().along > ROW_SPLIT * pitch + ROW_STEP )
-                        rows.push_back( { sides[s].out, sides[s].along, {}, sides[s].others } );
+                        rows.push_back( { sides[s].out, sides[s].along, {}, sides[s].others, pitch < aPitch } );
 
                     rows.back().pins.push_back( pin );
                 }
@@ -364,7 +365,7 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
         };
 
         // Laid nearest to its pins and wishes; the way along the side counts twice, or every row would slide to its wishes
-        auto lay = [&]( bool aLeavesWays )
+        auto lay = [&]( bool aLeavesWays, int aStandOff )
         {
             std::vector<TRY> tries;
 
@@ -372,7 +373,7 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
             {
                 for( int way : { 1, -1 } )
                 {
-                    for( double depth = std::max( half + aStart, shift + std::abs( slide ) ); depth <= ROW_DEPTH + half; depth += ROW_STEP )
+                    for( double depth = std::max( half + aStandOff, shift + std::abs( slide ) ); depth <= ROW_DEPTH + half; depth += ROW_STEP )
                     {
                         TRY one{ 0, depth, {} };
 
@@ -404,8 +405,9 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
             return true;
         };
 
+        // The pins of a tight side fan out before their vias: a track still turns between the two, where there is room for it.
         // A row that would shut in a pin beside it moves along its side; only one that finds no such place does shut it in
-        if( lay( true ) || lay( false ) )
+        if( ( row.tight && lay( true, aStart + aTrackPitch ) ) || lay( true, aStart ) || lay( false, aStart ) )
             continue;
 
         if( row.pins.size() < 2 )
