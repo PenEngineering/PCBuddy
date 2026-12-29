@@ -3753,6 +3753,10 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 for( const NET_ROUTER::RESERVED& lane : roadLanes )
                     planLines.emplace_back( lane.line, lane.layer );
 
+                // And one across a short link sends that round a whole part
+                for( const NET_ROUTER::RESERVED& link : shortLinks() )
+                    planLines.emplace_back( link.line, link.layer );
+
                 const size_t lasting = planLines.size();
 
                 for( size_t i = 0; i < bundles.size(); ++i )
@@ -3791,7 +3795,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 shareVias();
                 stitchPads( STUB_MAX + widest );
 
-                planLines.resize( lasting ); // the roads and the ways out stay
+                planLines.resize( lasting ); // the roads, the ways out and the short links stay
                 b.GetConnectivity()->RecalculateRatsnest();
                 stitchPads();
                 b.GetConnectivity()->RecalculateRatsnest();

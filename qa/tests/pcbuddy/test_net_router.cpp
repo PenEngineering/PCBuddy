@@ -1107,6 +1107,54 @@ BOOST_AUTO_TEST_CASE( RouteBoardKeepsPlaneStubsOffThePlannedLines )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardKeepsPlaneStubsOffAShortLink )
+{
+    // R1 sits over a road on the other side.  Past its near edge the via's stub would cut the short way from R2 to R3,
+    // which is in no plan: the via goes past the far edge, and that way stays straight
+    NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    nlohmann::json nets;
+
+    for( int n = 0; n < 9; ++n )
+    {
+        const std::string name = "TEST_" + std::to_string( n );
+        newNet( wxString::FromUTF8( name ) );
+        nets.push_back( name );
+    }
+
+    blank();
+    pad( wxS( "R1" ), g, 0, 0 );
+    m_board->FindFootprintByReference( wxS( "R1" ) )->Pads().front()->SetSize( PADSTACK::ALL_LAYERS,
+                                                                               { mm( 0.5 ), mm( 0.5 ) } );
+    pad( wxS( "R2" ), a, -1.4, 1.1 );
+    pad( wxS( "R3" ), a, 1.4, 1.1 );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { In1_Cu } ) );
+    zone->SetNet( g );
+
+    for( auto [x, y] : { std::pair{ -24, -9 }, { 24, -9 }, { 24, 9 }, { -24, 9 } } )
+        zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    const nlohmann::json road = { { "nets", nets },
+                                  { "path", { { { "layer", "B.Cu" }, { "points", { { -18, -0.5 }, { 18, -0.5 } } } } } } };
+
+    nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 }, { "roads", { road } } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() == PCB_VIA_T && t->GetNet() == g )
+            BOOST_CHECK_LT( t->GetPosition().y, 0 );
+    }
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardSharesAPlaneViaWithThePadBeside )
 {
     // R1 lies between the lines of TEST_A and TEST_C and over a road on the other side: every via of its own is far
