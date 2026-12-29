@@ -21,6 +21,7 @@
 #include "tools_fixture.h"
 
 #include <pcbuddy/agent/tool_progress.h>
+#include <pcbuddy/pcb/diff_pair_router.h>
 #include <pcbuddy/pcb/board_router.h>
 #include <pcbuddy/pcb/net_roles.h>
 #include <pcbuddy/pcb/net_router.h>
@@ -944,6 +945,115 @@ BOOST_AUTO_TEST_CASE( RouteBoardLaysEachNetAtTheWidthOfItsClass )
 
         BOOST_CHECK_GT( atWidth, mm( 17 ) );
     }
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardLaysPairsSideBySide )
+{
+    // A pair runs from a chip through two series resistors to the next chip.  Either half has nets of its own, one
+    // named DP/DM.  A second run leaves it as it is, and takes up one whose nets were drawn apart
+    const double PITCH = 1;
+
+    NETINFO_ITEM* p = newNet( wxS( "TEST_DP" ) );
+    NETINFO_ITEM* m = newNet( wxS( "TEST_DM" ) );
+    NETINFO_ITEM* rp = newNet( wxS( "TEST_R_P" ) );
+    NETINFO_ITEM* rn = newNet( wxS( "TEST_R_N" ) );
+
+    blank();
+
+    addPart( "U90", wxS( "IC" ), at( 0, 0 ),
+             { { "1", p, "passive", { 0, 0 } }, { "2", m, "passive", { 0, mm( PITCH ) } }, { "3", nullptr, "passive", { mm( -4 ), 0 } } } );
+    addPart( "R90", wxS( "22" ), at( 12, 0 ), { { "1", p, "passive", { 0, 0 } }, { "2", rp, "passive", { mm( PITCH ), 0 } } } );
+    addPart( "R91", wxS( "22" ), at( 12, PITCH ), { { "1", m, "passive", { 0, 0 } }, { "2", rn, "passive", { mm( PITCH ), 0 } } } );
+    addPart( "U91", wxS( "IC" ), at( 25, 0 ),
+             { { "1", rp, "passive", { 0, 0 } }, { "2", rn, "passive", { 0, mm( PITCH ) } }, { "3", nullptr, "passive", { mm( 4 ), 0 } } } );
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( at( -8, -8 ) );
+    edge->SetEnd( at( 33, 9 ) );
+    m_board->Add( edge );
+
+    // TEST_R_P and TEST_R_N go apart, round opposite sides
+    draw( wxS( "TEST_R_P" ), { at( 13, 0 ), at( 13, -6 ), at( 25, -6 ), at( 25, 0 ) }, 0.25 );
+    draw( wxS( "TEST_R_N" ), { at( 13, PITCH ), at( 13, 7 ), at( 25, 7 ), at( 25, PITCH ) }, 0.25 );
+    m_board->BuildConnectivity();
+
+    std::set<KIID> laid;
+
+    for( int run : { 0, 1 } )
+    {
+        nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+        BOOST_TEST_MESSAGE( report.dump() );
+        BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+        BOOST_CHECK( !report.contains( "pairs_apart" ) );
+
+        std::set<KIID> now;
+
+        for( PCB_TRACK* t : m_board->Tracks() )
+        {
+            now.insert( t->m_Uuid );
+            BOOST_CHECK( t->GetPosition().y > at( 0, -2 ).y && t->GetPosition().y < at( 0, PITCH + 2 ).y );
+        }
+
+        if( run )
+            BOOST_CHECK( now == laid );
+
+        laid = now;
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardRoutesAPairWithNoWaySideBySide )
+{
+    // Its two nets start on opposite sides of a chip and end at a pad row of the other order, on one layer only
+    // round the chip: routed all the same, as two nets.  A crystal's two nets are no pair to begin with
+    NETINFO_ITEM* p = newNet( wxS( "TEST_P" ) );
+    NETINFO_ITEM* n = newNet( wxS( "TEST_N" ) );
+
+    for( bool crystal : { false, true } )
+    {
+        blank();
+
+        addPart( "U90", wxS( "IC" ), at( 0, 0 ),
+                 { { "1", p, "passive", { mm( -6 ), 0 } }, { "2", n, "passive", { mm( 6 ), 0 } }, { "3", nullptr, "passive", { 0, mm( 3 ) } },
+                   { "4", nullptr, "passive", { 0, mm( -3 ) } } } );
+        addPart( crystal ? "Y91" : "U91", crystal ? wxS( "40MHz" ) : wxS( "IC" ), at( 0, 12 ),
+                 { { "1", n, "passive", { mm( -6 ), 0 } }, { "2", p, "passive", { mm( 6 ), 0 } }, { "3", nullptr, "passive", { 0, mm( 3 ) } } } );
+        m_board->BuildConnectivity();
+
+        nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+        BOOST_TEST_MESSAGE( report.dump() );
+        BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+        BOOST_REQUIRE_EQUAL( report.contains( "pairs_apart" ), !crystal );
+
+        if( !crystal )
+            BOOST_CHECK_EQUAL( report["pairs_apart"][0][0], "TEST_P" );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( PairPlacesLeavesOutPartsToGround )
+{
+    NETINFO_ITEM* p = newNet( wxS( "TEST_P" ) );
+    NETINFO_ITEM* n = newNet( wxS( "TEST_N" ) );
+    NETINFO_ITEM* q = newNet( wxS( "TEST_Q" ) );
+
+    blank();
+
+    addPart( "U90", wxS( "IC" ), at( 0, 0 ), { { "1", p, "passive", { 0, 0 } }, { "2", n, "passive", { 0, mm( 1 ) } } } );
+
+    for( auto [ref, y, own, far] : { std::tuple{ "C90", 0.0, p, net( wxS( "GND" ) ) }, std::tuple{ "C91", 1.0, n, net( wxS( "GND" ) ) },
+                                     std::tuple{ "R90", 6.0, p, q }, std::tuple{ "R91", 7.0, n, q }, std::tuple{ "R92", 20.0, n, q } } )
+        addPart( ref, wxS( "x" ), at( 8, y ), { { "1", own, "passive", { 0, 0 } }, { "2", far, "passive", { mm( 1 ), 0 } } } );
+
+    std::vector<std::vector<PAD*>> places = PairPlaces( *m_board, p->GetNetCode(), n->GetNetCode() );
+
+    BOOST_REQUIRE_EQUAL( places.size(), 2u );
+    BOOST_CHECK( places[1][0]->GetParentFootprint()->GetReference() == wxS( "R90" ) );
+    BOOST_CHECK( places[1][1]->GetParentFootprint()->GetReference() == wxS( "R91" ) );
 }
 
 

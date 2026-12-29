@@ -40,6 +40,7 @@
 
 #include <pcbuddy/agent/tool_registry.h>
 #include <pcbuddy/pcb/clearance_check.h>
+#include <pcbuddy/pcb/diff_pair_router.h>
 #include <pcbuddy/pcb/net_roles.h>
 #include <pcbuddy/pcb/net_router.h>
 #include <pcbuddy/pcb/routing_tools.h>
@@ -105,6 +106,8 @@ constexpr int    STUB_STEP = 50000;      ///< spots tried for a via, this far ap
 constexpr int    MAX_JOINS = 12;         ///< via spots a hemmed-in pad tries to route to
 constexpr int    JOIN_ROUNDS = 4;        ///< times the pieces the finished tracks cut off are joined and the pours filled anew
 constexpr size_t JOIN_TRIES = 6;         ///< nearest item pairs a cut-off piece tries to route between
+constexpr int    PAIR_STEP = 250000;   ///< nm between the spots where a pair is looked at for running side by side
+constexpr int    PAIR_REACH = 4;       ///< track widths from middle to middle within which a pair is side by side
 constexpr int    ON_TRACK = 1000;       ///< nm: no farther from a track's middle is on it
 constexpr size_t MAKEWAY_MOVES = 24;    ///< nets routed again, at most, to let one cut-off piece through
 constexpr int    CUT_REACH = 2000000;    ///< of a track in the way this much more is taken out either side, room to lead it round (nm)
@@ -178,7 +181,14 @@ public:
             m_taken.insert( aItem );
     }
 
-    bool Created( BOARD_ITEM* aItem ) const { return m_created.count( aItem ) > 0; }
+    /// Add an item that stays as it is: for Created() it is one of the board's own.
+    void AddFixed( std::unique_ptr<BOARD_CONNECTED_ITEM> aItem )
+    {
+        m_fixed.insert( aItem.get() );
+        Add( std::move( aItem ) );
+    }
+
+    bool Created( BOARD_ITEM* aItem ) const { return m_created.count( aItem ) > 0 && !m_fixed.count( aItem ); }
 
     /// Forget created items that something else took off the board.
     void Sync()
@@ -226,41 +236,88 @@ private:
 
     BOARD&                m_board;
     std::set<BOARD_ITEM*> m_created; ///< made by this call, owned until staged
+    std::set<BOARD_ITEM*> m_fixed;   ///< of those, the ones no later step may change
     std::set<BOARD_ITEM*> m_live;    ///< made by this call and on the board now
     std::set<BOARD_ITEM*> m_taken;   ///< the board's own items taken off it
 };
 
 
-/// The other net of a differential pair (names ending in P/N or +/-, both nets reaching the same
-/// footprints), or nullptr. A crystal's two nets end on different load capacitors, so never pair.
-NETINFO_ITEM* partnerOf( BOARD& aBoard, const NETINFO_ITEM& aNet )
+/// A differential pair and the places both its nets go
+struct NET_PAIR
 {
-    wxString name = aNet.GetNetname();
+    NETINFO_ITEM*                  p;
+    NETINFO_ITEM*                  n;
+    std::vector<std::vector<PAD*>> places;
+};
 
-    if( name.IsEmpty() )
-        return nullptr;
 
-    static const std::map<wxChar, wxChar> SWAP = { { 'P', 'N' }, { 'N', 'P' }, { '+', '-' }, { '-', '+' } };
-    auto          it = SWAP.find( name.Last() );
-    NETINFO_ITEM* other = it == SWAP.end() ? nullptr : aBoard.FindNet( name.Left( name.length() - 1 ) + it->second );
+/// The board's differential pairs: names ending in P/N, +/- or DP/DM, both nets going together from one place to
+/// another. Supplies (+5/-5) and a crystal's two nets are no pair.
+std::vector<NET_PAIR> pairsOf( BOARD& aBoard )
+{
+    std::vector<NET_PAIR> pairs;
 
-    if( !other )
-        return nullptr;
-
-    std::set<FOOTPRINT*> mine, theirs;
-
-    for( FOOTPRINT* fp : aBoard.Footprints() )
+    for( NETINFO_ITEM* net : aBoard.GetNetInfo() )
     {
-        for( PAD* pad : fp->Pads() )
-        {
-            if( pad->GetNetCode() == aNet.GetNetCode() )
-                mine.insert( fp );
-            else if( pad->GetNetCode() == other->GetNetCode() )
-                theirs.insert( fp );
-        }
+        wxString      name;
+        NETINFO_ITEM* other = net->GetNetCode() > 0 && aBoard.MatchDpSuffix( net->GetNetname(), name ) > 0 ? aBoard.FindNet( name )
+                                                                                                          : nullptr;
+
+        if( !other || NetRole( aBoard, *net ) == NET_ROLE::POWER || NetRole( aBoard, *net ) == NET_ROLE::GROUND )
+            continue;
+
+        NET_PAIR pair{ net, other, PairPlaces( aBoard, net->GetNetCode(), other->GetNetCode() ) };
+
+        if( pair.places.size() > 1
+            && std::ranges::none_of( pair.places, []( const std::vector<PAD*>& at ) { return IsCrystal( *at[0]->GetParentFootprint() ); } ) )
+            pairs.push_back( std::move( pair ) );
     }
 
-    return mine == theirs ? other : nullptr;
+    return pairs;
+}
+
+
+/// True when both nets of aPair run beside each other on one layer for half of their track or more
+bool coupled( BOARD& aBoard, const NET_PAIR& aPair )
+{
+    std::array<std::vector<PCB_TRACK*>, 2> tracks;
+
+    for( PCB_TRACK* t : aBoard.Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T && ( t->GetNetCode() == aPair.p->GetNetCode() || t->GetNetCode() == aPair.n->GetNetCode() ) )
+            tracks[t->GetNetCode() == aPair.n->GetNetCode()].push_back( t );
+    }
+
+    for( int net : { 0, 1 } )
+    {
+        double length = 0, beside = 0;
+
+        for( PCB_TRACK* t : tracks[net] )
+        {
+            const VECTOR2I way = t->GetEnd() - t->GetStart();
+            const int      steps = 1 + int( way.EuclideanNorm() / PAIR_STEP );
+
+            for( int k = 0; k < steps; ++k )
+            {
+                const VECTOR2I at = t->GetStart() + way * ( 2 * k + 1 ) / ( 2 * steps );
+                const double   piece = way.EuclideanNorm() / steps;
+
+                length += piece;
+
+                if( std::ranges::any_of( tracks[1 - net], [&]( PCB_TRACK* o )
+                                         {
+                                             return o->GetLayer() == t->GetLayer()
+                                                    && SEG( o->GetStart(), o->GetEnd() ).Distance( at ) <= PAIR_REACH * t->GetWidth();
+                                         } ) )
+                    beside += piece;
+            }
+        }
+
+        if( length == 0 || beside < length / 2 )
+            return false;
+    }
+
+    return true;
 }
 
 
@@ -1689,8 +1746,23 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         return stepsPerS > 0 ? ( SearchSteps() - steps0 ) / stepsPerS
                              : std::chrono::duration<double>( CLOCK::now() - start ).count();
     };
-    auto paired = [&]( NETINFO_ITEM* aNet ) { return partnerOf( b, *aNet ) != nullptr; };
-    auto kept = [&]( NETINFO_ITEM* aNet ) { return keep.count( aNet->GetNetname() ) || paired( aNet ); };
+    auto kept = [&]( NETINFO_ITEM* aNet ) { return keep.count( aNet->GetNetname() ) > 0; };
+
+    // The copper of the pairs that run side by side is never taken up; one whose nets went apart is routed again
+    const std::vector<NET_PAIR> pairs = pairsOf( b );
+    std::set<KIID>              pairCopper;
+
+    for( const NET_PAIR& pair : pairs )
+    {
+        if( !coupled( b, pair ) )
+            continue;
+
+        for( PCB_TRACK* t : b.Tracks() )
+        {
+            if( t->GetNetCode() == pair.p->GetNetCode() || t->GetNetCode() == pair.n->GetNetCode() )
+                pairCopper.insert( t->m_Uuid );
+        }
+    }
 
     // A net with a copper zone is joined by its pour, filled or not; tracks would only waste copper
     std::set<int> poured;
@@ -1703,8 +1775,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     // feeds stay, as they were laid first for being short and direct, and so do plane vias
     auto rippable = [&]( PCB_TRACK* aTrack )
     {
-        if( aTrack->IsLocked() || held.count( aTrack->m_Uuid ) || aTrack->GetNetCode() <= 0 || kept( aTrack->GetNet() )
-            || poured.count( aTrack->GetNetCode() ) )
+        if( aTrack->IsLocked() || held.count( aTrack->m_Uuid ) || pairCopper.count( aTrack->m_Uuid ) || aTrack->GetNetCode() <= 0
+            || kept( aTrack->GetNet() ) || poured.count( aTrack->GetNetCode() ) )
             return false;
 
         std::optional<NET_ROLE> role = NetRole( b, *aTrack->GetNet() );
@@ -2076,7 +2148,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     {
         for( PCB_TRACK* t : tracksOf( -1, false ) )
         {
-            if( !t->IsLocked() && t->GetNetCode() > 0 && !kept( t->GetNet() ) )
+            if( !t->IsLocked() && t->GetNetCode() > 0 && !kept( t->GetNet() ) && !pairCopper.count( t->m_Uuid ) )
                 scratch.Take( t );
         }
 
@@ -2113,6 +2185,68 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         if( NETINFO_ITEM* net = b.FindNet( wxString::FromUTF8( n.get<std::string>() ) ) )
             poured.insert( net->GetNetCode() );
     }
+
+    // Differential pairs first, side by side from each place they go to the nearest one: they need a straight way
+    // of their own.  What that leaves, as a USB-C plug's second row of pins, routes as single tracks
+    json apartPairs = json::array();
+
+    for( const NET_PAIR& pair : pairs )
+    {
+        const int p = pair.p->GetNetCode(), n = pair.n->GetNetCode();
+
+        if( !only.empty() || poured.count( p ) || poured.count( n ) || !tracksOf( p, false ).empty() || !tracksOf( n, false ).empty() )
+            continue;
+
+        std::vector<PAD*> ends; ///< a pad of p at each place
+
+        for( const std::vector<PAD*>& place : pair.places )
+            ends.push_back( *std::ranges::find_if( place, [&]( PAD* pad ) { return pad->GetNetCode() == p; } ) );
+
+        bool laid = false;
+
+        for( size_t k = 1; k < ends.size(); ++k )
+        {
+            // The nearest place not reached yet goes next, from the one it is nearest to
+            size_t from = 0;
+            double best = std::numeric_limits<double>::max();
+
+            for( size_t i = 0; i < k; ++i )
+            {
+                for( size_t j = k; j < ends.size(); ++j )
+                {
+                    if( double d = ( ends[j]->GetPosition() - ends[i]->GetPosition() ).EuclideanNorm(); d < best )
+                    {
+                        best = d;
+                        from = i;
+                        std::swap( ends[k], ends[j] );
+                    }
+                }
+            }
+
+            auto                     copper = LayPair( b, aS, *ends[from], *ends[k], arcs.value_or( true ) );
+            std::vector<BOARD_ITEM*> items;
+
+            for( const auto& item : copper )
+                items.push_back( item.get() );
+
+            if( items.empty() || !clear( b, items ) )
+                continue;
+
+            for( auto& item : copper )
+            {
+                pairCopper.insert( item->m_Uuid );
+                scratch.AddFixed( std::move( item ) );
+            }
+
+            b.BuildConnectivity();
+            laid = true;
+        }
+
+        if( !laid )
+            apartPairs.push_back( { pair.p->GetNetname().ToStdString(), pair.n->GetNetname().ToStdString() } );
+    }
+
+    b.GetConnectivity()->RecalculateRatsnest();
 
     // Ground gets a plane even when the zone is not drawn yet; tracks would chain its pads together
     json pourNeeded = json::array();
@@ -2670,12 +2804,44 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                                   { return room.Lengths( aNets, aFrom, aTo ); } );
         }
 
+        // Whether the pads of aNet at both spots are joined, as the laid part of a pair is
+        auto joined = [&]( int aNet, const VECTOR2I& aFrom, const VECTOR2I& aTo )
+        {
+            std::vector<BOARD_CONNECTED_ITEM*> open;
+
+            for( PAD* pad : b.GetPads() )
+            {
+                if( pad->GetNetCode() == aNet && pad->GetPosition() == aFrom )
+                    open.push_back( pad );
+            }
+
+            std::set<BOARD_CONNECTED_ITEM*> seen( open.begin(), open.end() );
+
+            while( !open.empty() )
+            {
+                BOARD_CONNECTED_ITEM* item = open.back();
+                open.pop_back();
+
+                if( item->Type() == PCB_PAD_T && item->GetPosition() == aTo )
+                    return true;
+
+                for( BOARD_CONNECTED_ITEM* next : b.GetConnectivity()->GetConnectedItems( item ) )
+                {
+                    if( seen.insert( next ).second )
+                        open.push_back( next );
+                }
+            }
+
+            return false;
+        };
+
         for( const BUNDLE& bus : buses )
         {
             for( size_t k = 0; k < bus.nets.size(); ++k )
             {
                 // A kept or fully joined net has its tracks
-                if( !planeNetCodes.count( bus.nets[k] ) && !chipSupplies.count( bus.nets[k] ) && !kept( b.FindNet( bus.nets[k] ) ) && !edgesOf( bus.nets[k] ).empty() )
+                if( !planeNetCodes.count( bus.nets[k] ) && !chipSupplies.count( bus.nets[k] ) && !kept( b.FindNet( bus.nets[k] ) ) && !edgesOf( bus.nets[k] ).empty()
+                    && !joined( bus.nets[k], bus.from[k], bus.to[k] ) )
                     bundles.push_back( { { bus.nets[k] }, { bus.from[k] }, { bus.to[k] }, { bus.width[k] } } );
             }
         }
@@ -4627,11 +4793,10 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             b.BuildConnectivity();
     }
 
-    // The nets to route: power and ground first, then the shortest; pairs are left to route_diff_pair
+    // The nets to route: power and ground first, then the shortest
     std::vector<NETINFO_ITEM*> nets;
     std::map<int, double>      length;
     std::map<int, int>         wanted; ///< connections of each net if nothing were routed
-    json                       skipped = json::array();
     json                       planeNets = json::array();
 
     // Nets that already cut a plane under a fast signal are taken up whole and routed again
@@ -4696,16 +4861,6 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         if( !length.count( code ) && !( mode == "improve" && hasCopper ) )
             continue;
-
-        // A pair is laid by route_diff_pair; once it is, its leftover connections (a USB-C
-        // receptacle's second row of pins) route here as single tracks
-        if( paired( net ) && tracksOf( code, false ).empty() )
-        {
-            if( !edgesOf( code ).empty() )
-                skipped.push_back( net->GetNetname().ToStdString() );
-
-            continue;
-        }
 
         nets.push_back( net );
     }
@@ -6137,8 +6292,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     b.BuildConnectivity();
     b.GetConnectivity()->RecalculateRatsnest();
 
-    // The nets whose connections count: a skipped pair is laid by route_diff_pair, and a plane still
-    // to be poured joins nothing yet
+    // The nets whose connections count: a plane still to be poured joins nothing yet
     std::vector<NETINFO_ITEM*> counted;
 
     for( NETINFO_ITEM* net : b.GetNetInfo() )
@@ -6147,11 +6301,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         bool zoned = std::any_of( b.Zones().begin(), b.Zones().end(),
                                   [&]( ZONE* z ) { return !z->GetIsRuleArea() && z->GetNetCode() == code; } );
 
-        if( code > 0 && ( zoned || !poured.count( code ) )
-            && std::find( skipped.begin(), skipped.end(), net->GetNetname().ToStdString() ) == skipped.end() )
-        {
+        if( code > 0 && ( zoned || !poured.count( code ) ) )
             counted.push_back( net );
-        }
     }
 
     auto openCount = [&]()
@@ -6475,8 +6626,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                     { "shoved", shoved },
                     { "time_s", std::round( elapsed() * 10 ) / 10 } };
 
-    if( !skipped.empty() )
-        report["skipped_pairs"] = skipped; // route them with route_diff_pair
+    if( !apartPairs.empty() )
+        report["pairs_apart"] = apartPairs; // found no way side by side, so their nets were routed one by one
 
     if( !planeNets.empty() )
     {

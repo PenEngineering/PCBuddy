@@ -2893,6 +2893,11 @@ int BOARD::MatchDpSuffix( const wxString& aNetName, wxString& aComplementNet )
             aComplementNet = wxT( "N" );
             rv = 1;
         }
+        else if( ch == 'M' && std::next( it ) != aNetName.rend() && *std::next( it ) == 'D' )
+        {
+            aComplementNet = wxT( "P" );
+            rv = -1;
+        }
         else
         {
             break;
@@ -2901,7 +2906,14 @@ int BOARD::MatchDpSuffix( const wxString& aNetName, wxString& aComplementNet )
 
     if( rv != 0 && count >= 1 )
     {
-        aComplementNet = aNetName.Left( aNetName.length() - count ) + aComplementNet + aNetName.Right( count - 1 );
+        const wxString stem = aNetName.Left( aNetName.length() - count );
+        const wxString minus = stem + wxT( "M" ) + aNetName.Right( count - 1 );
+
+        aComplementNet = stem + aComplementNet + aNetName.Right( count - 1 );
+
+        // USB data lines are named DP/DM as often as DP/DN
+        if( rv > 0 && stem.EndsWith( wxT( "D" ) ) && !FindNet( aComplementNet ) && FindNet( minus ) )
+            aComplementNet = minus;
     }
 
     return rv;

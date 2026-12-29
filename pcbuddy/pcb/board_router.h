@@ -38,11 +38,11 @@ struct ROUTING_SESSION;
  * route_board: route the whole board with NET_ROUTER.
  *
  * mode from_scratch first takes up every unlocked track and via; complete routes what the ratsnest
- * still shows; improve also reroutes existing copper.  Power and ground nets go first, then the
- * shortest nets.  Connections that find no free path are routed again over rippable copper
- * (unlocked, not in keep, not a differential pair) with PathFinder-style negotiated congestion:
- * the nets they cross are ripped up and routed again, with a history cost growing where nets
- * keep competing.  roads gives buses the way they take: their nets are planned within it only.
+ * still shows; improve also reroutes existing copper.  Differential pairs are laid side by side
+ * before all else, then power and ground nets, then the shortest nets.  Connections that find no
+ * free path are routed again over rippable copper (unlocked, not in keep, not a pair laid side by
+ * side) with PathFinder-style negotiated congestion: the nets they cross are ripped up and routed
+ * again, with a history cost growing where nets keep competing.  roads gives buses the way they take: their nets are planned within it only.
  * Improvement passes then reroute each net against the rest and keep the result
  * when the cost (unrouted, vias, length, segments) drops, until no gain or time_s runs out.
  * Everything is staged in the session's commit and pushed once.

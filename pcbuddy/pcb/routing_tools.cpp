@@ -650,8 +650,9 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
     add( aTools, "route_board",
          "Autoroute the whole board in one undoable step. mode from_scratch takes up every unlocked track and "
          "via first, complete (default) routes what is unconnected, improve also reroutes existing copper. "
-         "Unlocked copper of nets not in keep may be ripped up and rerouted; differential pairs are skipped "
-         "(route them with route_diff_pair). Inner plane layers stay whole under fast nets. Nets with a copper zone are left to the pour, never tracked "
+         "Unlocked copper of nets not in keep may be ripped up and rerouted. Differential pairs (P/N, +/-, "
+         "DP/DM) are laid side by side first and then left alone, as are pairs already side by side; one that finds no "
+         "such way is routed as two single nets and listed in pairs_apart. Inner plane layers stay whole under fast nets. Nets with a copper zone are left to the pour, never tracked "
          "(listed in plane_nets; fill zones after). A filled zone never blocks routing, so never delete a pour to "
          "route; to route before a pour exists, name its nets in plane_nets. Ground nets are always left to a pour: "
          "add_zone for the ones listed in pour_needed (route_ground=true tracks them instead). Power and short nets go first; congestion is negotiated, then nets "
@@ -659,7 +660,7 @@ void RegisterRoutingTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aS )
          "roads says where the buses go: the router keeps each named net on its road and only settles the details, "
          "so plan them before a from_scratch run (see the routing rule on roads). "
          "The best result is committed even when incomplete. Returns completion_pct, unrouted_count, unrouted "
-         "(first 10, with reasons), vias, length_mm, time_s, skipped_pairs, plane_nets.",
+         "(first 10, with reasons), vias, length_mm, time_s, pairs_apart, plane_nets.",
          R"({"type":"object","properties":{
             "mode":{"type":"string","enum":["from_scratch","complete","improve"]},
             "keep":{"type":"array","items":{"type":"string"},"description":"Nets whose copper is never ripped up"},

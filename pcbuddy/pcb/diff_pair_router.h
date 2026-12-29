@@ -22,6 +22,12 @@
 
 #include <pcbuddy/pcb/routing_tools.h>
 
+#include <memory>
+#include <vector>
+
+class BOARD_CONNECTED_ITEM;
+class PAD;
+
 
 /**
  * Register route_diff_pair (TOOL_DOMAIN::PCB): routes both nets of a differential pair together with
@@ -29,5 +35,14 @@
  * agent's waypoints, staged in the session's commit.  aSession must outlive aTools.
  */
 void RegisterDiffPairTools( TOOL_REGISTRY& aTools, ROUTING_SESSION& aSession );
+
+/// Where two nets go together: the pads of both on each part that has both, or on two like two-pad parts side
+/// by side (series resistors), one on each net.  Parts to ground, as a crystal's load capacitors, are no such place
+std::vector<std::vector<PAD*>> PairPlaces( BOARD& aBoard, int aNet, int aPartner );
+
+/// The coupled copper of the differential pair from aFrom to aTo, two pads of one of its nets, not on the board
+/// yet; empty when no coupled way is found
+std::vector<std::unique_ptr<BOARD_CONNECTED_ITEM>> LayPair( BOARD& aBoard, ROUTING_SESSION& aSession, PAD& aFrom, PAD& aTo,
+                                                            bool aArcs );
 
 #endif
