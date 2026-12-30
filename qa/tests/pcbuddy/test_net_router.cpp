@@ -1232,6 +1232,129 @@ BOOST_AUTO_TEST_CASE( RouteBoardGivesAPlanePadOneVia )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardGivesTheGroundPadUnderAChipAGridOfVias )
+{
+    // Three parts with a 3.4 mm ground pad: under the pins, the same with a hole of its own, and at the edge of the part
+    blank();
+    NETINFO_ITEM* g = net( wxS( "GND" ) );
+
+    auto part = [&]( const wxString& aRef, double aX, double aPadX, bool aHole )
+    {
+        std::vector<PART_PAD> pads = { { "9", g, "power_in", { mm( aPadX ), 0 } } };
+
+        for( const char* n : { "1", "2", "3", "4" } )
+        {
+            NETINFO_ITEM* none = newNet( aRef + wxString::FromUTF8( n ) );
+            pads.push_back( { n, none, "passive", { mm( *n < '3' ? -2.5 : 2.5 ), mm( *n % 2 ? -1 : 1 ) } } );
+        }
+
+        if( aHole )
+            pads.push_back( { "9", g, "power_in", { mm( aPadX ), 0 } } );
+
+        FOOTPRINT* fp = addPart( aRef, wxS( "chip" ), { mm( aX ), 0 }, pads );
+        fp->Pads().back()->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 3.4 ), mm( 3.4 ) ) );
+
+        if( aHole )
+        {
+            fp->Pads().front()->SetAttribute( PAD_ATTRIB::PTH );
+            fp->Pads().front()->SetLayerSet( PAD::PTHMask() );
+            fp->Pads().front()->SetDrillSize( VECTOR2I( mm( 0.3 ), mm( 0.3 ) ) );
+        }
+
+        return fp->Pads().back();
+    };
+
+    PAD* under = part( wxS( "U1" ), -12, 0, false );
+    PAD* drilled = part( wxS( "U2" ), 0, 0, true );
+    PAD* tab = part( wxS( "U3" ), 12, 5.5, false );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { In1_Cu } ) );
+    zone->SetNet( g );
+
+    for( auto [x, y] : { std::pair{ -24, -6 }, { 24, -6 }, { 24, 6 }, { -24, 6 } } )
+        zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    auto vias = [&]( PAD* aPad )
+    {
+        return std::ranges::count_if( m_board->Tracks(), [&]( PCB_TRACK* t )
+                                      { return t->Type() == PCB_VIA_T && aPad->HitTest( t->GetPosition() ); } );
+    };
+
+    // Again, and the pad that has its grid is left as it is
+    for( const char* mode : { "from_scratch", "complete" } )
+    {
+        nlohmann::json report = call( "route_board", { { "mode", mode }, { "time_s", 2 } } );
+
+        BOOST_TEST_MESSAGE( report.dump() );
+        BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+        BOOST_CHECK_EQUAL( vias( under ), 9 );
+        BOOST_CHECK_LE( vias( drilled ), 1 );
+        BOOST_CHECK_LE( vias( tab ), 1 );
+    }
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() == PCB_VIA_T && under->HitTest( t->GetPosition() ) )
+            BOOST_CHECK( static_cast<PCB_VIA*>( t )->GetBackTentingMode() == TENTING_MODE::TENTED );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardTiesAChipsGroundPinsToItsGroundPad )
+{
+    // Pin 1 faces the pad 1.25 mm off, pin 2 is past its corner, pin 3 is a signal, pin 4 faces it from 3.75 mm
+    blank();
+    NETINFO_ITEM* g = net( wxS( "GND" ) );
+
+    FOOTPRINT* fp = addPart( wxS( "U1" ), wxS( "chip" ), { 0, 0 },
+                             { { "9", g, "power_in", { 0, 0 } },
+                               { "1", g, "power_in", { mm( -2.5 ), 0 } },
+                               { "2", g, "power_in", { mm( -2.5 ), mm( 2 ) } },
+                               { "3", newNet( wxS( "SIG" ) ), "passive", { mm( -2.5 ), mm( -1 ) } },
+                               { "4", g, "power_in", { mm( 5 ), 0 } } } );
+    PAD* big = fp->FindPadByNumber( wxS( "9" ) );
+    big->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 2.5 ), mm( 2.5 ) ) );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { In1_Cu } ) );
+    zone->SetNet( g );
+
+    for( auto [x, y] : { std::pair{ -10, -6 }, { 10, -6 }, { 10, 6 }, { -10, 6 } } )
+        zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    auto ties = [&]( const wxString& aPin )
+    {
+        PAD* pin = fp->FindPadByNumber( aPin );
+
+        return std::ranges::count_if( m_board->Tracks(), [&]( PCB_TRACK* t )
+                                      {
+                                          return t->Type() == PCB_TRACE_T && pin->HitTest( t->GetStart() )
+                                                 && big->HitTest( t->GetEnd() );
+                                      } );
+    };
+
+    // Again, and the pin that is tied gets no second track
+    for( const char* mode : { "from_scratch", "complete" } )
+    {
+        nlohmann::json report = call( "route_board", { { "mode", mode }, { "time_s", 2 } } );
+
+        BOOST_TEST_MESSAGE( report.dump() );
+        BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+        BOOST_CHECK_EQUAL( ties( wxS( "1" ) ), 1 );
+
+        for( const wxString& other : { wxS( "2" ), wxS( "3" ), wxS( "4" ) } )
+            BOOST_CHECK_EQUAL( ties( other ), 0 );
+    }
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardKeepsPlaneStubsOffThePlannedLines )
 {
     // R1 sits over a road on the other side, so its via goes past the road.  The near edge is across the line of

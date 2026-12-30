@@ -101,6 +101,7 @@ constexpr int    STITCH_REACH = 6000000; ///< a hemmed-in plane pad is routed to
 constexpr int    TIGHT_REACH = 1000000;  ///< a fast-return ground pad has its via this near its copper (nm)
 constexpr int    LOOSE_REACH = 4000000;  ///< any other plane pad has a via this near on its patch of pour
 constexpr int    COPY_SLACK = 50000;   ///< a segment whose ends lie this near another's is a copy (nm)
+constexpr int    PAD_VIA_PITCH = 1000000; ///< between the vias under a chip's big ground pad (nm; TI SLUA271, thermal.md)
 constexpr int    STUB_MAX = 2000000;     ///< a plane pad's via stub is at most this long
 constexpr int    STUB_STEP = 50000;      ///< spots tried for a via, this far apart
 constexpr int    MAX_JOINS = 12;         ///< via spots a hemmed-in pad tries to route to
@@ -2267,6 +2268,124 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             }
         }
     }
+
+    // The big ground pad under a chip gets its grid of vias before the signals, which would take the room below it.
+    // One with a hole in it already has its pattern, from the footprint, the user or an earlier run
+    for( PAD* pad : b.GetPads() )
+    {
+        if( !poured.count( pad->GetNetCode() ) || NetRole( b, *pad->GetNet() ) != NET_ROLE::GROUND || pad->HasHole()
+            || !IsCopperLayer( pad->GetPrincipalLayer() ) )
+        {
+            continue;
+        }
+
+        // Under the chip is between its pins; the tab of a connector or regulator is at the edge
+        BOX2I pins;
+        bool  holed = false;
+
+        for( PAD* other : pad->GetParentFootprint()->Pads() )
+        {
+            holed |= other->HasHole() && pad->HitTest( other->GetPosition() );
+
+            if( other->GetNumber() != pad->GetNumber() )
+                pins.Merge( other->GetPosition() );
+        }
+
+        for( PCB_TRACK* t : b.Tracks() )
+            holed |= t->Type() == PCB_VIA_T && pad->HitTest( t->GetPosition() );
+
+        if( !pins.Contains( pad->GetPosition() ) )
+            continue;
+
+        const VECTOR2I size = pad->GetSize( pad->GetPrincipalLayer() );
+        const int viaSize = BuildVia( b, pad->GetNetname(), pad->GetPosition(), F_Cu, B_Cu, std::nullopt, std::nullopt )
+                                    .items.front()->GetBoundingBox().GetWidth();
+
+        if( std::min( size.x, size.y ) < 2 * viaSize )
+            continue;
+
+        // The chip's ground pins go straight in to it: the pour may reach them by a single thermal spoke, or none
+        for( PAD* pin : pad->GetParentFootprint()->Pads() )
+        {
+            const PCB_LAYER_ID on = pad->GetPrincipalLayer();
+
+            auto ties = [&]( PCB_TRACK* t )
+            {
+                return t->IsOnLayer( on )
+                       && ( ( pin->HitTest( t->GetStart() ) && pad->HitTest( t->GetEnd() ) )
+                            || ( pin->HitTest( t->GetEnd() ) && pad->HitTest( t->GetStart() ) ) );
+            };
+
+            if( pin->GetNumber() == pad->GetNumber() || pin->GetNetCode() != pad->GetNetCode() || pin->HasHole()
+                || !pin->IsOnLayer( on ) || std::ranges::any_of( b.Tracks(), ties ) )
+            {
+                continue;
+            }
+
+            const VECTOR2D in = -PinOutward( *pin );
+            const int      width = std::max( b.GetDesignSettings().m_TrackMinWidth, StubWidth( *pin ) );
+            int            dist = 0;
+
+            while( dist <= STUB_MAX && !pad->HitTest( pin->GetPosition() + KiROUND( in * dist ) ) )
+                dist += STUB_STEP;
+
+            if( dist > STUB_MAX )
+                continue;
+
+            TRACK_REQUEST req;
+            req.net = pad->GetNetname();
+            req.layer = on;
+            req.widthMm = pcbIUScale.IUTomm( width );
+            req.points = { pin->GetPosition(), pin->GetPosition() + KiROUND( in * ( dist + width ) ) };
+            req.snap45 = false;
+            req.arcCorners = false;
+
+            BUILT                    track = BuildTrack( b, req );
+            std::vector<BOARD_ITEM*> items;
+            std::vector<UNCHECKED>   unchecked;
+
+            for( auto& item : track.items )
+                items.push_back( item.get() );
+
+            if( std::ranges::all_of( CheckItems( b, items, unchecked ),
+                                     []( const DRC_HIT& aHit ) { return aHit.kind.EndsWith( wxS( "_margin" ) ); } ) )
+            {
+                for( auto& item : track.items )
+                    scratch.Add( std::move( item ) );
+            }
+        }
+
+        if( holed )
+            continue;
+
+        const int cols = ( size.x - viaSize ) / PAD_VIA_PITCH, rows = ( size.y - viaSize ) / PAD_VIA_PITCH; // one less than the vias
+
+        for( int i = -cols; i <= cols; i += 2 )
+        {
+            for( int j = -rows; j <= rows; j += 2 )
+            {
+                VECTOR2I off( i * ( PAD_VIA_PITCH / 2 ), j * ( PAD_VIA_PITCH / 2 ) );
+                RotatePoint( off, pad->GetOrientation() );
+
+                BUILT                  via = BuildVia( b, pad->GetNetname(), pad->GetPosition() + off, F_Cu, B_Cu,
+                                                       std::nullopt, std::nullopt );
+                std::vector<UNCHECKED> unchecked;
+
+                // Covered on the far side, or the solder of the pad runs out through it
+                PCB_VIA* made = static_cast<PCB_VIA*>( via.items.front().get() );
+                pad->IsOnLayer( F_Cu ) ? made->SetBackTentingMode( TENTING_MODE::TENTED )
+                                       : made->SetFrontTentingMode( TENTING_MODE::TENTED );
+
+                if( std::ranges::all_of( CheckItems( b, { made }, unchecked ),
+                                         []( const DRC_HIT& aHit ) { return aHit.kind.EndsWith( wxS( "_margin" ) ); } ) )
+                {
+                    scratch.Add( std::move( via.items.front() ) );
+                }
+            }
+        }
+    }
+
+    b.BuildConnectivity();
 
     // Plane pads: each needs a via of its net within reach, into the pour on the other layers.
     // Fast return current flows through the ground pins of a decoupling capacitor, crystal, RF
