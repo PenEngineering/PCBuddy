@@ -17,7 +17,9 @@ git -C "$kmb" checkout -q FETCH_HEAD
 cd "$kmb"
 
 source ci/src/brew_deps.sh
-brew install "${BREW_DEPS[@]}" ccache
+# Intel builds many of these from source, where one download that times out fails the lot: a new run does what is missing
+install_deps() { brew install "${BREW_DEPS[@]}" ccache; }
+install_deps || install_deps || install_deps
 
 # Homebrew's nng is 2.x, which dropped the API libs/kinng uses: build 1.x (static) in its place
 brew uninstall --ignore-dependencies nng
