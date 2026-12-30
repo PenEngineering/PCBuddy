@@ -37,6 +37,10 @@
 #include <footprint.h>
 #include <pad.h>
 
+// Windows headers define these as empty macros
+#undef near
+#undef far
+
 namespace
 {
 constexpr int    SLANT_PLACES = 5;        ///< places along a piece of a road where its slant may be, both ends included

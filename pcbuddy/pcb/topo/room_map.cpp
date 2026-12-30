@@ -25,6 +25,10 @@
 #include <limits>
 #include <queue>
 
+// Windows headers define these as empty macros
+#undef near
+#undef far
+
 namespace
 {
 constexpr int    LAY_ROUNDS = 4;       ///< times each bus looks for a road again, now that the others have theirs

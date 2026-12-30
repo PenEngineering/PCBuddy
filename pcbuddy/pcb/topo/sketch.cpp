@@ -44,6 +44,10 @@
 #include <tuple>
 #include <unordered_map>
 
+// Windows headers define these as empty macros
+#undef near
+#undef far
+
 
 namespace
 {

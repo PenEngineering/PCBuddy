@@ -26,6 +26,10 @@
 #include <limits>
 #include <set>
 
+// Windows headers define these as empty macros
+#undef near
+#undef far
+
 namespace
 {
 constexpr double PEEL_MIN = 3000000; ///< a pin this far off its ribbon's finish is left to the router (nm)

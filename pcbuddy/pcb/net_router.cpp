@@ -46,6 +46,10 @@
 #include <map>
 #include <queue>
 
+// Windows headers define these as empty macros
+#undef near
+#undef far
+
 
 namespace
 {

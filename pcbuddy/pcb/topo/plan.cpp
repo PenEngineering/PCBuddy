@@ -36,6 +36,10 @@
 #include <queue>
 #include <set>
 
+// Windows headers define these as macros
+#undef far
+#undef small
+
 
 namespace
 {

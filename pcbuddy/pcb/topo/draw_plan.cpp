@@ -37,6 +37,10 @@
 #include <set>
 #include <tuple>
 
+// Windows headers define these as empty macros
+#undef near
+#undef far
+
 namespace
 {
 constexpr int    NONE = -1;

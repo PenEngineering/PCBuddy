@@ -45,6 +45,10 @@
 #include <map>
 #include <numbers>
 
+// Windows headers define these as empty macros
+#undef near
+#undef far
+
 using json = nlohmann::json;
 
 
