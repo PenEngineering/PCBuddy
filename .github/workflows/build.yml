@@ -47,6 +47,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force .vcpkg-cache | Out-Null
           git clone -q https://github.com/microsoft/vcpkg.git C:\v
+          # Newer ones bring CMake 4.5, which the boost-locale of our registry baseline cannot be configured with
+          git -C C:\v checkout -q 356b92879a465679ddbd3d67eb18f7aa5486ad5e
           C:\v\bootstrap-vcpkg.bat -disableMetrics
           # With only 6 h per job, don't build the debug half of every dependency
           Add-Content tools/custom_vcpkg_triplets/x64-windows.cmake "`nset(VCPKG_BUILD_TYPE release)"
