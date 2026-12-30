@@ -40,7 +40,9 @@ jobs:
         with:
           path: .vcpkg-cache
           key: vcpkg-windows-${{ hashFiles('vcpkg*.json') }}-${{ github.sha }}
-          restore-keys: vcpkg-windows-${{ hashFiles('vcpkg*.json') }}-
+          restore-keys: |
+            vcpkg-windows-${{ hashFiles('vcpkg*.json') }}-
+            vcpkg-windows-
 
       - name: vcpkg
         shell: pwsh
