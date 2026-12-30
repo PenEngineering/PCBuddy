@@ -81,6 +81,55 @@ BOOST_AUTO_TEST_CASE( AViaBesideASlotKeepsOffItsRealShape )
 }
 
 
+/// A hole goes through the whole board, also where its pad is on the front only
+BOOST_AUTO_TEST_CASE( AHoleIsInTheWayOnTheLayersItsPadIsNotOn )
+{
+    BOARD     board;
+    const int MM = pcbIUScale.mmToIU( 1 );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    PAD*       slot = new PAD( fp );
+    slot->SetAttribute( PAD_ATTRIB::NPTH );
+    slot->SetLayerSet( { F_Cu, F_Mask } );
+    slot->SetSize( PADSTACK::ALL_LAYERS, { MM, MM } );
+    slot->SetDrillShape( PAD_DRILL_SHAPE::OBLONG );
+    slot->SetDrillSize( { 12 * MM, 2 * MM } );
+    fp->Add( slot );
+    board.Add( fp );
+
+    NETINFO_ITEM* sig = new NETINFO_ITEM( &board, wxS( "SIG" ) );
+    board.Add( sig );
+
+    auto track = [&]( int aX )
+    {
+        PCB_TRACK* made = new PCB_TRACK( &board );
+        made->SetLayer( B_Cu );
+        made->SetNet( sig );
+        made->SetWidth( MM / 5 );
+        made->SetStart( { aX, -3 * MM } );
+        made->SetEnd( { aX, 3 * MM } );
+        board.Add( made );
+        return made;
+    };
+
+    PCB_TRACK* across = track( 4 * MM );
+    PCB_TRACK* beside = track( 7 * MM );
+
+    auto drc = std::make_shared<DRC_ENGINE>( &board, &board.GetDesignSettings() );
+    drc->InitEngine( wxFileName() );
+    board.GetDesignSettings().m_DRCEngine = drc;
+
+    auto holeHits = [&]( PCB_TRACK* aTrack )
+    {
+        std::vector<UNCHECKED> unchecked;
+        return std::ranges::count( CheckItems( board, { aTrack }, unchecked ), wxString( wxS( "hole_clearance" ) ), &DRC_HIT::kind );
+    };
+
+    BOOST_CHECK_EQUAL( holeHits( across ), 1 );
+    BOOST_CHECK_EQUAL( holeHits( beside ), 0 );
+}
+
+
 /// A pour of another net in the way must not hide the keepout of a footprint behind it
 BOOST_AUTO_TEST_CASE( AFootprintKeepoutUnderAPourIsSeen )
 {

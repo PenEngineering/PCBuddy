@@ -118,7 +118,10 @@ public:
 
             for( BOARD_ITEM* other : m_copper )
             {
-                if( other == aItem || !other->IsOnLayer( layer ) )
+                // The hole of a pad goes through every layer, whichever ones its copper is on
+                const bool drilled = other->Type() == PCB_PAD_T && other->HasHole();
+
+                if( other == aItem || !( drilled || other->IsOnLayer( layer ) ) )
                     continue;
 
                 if( !reach.Intersects( other->GetBoundingBox() ) )
