@@ -431,7 +431,8 @@ void RN_NET::OptimizeRNEdges()
             CN_ITEM*       itemA = connectedItemsA[i];
             CN_ZONE_LAYER* zoneLayerA = dynamic_cast<CN_ZONE_LAYER*>( itemA );
 
-            if( !zoneLayerA )
+            // A fill of another net that touches it is no place to join it at
+            if( !zoneLayerA || itemA->Net() != a->Item()->Net() )
                 continue;
 
             const SHAPE_LINE_CHAIN& shapeA = zoneLayerA->GetOutline();
@@ -444,7 +445,7 @@ void RN_NET::OptimizeRNEdges()
             CN_ITEM*       itemB = connectedItemsB[i];
             CN_ZONE_LAYER* zoneLayerB = dynamic_cast<CN_ZONE_LAYER*>( itemB );
 
-            if( !zoneLayerB )
+            if( !zoneLayerB || itemB->Net() != b->Item()->Net() )
                 continue;
 
             const SHAPE_LINE_CHAIN& shapeB = zoneLayerB->GetOutline();
