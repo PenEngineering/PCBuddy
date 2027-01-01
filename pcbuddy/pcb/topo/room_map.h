@@ -46,15 +46,25 @@ public:
     /// How long the road is from any of aFrom to the nearest pin of each group of aTo, for nets aNets side by
     /// side, with their own roads taken up.
     std::vector<double> Lengths( const std::vector<int>& aNets, const std::vector<VECTOR2I>& aFrom,
-                                 const std::vector<std::vector<VECTOR2I>>& aTo ) const;
+                                 const std::vector<std::vector<VECTOR2I>>& aTo );
 
 private:
     using PLACE = int; ///< an edge crossed on a layer: edge * layers + layer
 
-    /// Road length to every place, and the place before each on the way, from the pins at aFrom
+    /// What a search found
+    struct WAYS
+    {
+        std::vector<double> length;  ///< per place, the road to it
+        std::vector<PLACE>  before;  ///< per place reached, the one before it
+        std::vector<PLACE>  reached;
+    };
+
+    /// Road length to the places, and the place before each on the way, from the pins at aFrom until the nearest pin
+    /// of aTo is reached; what lies farther is not looked at
+    /// @param aAll until each of them is, not only the nearest
     /// @param aByRoad ways beside the roads given to the nets count as longer
-    void search( const std::vector<VECTOR2I>& aFrom, const std::vector<int>& aNets, const std::vector<int>& aUsed,
-                 std::vector<double>& aLength, std::vector<PLACE>& aBefore, bool aByRoad = true ) const;
+    void search( const std::vector<VECTOR2I>& aFrom, const std::vector<VECTOR2I>& aTo, bool aAll, const std::vector<int>& aNets,
+                 const std::vector<int>& aUsed, WAYS& aWays, bool aByRoad = true ) const;
 
     /// The places a pin's track can leave by
     std::vector<PLACE> exits( const VECTOR2I& aPin ) const;
@@ -82,6 +92,8 @@ private:
 
     std::vector<ROAD> m_roads;
     std::vector<ROAD> m_given;
+    WAYS              m_ways;   ///< kept from one search to the next: clearing it all costs more than most searches
+    WAYS              m_direct; ///< with no road to keep to
 };
 
 #endif

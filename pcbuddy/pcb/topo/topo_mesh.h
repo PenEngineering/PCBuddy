@@ -23,10 +23,13 @@
 #include <geometry/seg.h>
 #include <geometry/shape_poly_set.h>
 #include <lset.h>
+#include <math/box2.h>
 #include <math/vector2d.h>
+#include <pcbuddy/pcb/topo/ball_vias.h>
 
 #include <array>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -82,6 +85,15 @@ struct TOPO_PIECE
     int          half; ///< half the width of its copper
 };
 
+constexpr int VIA_STEP = 50000; ///< from one place for a via tried along an edge to the next, in nm
+
+/// A place on a mesh edge where a via keeps its clearance on every layer
+struct VIA_SPOT
+{
+    double at;  ///< from the edge's first node on
+    int    net; ///< the only net whose via does, 0 when any net's does
+};
+
 /// One track passing between the two ends of a mesh edge.
 struct TOPO_CROSSING
 {
@@ -100,6 +112,9 @@ std::map<std::pair<int, PCB_LAYER_ID>, SHAPE_POLY_SET> CopperAreas( const BOARD&
 /// The room tracks of the default netclass keep: its own clearance, or the board's minimum where that is more
 int TrackClearance( const BOARD& aBoard );
 
+/// The room tracks keep to the middle of the line that draws the board edge: the rule counts from its side
+int EdgeClearance( const BOARD& aBoard );
+
 /**
  * The topological router's map of a board: a Delaunay triangulation of the pads and vias, with the
  * board outline sampled densely so that no edge leaves the board.  A route is the sequence of
@@ -108,15 +123,24 @@ int TrackClearance( const BOARD& aBoard );
 class TOPO_MESH
 {
 public:
+    static constexpr int SAMPLE = 250000; ///< usual spacing of the outline samples, in nm
+
     /// @param aSample largest spacing of the outline samples, in nm
     /// @param aTurns where roads turn, and on which layer: free points of the mesh
-    explicit TOPO_MESH( BOARD& aBoard, const std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>>& aTurns = {}, int aSample = 250000 );
+    /// @param aWindow the part of the board to map, all of it when not given
+    explicit TOPO_MESH( BOARD& aBoard, const std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>>& aTurns = {}, int aSample = SAMPLE, const std::optional<BOX2I>& aWindow = {} );
 
     const std::vector<TOPO_NODE>& Nodes() const { return m_nodes; }
     const std::vector<TOPO_EDGE>& Edges() const { return m_edges; }
     const std::vector<std::array<int, 3>>& Triangles() const { return m_triangles; }
 
     const std::vector<TOPO_PIECE>& Pieces() const { return m_pieces; }
+
+    /// Where the balls of each BGA stand: a bus has no room between them, only single tracks do
+    const std::vector<BOX2I>& BallFields() const { return m_ballFields; }
+
+    /// The diameter of a via at a place, aUsual but between balls too close for that.
+    int ViaAt( const VECTOR2I& aAt, int aUsual ) const { return ::ViaAt( m_ballVias, aAt, { aUsual, 0 } ).m_Diameter; }
 
     int LayerCount() const { return int( m_layers.size() ); }
 
@@ -142,9 +166,9 @@ public:
     /// @param aBodies whether bodies across the edge do, which close only a part of it
     bool Blocked( int aEdge, int aLayer, const std::set<int>& aNets, bool aBodies = true ) const;
 
-    /// The most room a via of a net finds along an edge: from its centre to the copper of other nets on every layer it
-    /// goes through, beside the edge too.
-    double ViaRoom( int aEdge, int aNet ) const;
+    /// Per edge the places for a via, aVia wide but between balls too close for that: there it keeps aClearance
+    /// from the copper of other nets on every layer, for it goes through them all.
+    std::vector<std::vector<VIA_SPOT>> ViaSpots( int aVia, int aClearance ) const;
 
     /// The obstacles whose bodies lie across an edge.
     const std::vector<int>& Blockers( int aEdge ) const { return m_blockers[aEdge]; }
@@ -170,6 +194,9 @@ private:
     int radius( int aNode, const VECTOR2I& aDir, int aLayer ) const;
 
     BOARD&                          m_board;
+    int                             m_clearance; ///< TrackClearance() of the board
+    std::vector<BOX2I> m_ballFields;
+    std::vector<BALL_VIA> m_ballVias;
     std::vector<PCB_LAYER_ID>       m_layers;
     std::vector<TOPO_NODE>          m_nodes;
     std::vector<TOPO_EDGE>          m_edges;

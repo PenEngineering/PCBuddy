@@ -164,39 +164,45 @@ std::vector<ROOM_MAP::PLACE> ROOM_MAP::exits( const VECTOR2I& aPin ) const
 }
 
 
-void ROOM_MAP::search( const std::vector<VECTOR2I>& aFrom, const std::vector<int>& aNets, const std::vector<int>& aUsed,
-                       std::vector<double>& aLength, std::vector<PLACE>& aBefore, bool aByRoad ) const
+void ROOM_MAP::search( const std::vector<VECTOR2I>& aFrom, const std::vector<VECTOR2I>& aTo, bool aAll, const std::vector<int>& aNets,
+                       const std::vector<int>& aUsed, WAYS& aWays, bool aByRoad ) const
 {
     using ENTRY = std::pair<double, PLACE>;
     std::priority_queue<ENTRY, std::vector<ENTRY>, std::greater<ENTRY>> open;
 
     const int           lanes = int( aNets.size() );
-    std::vector<double> off( m_room.size(), 1 );
-    bool                given = false;
+    std::vector<double> off; ///< per place, how much longer it counts; empty with no road given
 
     for( const ROAD& road : m_given )
     {
         if( !aByRoad || std::ranges::none_of( aNets, [&]( int n ) { return road.nets.count( n ) > 0; } ) )
             continue;
 
-        if( !given )
+        if( off.empty() )
             off.assign( m_room.size(), OFF_ROAD );
-
-        given = true;
 
         for( PLACE place : road.places )
             off[place] = 1;
     }
 
-    aLength.assign( m_room.size(), NO_WAY );
-    aBefore.assign( m_room.size(), -1 );
+    aWays.length.resize( m_room.size(), NO_WAY );
+    aWays.before.resize( m_room.size(), -1 );
+
+    // The search before left its ways only where it came
+    for( PLACE place : aWays.reached )
+        aWays.length[place] = NO_WAY;
+
+    aWays.reached.clear();
 
     auto reach = [&]( PLACE aPlace, double aAt, PLACE aBeforeIt )
     {
-        if( m_room[aPlace] && aAt < aLength[aPlace] )
+        if( m_room[aPlace] && aAt < aWays.length[aPlace] )
         {
-            aLength[aPlace] = aAt;
-            aBefore[aPlace] = aBeforeIt;
+            if( aWays.length[aPlace] == NO_WAY )
+                aWays.reached.push_back( aPlace );
+
+            aWays.length[aPlace] = aAt;
+            aWays.before[aPlace] = aBeforeIt;
             open.push( { aAt, aPlace } );
         }
     };
@@ -207,13 +213,39 @@ void ROOM_MAP::search( const std::vector<VECTOR2I>& aFrom, const std::vector<int
             reach( place, toPin( place, pin ), -1 );
     }
 
+    std::multimap<PLACE, std::pair<size_t, double>> finish; ///< by place, a pin it is an exit of and the way on to it
+    std::vector<double>                             ways;   ///< to each pin with an exit, as far as known
+
+    for( const VECTOR2I& pin : aTo )
+    {
+        const std::vector<PLACE> out = exits( pin );
+
+        for( PLACE place : out )
+            finish.emplace( place, std::make_pair( ways.size(), toPin( place, pin ) ) );
+
+        if( !out.empty() )
+            ways.push_back( NO_WAY );
+    }
+
+    double enough = ways.empty() ? 0 : NO_WAY; ///< nothing farther than this is on the way to a pin asked for
+
     while( !open.empty() )
     {
         auto [at, place] = open.top();
         open.pop();
 
-        if( at > aLength[place] )
+        if( at > enough )
+            break;
+
+        if( at > aWays.length[place] )
             continue;
+
+        for( auto [it, end] = finish.equal_range( place ); it != end; ++it )
+        {
+            double& way = ways[it->second.first];
+            way = std::min( way, at + it->second.second );
+            enough = aAll ? std::ranges::max( ways ) : std::ranges::min( ways );
+        }
 
         const int edge = place / m_layers;
         const int layer = place % m_layers;
@@ -223,7 +255,7 @@ void ROOM_MAP::search( const std::vector<VECTOR2I>& aFrom, const std::vector<int
             const PLACE to = next * m_layers + layer;
             const int   over = std::clamp( aUsed[to] + lanes - m_room[to], 0, lanes );
 
-            reach( to, at + ( middle( next ) - middle( edge ) ).EuclideanNorm() * ( 1 + FULL * over / lanes ) * off[to], place );
+            reach( to, at + ( middle( next ) - middle( edge ) ).EuclideanNorm() * ( 1 + FULL * over / lanes ) * ( off.empty() ? 1 : off[to] ), place );
         }
 
         for( int other = 0; other < m_layers; ++other )
@@ -238,8 +270,7 @@ void ROOM_MAP::search( const std::vector<VECTOR2I>& aFrom, const std::vector<int
 void ROOM_MAP::Lay( const std::vector<BUNDLE>& aBuses )
 {
     std::vector<int>    used( m_room.size(), 0 );
-    std::vector<double> length;
-    std::vector<PLACE>  before;
+    WAYS                ways;
 
     m_roads.assign( aBuses.size(), {} );
 
@@ -255,7 +286,7 @@ void ROOM_MAP::Lay( const std::vector<BUNDLE>& aBuses )
                 used[place] -= lanes;
 
             road = { { bus.nets.begin(), bus.nets.end() }, {}, {} };
-            search( bus.from, bus.nets, used, length, before );
+            search( bus.from, bus.to, false, bus.nets, used, ways );
 
             double best = NO_WAY;
             PLACE  last = -1;
@@ -264,15 +295,15 @@ void ROOM_MAP::Lay( const std::vector<BUNDLE>& aBuses )
             {
                 for( PLACE place : exits( pin ) )
                 {
-                    if( length[place] < NO_WAY && length[place] + toPin( place, pin ) < best )
+                    if( ways.length[place] < NO_WAY && ways.length[place] + toPin( place, pin ) < best )
                     {
-                        best = length[place] + toPin( place, pin );
+                        best = ways.length[place] + toPin( place, pin );
                         last = place;
                     }
                 }
             }
 
-            for( ; last >= 0; last = before[last] )
+            for( ; last >= 0; last = ways.before[last] )
             {
                 road.places.push_back( last );
                 used[last] += lanes;
@@ -283,11 +314,9 @@ void ROOM_MAP::Lay( const std::vector<BUNDLE>& aBuses )
 
 
 std::vector<double> ROOM_MAP::Lengths( const std::vector<int>& aNets, const std::vector<VECTOR2I>& aFrom,
-                                       const std::vector<std::vector<VECTOR2I>>& aTo ) const
+                                       const std::vector<std::vector<VECTOR2I>>& aTo )
 {
-    std::vector<int>    used( m_room.size(), 0 );
-    std::vector<double> length;
-    std::vector<PLACE>  before;
+    std::vector<int> used( m_room.size(), 0 );
 
     for( const ROAD& road : m_roads )
     {
@@ -298,10 +327,18 @@ std::vector<double> ROOM_MAP::Lengths( const std::vector<int>& aNets, const std:
             used[place] += lanes;
     }
 
-    std::vector<double> direct; ///< with no road to keep to
+    std::vector<VECTOR2I> all;
 
-    search( aFrom, aNets, used, length, before );
-    search( aFrom, aNets, used, direct, before, false );
+    for( const std::vector<VECTOR2I>& pins : aTo )
+        all.insert( all.end(), pins.begin(), pins.end() );
+
+    search( aFrom, all, true, aNets, used, m_ways );
+
+    const bool given = std::ranges::any_of( m_given, [&]( const ROAD& road )
+                                            { return std::ranges::any_of( aNets, [&]( int n ) { return road.nets.count( n ) > 0; } ); } );
+
+    if( given )
+        search( aFrom, all, true, aNets, used, m_direct, false );
 
     // Pins nearer to each other than to their road are joined past it
     auto near = [&]( const VECTOR2I& aA, const VECTOR2I& aB )
@@ -339,7 +376,7 @@ std::vector<double> ROOM_MAP::Lengths( const std::vector<int>& aNets, const std:
             }
 
             const bool                 beside = std::ranges::any_of( aFrom, [&]( const VECTOR2I& from ) { return near( from, pin ); } );
-            const std::vector<double>& way = beside ? direct : length;
+            const std::vector<double>& way = given && beside ? m_direct.length : m_ways.length;
             const double               extra = !beside && ( fromHangs || hangs( pin ) ) ? HANGING : 0;
 
             for( PLACE place : exits( pin ) )

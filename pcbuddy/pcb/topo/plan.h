@@ -21,6 +21,7 @@
 #define PCBUDDY_TOPO_PLAN_H
 
 #include <geometry/seg.h>
+#include <math/box2.h>
 #include <math/vector2d.h>
 
 #include <cstdint>
@@ -100,8 +101,9 @@ using PART_LENGTHS = std::function<std::vector<double>( const std::vector<int>& 
  * A row is one side of a part; two-pin parts lying near each other make one row together.
  * Nets are in pin order along the start row.  Nets that have a zone are left out.
  * @param aLengths how far apart parts are for the nets of a bus; as the crow flies when not given
+ * @param aWindow the part of the board that is planned: pins outside it are left out
  */
-std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths = {} );
+std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths = {}, const std::optional<BOX2I>& aWindow = {} );
 
 /**
  * One plan per bundle: a path of mesh edges with room for the whole bundle, found by a negotiated

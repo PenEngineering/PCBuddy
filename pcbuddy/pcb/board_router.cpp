@@ -46,6 +46,7 @@
 #include <pcbuddy/pcb/routing_tools.h>
 #include <pcbuddy/pcb/topo/draw_plan.h>
 #include <pcbuddy/pcb/topo/lanes.h>
+#include <pcbuddy/pcb/topo/ball_vias.h>
 #include <pcbuddy/pcb/topo/pin_rows.h>
 #include <pcbuddy/pcb/topo/plan.h>
 #include <pcbuddy/pcb/topo/roads.h>
@@ -56,6 +57,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <hash.h>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -87,7 +89,11 @@ using NET_SET = std::set<NETINFO_ITEM*, NET_ORDER>;
 
 constexpr int    MAX_ROUNDS = 30;     ///< negotiated congestion rounds
 constexpr double IMPROVE_SHARE = 0.3; ///< of time_s, kept from the rounds for rerouting routed nets
-constexpr float  FAILED_VIA_SCALE = 0.25;  ///< a net that finds no way pays less for vias, to get through
+constexpr double GROUP_SHARE = 1.0;   ///< of time_s, at most, for routing the nets about each IC again together
+constexpr int    GROUP_TRIES = 4;     ///< orders the nets about an IC are routed in, whole nets giving way and again with stretches
+constexpr int    GROUP_IDLE = 2;            ///< tries in a row that gain nothing before a group is left as it is
+constexpr int    GROUP_ROUNDS = 30;    ///< times those that gave way are routed again in one of them
+constexpr float  FAILED_VIA_SCALE = 0.25; ///< a net that finds no way pays less for vias, to get through
 constexpr float  IMPROVE_VIA_SCALE = 1.5; ///< a via costs this many times as much while rerouting to improve
 constexpr float  PUSH_VIA_SCALE = 4.0;    ///< and this many times while pushing other nets aside to save one
 constexpr int    LONG_SLANT = 4000000; ///< a longer 45 degree run cuts off the channels beside it (nm)
@@ -104,6 +110,7 @@ constexpr int    COPY_SLACK = 50000;   ///< a segment whose ends lie this near a
 constexpr int    PAD_VIA_PITCH = 1000000; ///< between the vias under a chip's big ground pad (nm; TI SLUA271, thermal.md)
 constexpr int    STUB_MAX = 2000000;     ///< a plane pad's via stub is at most this long
 constexpr int    STUB_STEP = 50000;      ///< spots tried for a via, this far apart
+constexpr int    ALONG_STEP = 250000;    ///< and the points of a long pad they are off, that far apart
 constexpr int    MAX_JOINS = 12;         ///< via spots a hemmed-in pad tries to route to
 constexpr int    JOIN_ROUNDS = 4;        ///< times the pieces the finished tracks cut off are joined and the pours filled anew
 constexpr size_t JOIN_TRIES = 6;         ///< nearest item pairs a cut-off piece tries to route between
@@ -118,10 +125,12 @@ constexpr double VIA_LENGTH = 8e6;       ///< nm of track a via is worth, as in 
 constexpr float  PLAN_VIA_SCALE = 8.0f / 75; ///< leading a planned lane round a spot, a via costs the 8 mm of track it does in the plan, so its vias stay
 constexpr int    ISLAND_SLACK = 50000;   ///< beyond the thermal gap, copper still counts as on a patch
 constexpr int    MIN_SPOKES = 2;         ///< KiCad's default minimum; fewer and DRC calls a thermal starved
+constexpr int    BALL_ROWS_OUT = 2;      ///< rows of balls that get out on their part's own layer, past or between the outermost
 constexpr int    PIN_ROW_ROUNDS = 6;     ///< times the board is planned while pins join the via rows of their sides, but for pins closed in at the last one
 constexpr int    PLANE_VIA_ROUND = 1;     ///< of those, the one after which the vias of the plane pads are laid: the first plan with rows of vias
 constexpr int    JUNCTION_ROUND = 3;     ///< and the one after which the vias from road to road are laid: the nets have found their lanes
 constexpr int    TREE_ROUNDS = 3;        ///< times the trees of the nets are picked again by the room there is
+constexpr double PLAN_MARGIN = 0.5;      ///< how far round the pins to join the plan reaches, in parts of how far they spread
 constexpr int    ENTRY_ASIDE = 2000000;  ///< a pin's via in its lane is at most this far along the lane from beside the pin (nm)
 constexpr int    JUNCTION_STEP = 25000;  ///< places tried round where a net changes from lane to lane (nm)
 constexpr int    ENTRY_STEP = 50000;     ///< places tried for it along the lane (nm)
@@ -411,7 +420,6 @@ std::unique_ptr<PCB_TRACK> CutBack( BOARD& b, PCB_TRACK* aTail, const VECTOR2I& 
     rest->SetEnd( far );
     return rest;
 }
-
 } // namespace
 
 
@@ -1772,12 +1780,15 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     // apart net by net.  Only a connection that finds no other way makes a stretch of them move, at the end
     std::set<KIID> held;
 
+    // Plane vias and their stubs a link with no way may push aside; else they stay
+    std::set<KIID> pushable;
+
     // Copper this call may take up: unlocked tracks and vias of nets not kept; crystal and RF
     // feeds stay, as they were laid first for being short and direct, and so do plane vias
     auto rippable = [&]( PCB_TRACK* aTrack )
     {
         if( aTrack->IsLocked() || held.count( aTrack->m_Uuid ) || pairCopper.count( aTrack->m_Uuid ) || aTrack->GetNetCode() <= 0
-            || kept( aTrack->GetNet() ) || poured.count( aTrack->GetNetCode() ) )
+            || kept( aTrack->GetNet() ) || ( poured.count( aTrack->GetNetCode() ) && !pushable.count( aTrack->m_Uuid ) ) )
             return false;
 
         std::optional<NET_ROLE> role = NetRole( b, *aTrack->GetNet() );
@@ -1869,6 +1880,10 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 std::vector<PCB_TRACK*> next = touching( own, last, at );
 
                 std::erase_if( next, [&]( PCB_TRACK* t ) { return std::ranges::count( chain.items, t ) > 0; } );
+
+                // Walked from a via two ways meet at, each way takes one of them: that is no junction
+                if( chain.items.size() == 1 && last->Type() == PCB_VIA_T && next.size() == 2 )
+                    next = { next[way] };
 
                 if( ( chain.ends[way] = landsAt( last, at ) ) || next.empty() )
                     break;
@@ -2162,6 +2177,13 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
             if( IsLocalPour( b, *zone ) && double( box.GetWidth() ) * box.GetHeight() > 250.0 * pcbIUScale.IU_PER_MM * pcbIUScale.IU_PER_MM )
                 zone->UnFill();
+
+            // Nor is that of a big one on the outside: what it joins has a via of its own
+            for( PCB_LAYER_ID layer : LSET( { F_Cu, B_Cu } ).CuStack() )
+            {
+                if( !zone->GetIsRuleArea() && !IsLocalPour( b, *zone ) && zone->IsOnLayer( layer ) )
+                    zone->SetFilledPolysList( layer, SHAPE_POLY_SET() );
+            }
         }
 
         b.BuildConnectivity();
@@ -2251,6 +2273,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
     // Ground gets a plane even when the zone is not drawn yet; tracks would chain its pads together
     json pourNeeded = json::array();
+    std::set<std::string> noBallVias; ///< parts
 
     if( only.empty() && !aArgs.value( "route_ground", false ) )
     {
@@ -2269,6 +2292,20 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         }
     }
 
+    // Under the chip is between its pins; the tab of a connector or regulator is at the edge
+    auto underChip = []( const PAD* aPad )
+    {
+        BOX2I pins;
+
+        for( PAD* other : aPad->GetParentFootprint()->Pads() )
+        {
+            if( other->GetNumber() != aPad->GetNumber() )
+                pins.Merge( other->GetPosition() );
+        }
+
+        return pins.Contains( aPad->GetPosition() );
+    };
+
     // The big ground pad under a chip gets its grid of vias before the signals, which would take the room below it.
     // One with a hole in it already has its pattern, from the footprint, the user or an earlier run
     for( PAD* pad : b.GetPads() )
@@ -2279,22 +2316,15 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             continue;
         }
 
-        // Under the chip is between its pins; the tab of a connector or regulator is at the edge
-        BOX2I pins;
-        bool  holed = false;
+        bool holed = false;
 
         for( PAD* other : pad->GetParentFootprint()->Pads() )
-        {
             holed |= other->HasHole() && pad->HitTest( other->GetPosition() );
-
-            if( other->GetNumber() != pad->GetNumber() )
-                pins.Merge( other->GetPosition() );
-        }
 
         for( PCB_TRACK* t : b.Tracks() )
             holed |= t->Type() == PCB_VIA_T && pad->HitTest( t->GetPosition() );
 
-        if( !pins.Contains( pad->GetPosition() ) )
+        if( !underChip( pad ) )
             continue;
 
         const VECTOR2I size = pad->GetSize( pad->GetPrincipalLayer() );
@@ -2393,7 +2423,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     // Other pads may share a via further off on their patch of pour
     int               stitched = 0;
     std::vector<PAD*> boxed;
-    std::set<PAD*>    spoked; // boxed pads short of thermal spokes: their track is a spoke, short and on their layer
+    std::set<PAD*>    spoked; // boxed pads without a thermal spoke: their track is one, short and on their layer
     std::vector<SEG>  lanes; ///< unrouted connections a via laid before the routing stays off
     std::vector<std::pair<SEG, PCB_LAYER_ID>> planLines; ///< ways of the plan the stub to such a via does not cut
     int               laneRoom = b.GetDesignSettings().m_MinClearance + b.GetDesignSettings().m_TrackMinWidth / 2; ///< from one of lanes to a via's edge
@@ -2534,8 +2564,23 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         return false;
     };
 
-    // A via at the nearest clear spot along aPad's axes and diagonals; a pad wide enough takes it in
-    // its centre. aSide 1 keeps it off the side facing the rest of its part, where the part's other
+    // Solder runs down a via in a pin, so none goes on a pad of its net, on either side of the board; only the heat
+    // pad under a chip takes one, all of it inside
+    auto onPin = [&]( const VECTOR2I& aAt, int aRadius )
+    {
+        return std::ranges::any_of( b.GetPads(), [&]( PAD* p )
+        {
+            if( p->HasHole() || !p->HitTest( aAt, aRadius ) )
+                return false;
+
+            const SHAPE_LINE_CHAIN& edge = p->GetEffectivePolygon( p->GetPrincipalLayer() )->COutline( 0 );
+            return !p->HitTest( aAt ) || edge.Distance( aAt, true ) < aRadius || !underChip( p );
+        } );
+    };
+
+    // A via at the nearest clear spot along aPad's axes and diagonals, off the pads, from its centre or else from points
+    // along it; when there is none a pad wide
+    // enough takes it in its centre, under a chip at once. aSide 1 keeps it off the side facing the rest of its part, where the part's other
     // pads are fed from; -1 keeps it on that side, under an IC's body; 0 takes either. With aStub a short straight track joins it to the pad; without, the pour
     // does, so the via must sit on aIsland, the pad's patch of pour, when that is known
     // With aJoin the via may sit up to aMax off and aJoin routes the pad to it, saying whether it could
@@ -2561,8 +2606,33 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 areas.push_back( zone );
         }
 
-        for( int dist = 0; dist <= aMax && joins < MAX_JOINS; dist += aJoin ? 10 * STUB_STEP : STUB_STEP )
+        const int        step = aJoin ? 10 * STUB_STEP : STUB_STEP;
+        const int        along = aBent || aJoin ? 0 : std::abs( size.x - size.y ) / 2 / ALONG_STEP;
+        std::vector<std::pair<int, int>> spots; ///< how far along the pad from its centre, and off it
+
+        for( int dist = step; dist <= aMax; dist += step )
+            spots.push_back( { 0, dist } );
+
+        for( int k = 1; k <= along; ++k )
         {
+            for( int dist = step; dist <= aMax; dist += step )
+            {
+                spots.push_back( { k * ALONG_STEP, dist } );
+                spots.push_back( { -k * ALONG_STEP, dist } );
+            }
+        }
+
+        spots.insert( underChip( aPad ) ? spots.begin() : spots.end(), { 0, 0 } );
+
+        for( const auto& [shift, dist] : spots )
+        {
+            VECTOR2I from = size.x > size.y ? VECTOR2I( shift, 0 ) : VECTOR2I( 0, shift );
+            RotatePoint( from, aPad->GetOrientation() );
+            from += aPad->GetPosition();
+
+            if( joins >= MAX_JOINS )
+                break;
+
             for( int d = 0; d < ( aBent ? 2 * ( dist / STUB_STEP - 1 ) : 8 ); ++d )
             {
                 VECTOR2I off( KiROUND( dist * std::cos( d * M_PI / 4 ) ), KiROUND( dist * std::sin( d * M_PI / 4 ) ) );
@@ -2579,7 +2649,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 if( aSide && dist > 0 && aSide * ( (int64_t) off.x * away.x + (int64_t) off.y * away.y ) < 0 )
                     continue;
 
-                VECTOR2I at = aPad->GetPosition() + off;
+                VECTOR2I at = from + off;
 
                 // Past the edge of the pour a via would reach nothing
                 if( !areas.empty()
@@ -2595,7 +2665,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 if( dist == 0 && std::min( size.x, size.y ) < 4 * viaR )
                     break;
 
-                if( dist > 0 && aPad->HitTest( at, viaR ) )
+                if( dist > 0 && ( aPad->HitTest( at, viaR ) || onPin( at, viaR ) ) )
                     continue;
 
                 int lane = viaR + laneRoom;
@@ -2641,10 +2711,10 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 if( dist > 0 && aStub )
                 {
                     const PCB_LAYER_ID on = aPad->GetPrincipalLayer();
-                    SHAPE_LINE_CHAIN   way( { aPad->GetPosition(), at } );
+                    SHAPE_LINE_CHAIN   way( { from, at } );
 
                     if( aBent )
-                        way.Insert( 1, aPad->GetPosition() + bend );
+                        way.Insert( 1, from + bend );
 
                     if( std::any_of( planLines.begin(), planLines.end(),
                                      [&]( const auto& p ) { return p.second == on && way.Intersects( p.first ); } )
@@ -2911,8 +2981,22 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         // Which pins a net joins depends on where there is room: every bus takes a rough road, and the trees
         // are picked again by how long the roads are
-        std::vector<BUNDLE> buses = FindBuses( b );
-        const TOPO_MESH     bare( b );
+        // Only the part of the board round the pins still to be joined matters
+        std::optional<BOX2I> window;
+
+        for( const PAD* pad : b.GetPads() )
+        {
+            if( planeNetCodes.count( pad->GetNetCode() ) || edgesOf( pad->GetNetCode() ).empty() )
+                continue;
+
+            window = window.value_or( pad->GetBoundingBox() ).Merge( pad->GetBoundingBox() );
+        }
+
+        if( window )
+            window->Inflate( KiROUND( PLAN_MARGIN * std::max( window->GetWidth(), window->GetHeight() ) ) );
+
+        std::vector<BUNDLE> buses = FindBuses( b, {}, window );
+        const TOPO_MESH     bare( b, {}, TOPO_MESH::SAMPLE, window );
         ROOM_MAP            room( bare, clearance, b.GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTrackWidth(), PlaneLayers( b ), roads );
 
         for( int round = 0; round < TREE_ROUNDS; ++round )
@@ -2920,7 +3004,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             std::erase_if( buses, [&]( const BUNDLE& bus ) { return planeNetCodes.count( bus.nets[0] ) || chipSupplies.count( bus.nets[0] ); } );
             room.Lay( buses );
             buses = FindBuses( b, [&]( const std::vector<int>& aNets, const std::vector<VECTOR2I>& aFrom, const std::vector<std::vector<VECTOR2I>>& aTo )
-                                  { return room.Lengths( aNets, aFrom, aTo ); } );
+                                  { return room.Lengths( aNets, aFrom, aTo ); }, window );
         }
 
         // Whether the pads of aNet at both spots are joined, as the laid part of a pair is
@@ -2966,21 +3050,23 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         }
 
         const int viaSize = b.GetDesignSettings().GetCurrentViaSize();
+        const std::vector<BALL_VIA> smallVias = BallVias( b );
 
         // The pins of one side of a part that change layer do so together, in one straight row of vias, and
         // the links start there.  Where a plan changes layer on the way, the pin nearest to that joins the
         // row of its side, and the board is planned again
-        using LINK_END = std::pair<size_t, int>;       ///< a link and which of its ends
         std::map<LINK_END, VECTOR2I>           wishes; ///< link ends that change layer, and where they would alone
         std::set<LINK_END>                     stay;   ///< ends whose via was no use: the link went on where the pin is
         std::set<LINK_END>                     sealed; ///< ends at a pin closed in by the vias beside it: they start at its own via
         std::vector<BOARD_ITEM*>               rowItems;
         std::vector<std::array<PAD*, 2>>       chipPins( bundles.size(), { nullptr, nullptr } );
+        std::map<PAD*, int>                    balls;    ///< of the ball grids, by how far in they are
+        std::map<PAD*, PIN_EXIT>               ballVias; ///< the place each of them has for a via
         std::unique_ptr<TOPO_MESH>             meshed;
         std::vector<GIVEN_ROAD>                laned = roads; ///< with the lanes the nets got, once their junctions are laid
         std::vector<TOPO_PLAN>                 plans;
         const int                              trackWidth = bundles.empty() ? usual.GetTrackWidth() : UsualWidth( bundles );
-        const auto                             turns = RoadTurns( roads, trackWidth, clearance );
+        const auto                             turns = RoadTurns( roads, bundles, trackWidth, clearance );
 
         for( size_t i = 0; i < bundles.size(); ++i )
         {
@@ -2998,29 +3084,14 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             }
         }
 
-        // The links of each side of a part, the larger side where a link has one at both ends; they start there
-        std::map<FOOTPRINT*, int>                            seen; ///< parts by the first link that has them
-        std::map<std::pair<int, int>, std::vector<LINK_END>> sides;
+        for( const FOOTPRINT* part : b.Footprints() )
+            balls.merge( BallRings( *part ) );
 
-        for( size_t i = 0; i < bundles.size(); ++i )
-        {
-            for( int end : { 0, 1 } )
-            {
-                if( PAD* pad = chipPins[i][end] )
-                    sides[{ seen.emplace( pad->GetParentFootprint(), int( seen.size() ) ).first->second, PinSide( *pad ) }].emplace_back( i, end );
-            }
-        }
+        // The links of each row of pins, the larger row where a link has one at both ends; they start there
+        std::vector<std::vector<size_t>> pinRows;
+        std::set<size_t>                 inRow;
 
-        std::vector<std::vector<LINK_END>> bySize;
-        std::vector<std::vector<size_t>>   pinRows;
-        std::set<size_t>                   inRow;
-
-        for( auto& [side, links] : sides )
-            bySize.push_back( links );
-
-        std::stable_sort( bySize.begin(), bySize.end(), []( const auto& p, const auto& q ) { return p.size() > q.size(); } );
-
-        for( const std::vector<LINK_END>& links : bySize )
+        for( const std::vector<LINK_END>& links : LinkRows( chipPins, balls ) )
         {
             pinRows.emplace_back();
 
@@ -3059,8 +3130,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         {
             auto via = std::make_unique<PCB_VIA>( &b );
             via->SetPosition( aAt );
-            via->SetWidth( PADSTACK::ALL_LAYERS, viaSize );
-            via->SetDrill( b.GetDesignSettings().GetCurrentViaDrill() );
+            const VIA_DIMENSION size = ViaAt( smallVias, aAt, { viaSize, b.GetDesignSettings().GetCurrentViaDrill() } );
+            via->SetWidth( PADSTACK::ALL_LAYERS, size.m_Diameter );
+            via->SetDrill( size.m_Drill );
             via->SetNet( aNet );
 
             BOARD_ITEM* item = via.get();
@@ -3494,7 +3566,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 const int             net = link.nets[0];
                 std::vector<VECTOR2I> stops;
 
-                // A link that goes elsewhere from there goes on from the via too, unless the pin is nearer to its other end, as
+                // A link that goes elsewhere from there goes on from the via too, unless it ends before the via or away from it, as
                 // for a capacitor at the pin
                 auto startOf = [&]( int aEnd )
                 {
@@ -3505,8 +3577,10 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                     if( via == entered.end() )
                         return pin;
 
-                    const bool nearer = ( via->second - other ).SquaredEuclideanNorm() < ( pin - other ).SquaredEuclideanNorm();
-                    return nearer || aFound.entries[i][aEnd].PointCount() ? via->second : pin;
+                    const VECTOR2D off( via->second - pin );
+                    const VECTOR2D way( other - pin );
+                    const bool     beyond = way.SquaredEuclideanNorm() > off.SquaredEuclideanNorm() && way.Dot( off ) > 0;
+                    return beyond || aFound.entries[i][aEnd].PointCount() ? via->second : pin;
                 };
 
                 stops.push_back( startOf( 0 ) );
@@ -3614,6 +3688,21 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             }
         }
 
+        // A ball with others between it and the edge of its part has no way straight out
+        auto inside = [&]( PAD* aPad )
+        {
+            const auto ball = balls.find( aPad );
+            return ball != balls.end() && ball->second > 1;
+        };
+
+        // Straight out from a pin as far as aFar past its edge, on its layer
+        auto wayOut = []( PAD* aPad, double aFar )
+        {
+            const VECTOR2I size = aPad->GetSize( aPad->GetPrincipalLayer() );
+            const VECTOR2D ahead = PinOutward( *aPad ) * ( std::max( size.x, size.y ) / 2 + aFar );
+            return NET_ROUTER::RESERVED{ SEG( aPad->GetPosition(), aPad->GetPosition() + KiROUND( ahead ) ), aPad->GetPrincipalLayer(), 0 };
+        };
+
         // The ways out of the signal pins of the parts, on their layers
         auto signalWays = [&]()
         {
@@ -3624,14 +3713,12 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 const int code = pad->GetNetCode();
 
                 if( pad->GetParentFootprint()->Pads().size() <= TWO_PADS || pad->HasHole() || poured.count( code ) || chipSupplies.count( code )
-                    || edgesOf( code ).empty() )
+                    || edgesOf( code ).empty() || inside( pad ) )
                 {
                     continue;
                 }
 
-                const VECTOR2I size = pad->GetSize( pad->GetPrincipalLayer() );
-                const VECTOR2D ahead = PinOutward( *pad ) * ( std::max( size.x, size.y ) / 2 + PINS_AHEAD );
-                ways.push_back( { SEG( pad->GetPosition(), pad->GetPosition() + KiROUND( ahead ) ), pad->GetPrincipalLayer(), 0 } );
+                ways.push_back( wayOut( pad, PINS_AHEAD ) );
             }
 
             return ways;
@@ -3808,6 +3895,27 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             std::vector<NET_ROUTER::RESERVED> others = signalWays();
             std::ranges::move( shortLinks(), std::back_inserter( others ) );
 
+            // A plane pin beside it needs the room in front of it for a via of its own
+            std::vector<PAD*> planePins;
+
+            for( PAD* pad : b.GetPads() )
+            {
+                const VECTOR2I size = pad->GetSize( pad->GetPrincipalLayer() );
+
+                // One wide enough takes its vias itself
+                if( pad->GetParentFootprint()->Pads().size() > TWO_PADS && needsVia( pad ) && std::min( size.x, size.y ) < 2 * viaSize && !inside( pad ) )
+                    planePins.push_back( pad );
+            }
+
+            auto shutsIn = [&]( const PCB_TRACK& aTrack )
+            {
+                const SEG way( aTrack.GetStart(), aTrack.GetEnd() );
+                auto      crosses = [&]( const NET_ROUTER::RESERVED& aOther ) { return aTrack.IsOnLayer( aOther.layer ) && aOther.line.Intersects( way ); };
+
+                return std::ranges::any_of( others, crosses )
+                       || std::ranges::any_of( planePins, [&]( PAD* p ) { return p->GetNetCode() != aTrack.GetNetCode() && crosses( wayOut( p, viaSize + clearance ) ); } );
+            };
+
             std::set<PAD*> taken;
 
             auto join = [&]( PAD* pin, PAD* cap )
@@ -3822,10 +3930,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 for( const auto& item : route.built.items )
                 {
                     const PCB_TRACK* track = static_cast<const PCB_TRACK*>( item.get() );
-                    const SEG        way( track->GetStart(), track->GetEnd() );
 
-                    flat &= track->Type() != PCB_VIA_T
-                            && std::ranges::none_of( others, [&]( const auto& o ) { return track->IsOnLayer( o.layer ) && o.line.Intersects( way ); } );
+                    flat &= track->Type() != PCB_VIA_T && !shutsIn( *track );
                     length += track->GetLength();
                 }
 
@@ -3862,17 +3968,71 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             }
         }
 
+        // The balls of a grid share out the places for vias between them before anything else takes one.  Those of the
+        // planes have theirs for good, a signal's is laid when the plan leads it to another layer
+        auto shareBallVias = [&]()
+        {
+            for( const FOOTPRINT* part : b.Footprints() )
+            {
+                std::vector<PAD*> asking;
+
+                for( PAD* pad : part->Pads() )
+                {
+                    if( balls.count( pad ) && ( planePad( pad ) ? needsVia( pad ) : !edgesOf( pad->GetNetCode() ).empty() ) )
+                        asking.push_back( pad );
+                }
+
+                std::ranges::stable_sort( asking, std::greater(), [&]( PAD* p ) { return std::pair( !planePad( p ), balls.at( p ) ); } );
+
+                const std::vector<PIN_EXIT> exits = PlanBallVias( *part, asking, fitsAlone );
+
+                if( !asking.empty() && exits.empty() )
+                    noBallVias.insert( part->GetReference().ToStdString() );
+
+                for( const PIN_EXIT& exit : exits )
+                {
+                    if( !planePad( exit.pad ) )
+                    {
+                        ballVias.emplace( exit.pad, exit );
+                        continue;
+                    }
+
+                    std::vector<BOARD_ITEM*> items;
+                    addExit( exit, items );
+                    addVia( exit.way.back(), exit.pad->GetNet() );
+                    sharing.insert( exit.pad );
+                }
+            }
+
+            for( size_t i = 0; i < pinLinks.size(); ++i )
+            {
+                for( int end : { 0, 1 } )
+                {
+                    if( const auto exit = ballVias.find( chipPins[i][end] ); exit != ballVias.end() && balls.at( exit->first ) > BALL_ROWS_OUT )
+                        wishes.emplace( LINK_END( i, end ), exit->second.way.back() );
+                }
+            }
+        };
+
         if( place )
         {
             b.GetConnectivity()->RecalculateRatsnest();
+            shareBallVias();
             joinSupplies();
             b.GetConnectivity()->RecalculateRatsnest();
             joinCaps();
         }
 
+        // Among balls the vias have their places before the plan, and a full one takes long: drafts find out which links use them
+        const bool balled = !balls.empty();
+        bool       draft = balled;
+        bool       last = balled; // of a board without balls: the rounds before only settle where links leave their pins
+
         for( int round = 0; round < PIN_ROW_ROUNDS || shut; ++round )
         {
             shut = false;
+            draft &= round + 1 < PIN_ROW_ROUNDS;
+            last |= round + 1 >= PIN_ROW_ROUNDS;
 
             for( BOARD_ITEM* item : rowItems )
                 scratch.Take( item );
@@ -3890,7 +4050,10 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             {
                 if( PAD* pad = chipPins[end.first][end.second]; asked.insert( pad ).second )
                 {
-                    pins.push_back( { pad, wish, {}, roadAt( *pad ) } );
+                    if( !balls.count( pad ) )
+                        pins.push_back( { pad, wish, {}, roadAt( *pad ) } );
+                    else if( const auto exit = ballVias.find( pad ); exit != ballVias.end() && layRow( { exit->second } ) )
+                        starts[pad] = exit->second.way.back();
                 }
             }
 
@@ -3900,7 +4063,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             {
                 for( PAD* pad : ends )
                 {
-                    if( pad && !asked.count( pad ) )
+                    if( pad && !asked.count( pad ) && !balls.count( pad ) )
                         passing.insert( pad );
                 }
             }
@@ -3926,6 +4089,8 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             }
 
             LANES_GIVEN found;
+            found.draft = draft;
+            found.last = last;
 
             for( const BUNDLE& link : pinLinks )
             {
@@ -3934,7 +4099,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 found.pads.push_back( { ends[0], ends[1] } );
             }
 
-            meshed = std::make_unique<TOPO_MESH>( b, turns );
+            meshed = std::make_unique<TOPO_MESH>( b, turns, TOPO_MESH::SAMPLE, window );
             plans = RouteSketch( *meshed, bundles, clearance, viaSize, PlaneLayers( b ), pinRows, laned, &found );
 
             bool               changed = false;
@@ -3950,7 +4115,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 {
                     PAD* pad = chipPins[i][end];
 
-                    if( !plan.found && starts.count( pad ) && wishes.emplace( LINK_END( i, end ), starts[pad] ).second )
+                    if( !draft && !plan.found && starts.count( pad ) && wishes.emplace( LINK_END( i, end ), starts[pad] ).second )
                     {
                         sealed.insert( { i, end } );
                         changed = shut = true;
@@ -4057,9 +4222,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
                 for( const std::array<PAD*, 2>& ends : chipPins )
                 {
-                    for( const PAD* pad : ends )
+                    for( PAD* pad : ends )
                     {
-                        if( !pad )
+                        if( !pad || inside( pad ) )
                             continue;
 
                         const VECTOR2I size = pad->GetSize( pad->GetPrincipalLayer() );
@@ -4183,14 +4348,21 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 changed = true;
             }
 
-            if( place && junctions.empty() && ( round == JUNCTION_ROUND || !changed ) && !found.junctions.empty() )
+            if( place && draft == balled && junctions.empty() && ( round == JUNCTION_ROUND || !changed ) && !found.junctions.empty() )
             {
                 cutAtJunctions( found );
                 changed = !junctions.empty();
             }
 
-            if( !changed )
-                break;
+            if( !draft && ( !changed || ( balled && !shut ) ) )
+            {
+                if( last )
+                    break;
+
+                last = true;
+            }
+
+            draft &= changed;
         }
 
         const TOPO_MESH& mesh = *meshed;
@@ -5054,6 +5226,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
     float viaScale = 1; ///< what a via costs, against the usual: raised while improving
     bool  wideSearch = false; ///< a hopping path is searched again over the whole board
+    BOX2I searched;           ///< all that the searches of routeNet looked at, until cleared
     bool  stretches = false;  ///< of a net in the way only the stretch in the way is taken up, not all of it
     bool  mayLeave = false;   ///< a net that finds no way on its road is routed anywhere
 
@@ -5160,6 +5333,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
             }
 
             NET_ROUTE route = router->Route( *from, aFromPos, *to, aToPos, aRipUp ? &congestion : nullptr );
+            searched.Merge( router->Searched() );
 
             if( aStrip && route.strip && route.failure.empty() )
             {
@@ -5195,7 +5369,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                     continue;
 
                 victimNets.insert( item->GetNetCode() );
-                movable &= item->Type() != PCB_ARC_T && scratch.Created( item );
+                movable &= item->Type() != PCB_ARC_T && scratch.Created( item ) && !pushable.count( id ); // a slid plane via could end on its pin
 
                 if( std::find( victims.begin(), victims.end(), item ) == victims.end() )
                     victims.push_back( item );
@@ -5358,7 +5532,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
             for( auto [pin, cap] : links )
             {
-                b.BuildConnectivity();
+                b.GetConnectivity()->RecalculateRatsnest();
                 std::vector<BOARD_CONNECTED_ITEM*> joined = b.GetConnectivity()->GetConnectedItems( pin, EXCLUDE_ZONES );
 
                 if( std::find( joined.begin(), joined.end(), cap ) != joined.end()
@@ -5388,7 +5562,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         for( size_t guard = 0; guard < 8 * edges.size() + 8; ++guard )
         {
-            b.BuildConnectivity();
+            b.GetConnectivity()->RecalculateRatsnest();
             EDGE_KEY next{};
             int64_t  shortest = std::numeric_limits<int64_t>::max();
 
@@ -5431,7 +5605,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                 if( capOf.empty() )
                     return;
 
-                b.BuildConnectivity();
+                b.GetConnectivity()->RecalculateRatsnest();
                 std::vector<BOARD_CONNECTED_ITEM*> joined = b.GetConnectivity()->GetConnectedItems( aEnd, EXCLUDE_ZONES );
                 joined.push_back( aEnd );
                 int64_t best = std::numeric_limits<int64_t>::max();
@@ -5480,7 +5654,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         for( auto [a, z] : tries )
         {
-            b.BuildConnectivity();
+            b.GetConnectivity()->RecalculateRatsnest();
             std::vector<BOARD_CONNECTED_ITEM*> joined = b.GetConnectivity()->GetConnectedItems( a, EXCLUDE_ZONES );
 
             if( std::find( joined.begin(), joined.end(), z ) != joined.end() )
@@ -5736,57 +5910,294 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         nets = bestNets;
     }
 
-    // Improvement: reroute each net against the rest, keep it only when its cost drops. A via
-    // is priced high in the search, so that a way without one is found; the cost says whether it is worth it
-    viaScale = IMPROVE_VIA_SCALE;
-    mayLeave = false;
+    // The nets of the roads run as buses there, each lane beside the next.  Where one leaves for its pins it is a net like
+    // any other: only what lies on its road, or has no room for a lane between it and the lane beside it, is the bus
+    const int               lanePitch = LanePitch( usual.GetTrackWidth(), usual.GetClearance(), usual.GetViaDiameter() );
+    std::vector<PCB_TRACK*> ofRoads;
 
-    for( bool gain = true; gain && elapsed() < deadline; )
+    for( PCB_TRACK* t : b.Tracks() )
     {
-        gain = false;
+        if( held.count( t->m_Uuid ) && std::ranges::any_of( roads, [&]( const GIVEN_ROAD& r ) { return std::ranges::count( r.nets, t->GetNetCode() ) > 0; } ) )
+            ofRoads.push_back( t );
+    }
 
-        for( NETINFO_ITEM* net : nets )
+    auto ofBus = [&]( PCB_TRACK* aTrack )
+    {
+        const int net = aTrack->GetNetCode();
+        const SEG way( aTrack->GetStart(), aTrack->GetEnd() );
+
+        for( const GIVEN_ROAD& road : roads )
         {
-            if( elapsed() >= deadline )
-                break;
+            const double reach = road.Reach( usual.GetTrackWidth(), usual.GetClearance() );
 
-            int                     code = net->GetNetCode();
-            std::vector<PCB_TRACK*> old = tracksOf( code, true );
+            for( const GIVEN_ROAD::LEG& leg : road.legs )
+            {
+                if( std::ranges::count( road.nets, net ) && aTrack->IsOnLayer( leg.layer ) && leg.line.Distance( way.A ) <= reach
+                    && leg.line.Distance( way.B ) <= reach )
+                {
+                    return true;
+                }
+            }
+        }
 
-            if( old.empty() || ( mode == "complete" && !scratch.Created( old.front() ) ) )
+        return aTrack->Type() != PCB_VIA_T
+               && std::ranges::any_of( ofRoads,
+                                       [&]( PCB_TRACK* aOther )
+                                       {
+                                           const SEG beside( aOther->GetStart(), aOther->GetEnd() );
+                                           return aOther->Type() != PCB_VIA_T && aOther->GetNetCode() != net && aOther->GetLayer() == aTrack->GetLayer()
+                                                  && way.ApproxParallel( beside ) && beside.Distance( way.Center() ) < 2 * lanePitch;
+                                       } );
+    };
+
+    // The plan led the end of a lane straight off its pins before its via.  That is worth more than a shorter way, so it is
+    // given up only where less is open or a via goes
+    std::set<int> laneNets;
+
+    for( PCB_TRACK* t : ofRoads )
+        laneNets.insert( t->GetNetCode() );
+
+    auto worthIt = [&]( const COST& aNow, const COST& aBefore, bool aLane )
+    {
+        return cheaper( aNow, aBefore )
+               && ( !aLane || std::get<0>( aNow ) < std::get<0>( aBefore ) || std::get<1>( aNow ) < std::get<1>( aBefore ) );
+    };
+
+    // Nothing more has to find room, so only the buses need their planned lanes held: a planned link of a net on its
+    // own is improved like any other, and so are a supply link laid before the plan and the end of a lane at its pins
+    const std::set<KIID> plannedCopper = held;
+    NET_SET              freed;
+
+    for( PCB_TRACK* t : b.Tracks() )
+    {
+        if( held.count( t->m_Uuid ) && ofBus( t ) )
+            continue;
+
+        held.erase( t->m_Uuid );
+
+        if( scratch.Created( t ) && !poured.count( t->GetNetCode() ) )
+            freed.insert( t->GetNet() );
+    }
+
+    for( NETINFO_ITEM* net : freed )
+    {
+        if( std::ranges::find( nets, net ) == nets.end() )
+        {
+            nets.push_back( net );
+            want( net );
+        }
+    }
+
+    // aPad joined to a via of its net within aReach, the nearest first, or else to a new one there that it can be routed to
+    auto joinVia = [&]( PAD* aPad, int aReach, bool aSpoke )
+    {
+        std::shared_ptr<SHAPE>  shape = aPad->GetEffectiveShape( aPad->GetPrincipalLayer() );
+        std::vector<PCB_TRACK*> near;
+
+        for( PCB_TRACK* t : b.Tracks() )
+        {
+            if( t->Type() == PCB_VIA_T && t->GetNetCode() == aPad->GetNetCode() && shape->Collide( t->GetPosition(), aReach ) )
+                near.push_back( t );
+        }
+
+        std::sort( near.begin(), near.end(),
+                   [&]( PCB_TRACK* a, PCB_TRACK* c )
+                   {
+                       return ( a->GetPosition() - aPad->GetPosition() ).EuclideanNorm()
+                              < ( c->GetPosition() - aPad->GetPosition() ).EuclideanNorm();
+                   } );
+
+        NET_ROUTER router( b, *aPad->GetNet(), arcs, {}, planeLayers );
+
+        auto join = [&]( PCB_TRACK& aVia )
+        {
+            NET_ROUTE route = router.Route( *aPad, aPad->GetPosition(), aVia, aVia.GetPosition() );
+
+            // A spoke that changes layer is no spoke
+            if( route.built.items.empty()
+                || ( aSpoke && std::any_of( route.built.items.begin(), route.built.items.end(),
+                                            []( const auto& item ) { return item->Type() == PCB_VIA_T; } ) ) )
+            {
+                return false;
+            }
+
+            for( auto& item : route.built.items )
+                scratch.Add( std::move( item ) );
+
+            return true;
+        };
+
+        for( size_t i = 0; i < std::min<size_t>( near.size(), 3 ); ++i )
+        {
+            if( join( *near[i] ) )
+            {
+                stitched++;
+                return true;
+            }
+        }
+
+        // No via of its own in reach: a new one on a stub, else one farther off, routed to
+        return ( aSpoke && stitch( aPad, 0, true, std::nullopt ) ) || stitch( aPad, 0, false, std::nullopt, aReach, join );
+    };
+
+    // A plane via has many places and a short link often one, so a link with no way through takes the plane vias in its
+    // way up. Kept when less is open and each pad that had a via has one again, at the next free spot
+    auto pushPlaneVias = [&]()
+    {
+        const std::set<PAD*> shared = std::exchange( sharing, {} ); // asked of the copper here
+
+        for( NETINFO_ITEM* net : std::vector( nets ) )
+        {
+            if( failures[net->GetNetCode()].empty() )
                 continue;
 
-            COST before = costOf( code );
+            const std::vector<PAD*> pads = b.GetPads();
+            std::vector<PAD*>       served;
 
-            for( PCB_TRACK* t : old )
-                scratch.Take( t );
+            std::ranges::copy_if( pads, std::back_inserter( served ), [&]( PAD* p ) { return poured.count( p->GetNetCode() ) && joined( p ); } );
 
-            NET_SET none;
-            std::map<std::string, std::string> had = failures[code];
-            routeNet( net, false, none );
-
-            if( cheaper( costOf( code ), before ) )
+            for( PCB_TRACK* t : b.Tracks() )
             {
-                gain = true;
+                // Those in a chip's heat pad cool it
+                if( poured.count( t->GetNetCode() ) && scratch.Created( t )
+                    && ( t->Type() != PCB_VIA_T
+                         || std::ranges::none_of( pads, [&]( PAD* p ) { return p->GetNetCode() == t->GetNetCode() && p->HitTest( t->GetPosition() ); } ) ) )
+                {
+                    pushable.insert( t->m_Uuid );
+                }
+            }
+
+            const SNAPSHOT before = snapshot( true );
+            const COST     cost = boardCost();
+            const auto     had = failures;
+            const int      count = stitched;
+            NET_SET        ripped;
+
+            stretches = true;
+            routeNet( net, true, ripped );
+            stretches = false;
+            pushable.clear();
+            firm.clear();
+
+            std::vector<NETINFO_ITEM*> again( ripped.begin(), ripped.end() );
+            std::ranges::sort( again, {}, &NETINFO_ITEM::GetNetCode );
+
+            for( NETINFO_ITEM* other : again )
+            {
+                NET_SET none;
+
+                if( !poured.count( other->GetNetCode() ) )
+                    routeNet( other, false, none );
+            }
+
+            b.GetConnectivity()->RecalculateRatsnest();
+
+            if( std::get<0>( boardCost() ) < std::get<0>( cost )
+                && std::ranges::all_of( served,
+                                        [&]( PAD* p )
+                                        {
+                                            return joined( p ) || stitch( p, 0, true, std::nullopt )
+                                                   || joinVia( p, STITCH_REACH, false );
+                                        } ) )
+            {
+                b.GetConnectivity()->RecalculateRatsnest();
                 continue;
             }
 
-            for( PCB_TRACK* t : tracksOf( code, true ) )
-                scratch.Take( t );
-
-            for( PCB_TRACK* t : old )
-                scratch.Put( t );
-
-            failures[code] = had;
-            b.GetConnectivity()->RecalculateRatsnest();
+            restore( before, true );
+            failures = had;
+            stitched = count;
         }
 
-        // The plain sweeps are spent: hopping nets look over the whole board for a way round
-        if( !gain && !wideSearch )
-            gain = wideSearch = true;
-    }
+        sharing = shared;
+    };
 
-    wideSearch = false;
+    pushPlaneVias();
+
+    // The other copper in reach of the area, and all of the net itself
+    const int reach = b.GetDesignSettings().GetBiggestClearanceValue();
+    auto      copperIn = [&]( const BOX2I& aArea, int aNet )
+    {
+        const BOX2I near = BOX2I( aArea ).Inflate( reach );
+        size_t      sum = 0;
+
+        for( PCB_TRACK* t : b.Tracks() )
+        {
+            if( t->GetNetCode() == aNet || t->GetBoundingBox().Intersects( near ) )
+                sum += hash_val( t->m_Uuid.Hash(), t->GetStart().x, t->GetStart().y, t->GetEnd().x, t->GetEnd().y );
+        }
+
+        return sum;
+    };
+
+    // Improvement: reroute each net against the rest, keep it only when its cost drops. A via
+    // is priced high in the search, so that a way without one is found; the cost says whether it is worth it
+    auto improve = [&]( double aEnd )
+    {
+        // Per net and kind of search, the area its last try without gain looked at and the copper there: while that is
+        // the same, so is the outcome
+        std::map<std::pair<int, bool>, std::pair<BOX2I, size_t>> idle;
+
+        viaScale = IMPROVE_VIA_SCALE;
+        mayLeave = false;
+
+        for( bool gain = true; gain && elapsed() < aEnd; )
+        {
+            gain = false;
+
+            for( NETINFO_ITEM* net : nets )
+            {
+                if( elapsed() >= aEnd )
+                    break;
+
+                int                     code = net->GetNetCode();
+                std::vector<PCB_TRACK*> old = tracksOf( code, true );
+
+                if( old.empty() || ( mode == "complete" && !scratch.Created( old.front() ) ) )
+                    continue;
+
+                const auto last = idle.find( { code, wideSearch } );
+                const bool same = last != idle.end() && copperIn( last->second.first, code ) == last->second.second;
+
+                if( same )
+                    continue;
+
+                COST before = costOf( code );
+
+                for( PCB_TRACK* t : old )
+                    scratch.Take( t );
+
+                NET_SET none;
+                std::map<std::string, std::string> had = failures[code];
+                searched = {};
+                routeNet( net, false, none );
+
+                if( worthIt( costOf( code ), before, laneNets.count( code ) > 0 ) )
+                {
+                    gain = true;
+                    continue;
+                }
+
+                for( PCB_TRACK* t : tracksOf( code, true ) )
+                    scratch.Take( t );
+
+                for( PCB_TRACK* t : old )
+                    scratch.Put( t );
+
+                failures[code] = had;
+                b.GetConnectivity()->RecalculateRatsnest();
+                idle[{ code, wideSearch }] = { searched, copperIn( searched, code ) };
+            }
+
+            // The plain sweeps are spent: hopping nets look over the whole board for a way round
+            if( !gain && !wideSearch )
+                gain = wideSearch = true;
+        }
+
+        wideSearch = false;
+    };
+
+    improve( deadline );
 
     // A net that hops layers may push through other nets' copper to stop hopping; they route
     // again, and the whole is kept only when the board costs less and nothing opened
@@ -5844,7 +6255,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                                                   || std::find( nets.begin(), nets.end(), other ) == nets.end();
                                        } );
 
-            if( !unseen && cheaper( after, before ) )
+            if( !unseen && worthIt( after, before, laneNets.count( code ) > 0 ) )
             {
                 gain = true;
                 continue;
@@ -5865,23 +6276,188 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
     auto taken = [&]( PCB_TRACK* t ) { return mode != "complete" || scratch.Created( t ); };
 
-    // Takes up the nets of aBeside, runs aFirst for net aOwn and routes them again; everything is put
+    // The nets about an IC were joined one by one, each round those before it.  The pieces that begin and end there are
+    // taken up together, supplies and signals alike, and routed again with any giving way to any other.  The buses, and
+    // what leaves the place, stay.  Kept only where it is less copper and no more is open
+    const double groupEnd = deadline + timeCap * ( IMPROVE_SHARE + GROUP_SHARE );
+    auto         regroup = [&]( FOOTPRINT* aPart )
+    {
+        BOX2I                near = aPart->GetBoundingBox( false );
+        std::set<PCB_TRACK*> up;
+        NET_SET              group;
+        const std::set<KIID> planned = held;
+
+        near.Inflate( CAP_REACH );
+
+        for( PCB_TRACK* t : tracksOf( -1, true ) )
+        {
+            if( up.count( t ) || !( near.Contains( t->GetStart() ) || near.Contains( t->GetEnd() ) ) )
+            {
+                continue;
+            }
+
+            const CHAIN chain = chainOf( t );
+
+            if( near.Contains( chain.points.front() ) && near.Contains( chain.points.back() )
+                && std::ranges::all_of( chain.items, [&]( PCB_TRACK* i ) { return rippable( i ) && taken( i ); } ) )
+            {
+                up.insert( chain.items.begin(), chain.items.end() );
+                group.insert( t->GetNet() );
+            }
+        }
+
+        if( group.size() < 2 )
+            return;
+
+        auto costOfGroup = [&]()
+        {
+            COST total{ 0, 0, 0.0, 0 };
+
+            for( NETINFO_ITEM* net : group )
+            {
+                const COST c = costOf( net->GetNetCode() );
+                std::get<0>( total ) += std::get<0>( c );
+                std::get<1>( total ) += std::get<1>( c );
+                std::get<2>( total ) += std::get<2>( c );
+                std::get<3>( total ) += std::get<3>( c );
+            }
+
+            return total;
+        };
+
+        const bool     withLanes = std::ranges::any_of( group, [&]( NETINFO_ITEM* n ) { return laneNets.count( n->GetNetCode() ) > 0; } );
+        const COST     before = costOfGroup();
+        const SNAPSHOT was = snapshot( true );
+        const auto     had = failures;
+        auto           lanesWere = std::exchange( plannedLanes, {} ); // they led round what is taken up here
+        CONGESTION     jams = std::exchange( congestion, {} );
+        SNAPSHOT       shortest = was;
+        COST           least = before;
+
+        for( PCB_TRACK* t : b.Tracks() )
+        {
+            if( up.count( t ) )
+                held.erase( t->m_Uuid );
+            else
+                held.insert( t->m_Uuid );
+        }
+
+        for( const auto& [t, from, to] : was )
+        {
+            if( up.count( t ) )
+                scratch.Take( t );
+        }
+
+        b.GetConnectivity()->RecalculateRatsnest();
+
+        const SNAPSHOT             bare = snapshot( true );
+        std::vector<NETINFO_ITEM*> turn( group.begin(), group.end() );
+        std::map<int, double>      apart; ///< of each net, the straight length of what is to be joined
+
+        for( NETINFO_ITEM* net : turn )
+        {
+            for( const CN_EDGE& e : edgesOf( net->GetNetCode() ) )
+                apart[net->GetNetCode()] += ( e.GetTargetPos() - e.GetSourcePos() ).EuclideanNorm();
+        }
+
+        std::ranges::stable_sort( turn, {}, [&]( NETINFO_ITEM* n ) { return apart[n->GetNetCode()]; } );
+        viaScale = PLAN_VIA_SCALE;
+        std::set<std::pair<bool, std::vector<NETINFO_ITEM*>>> been;
+
+        for( int go = 0, idle = 0; go < 2 * GROUP_TRIES && idle < GROUP_IDLE && elapsed() < groupEnd; ++go )
+        {
+            // Whole nets give way first, which untangles most; in a crowd that never closes, only the stretch in the way
+            stretches = go >= GROUP_TRIES;
+
+            // An order met before ends as it did then
+            if( !been.emplace( stretches, turn ).second )
+                continue;
+
+            firm.clear();
+            NET_SET waiting;
+
+            for( NETINFO_ITEM* net : turn )
+            {
+                routeNet( net, true, waiting );
+
+                if( !failures[net->GetNetCode()].empty() )
+                    waiting.insert( net );
+            }
+
+            for( int round = 0; round < GROUP_ROUNDS && !waiting.empty() && elapsed() < groupEnd; ++round )
+            {
+                // Copper others gave way to stands for one round only, and one it walled in tries again
+                firm.clear();
+
+                for( NETINFO_ITEM* net : std::exchange( waiting, {} ) )
+                {
+                    routeNet( net, round + 1 < GROUP_ROUNDS, waiting );
+
+                    if( !failures[net->GetNetCode()].empty() )
+                        waiting.insert( net );
+                }
+            }
+
+            const COST cost = costOfGroup();
+
+            ++idle;
+
+            if( cheaper( cost, least ) && worthIt( cost, before, withLanes ) )
+            {
+                shortest = snapshot( true );
+                idle = 0;
+                least = cost;
+            }
+
+            // The one led farthest round this time has first pick the next
+            std::map<int, double> extra;
+
+            for( NETINFO_ITEM* net : turn )
+            {
+                const auto [open, vias, length, count] = costOf( net->GetNetCode() );
+                extra[net->GetNetCode()] = open ? std::numeric_limits<double>::max() : vias * VIA_LENGTH + length - apart[net->GetNetCode()];
+            }
+
+            std::ranges::stable_sort( turn, std::greater{}, [&]( NETINFO_ITEM* n ) { return extra[n->GetNetCode()]; } );
+
+            restore( bare, true );
+        }
+
+        viaScale = 1;
+        stretches = false;
+        firm.clear();
+        restore( shortest, true );
+        held = planned;
+        plannedLanes = std::move( lanesWere );
+        congestion = std::move( jams );
+
+        if( !cheaper( least, before ) )
+            failures = had;
+    };
+
+    for( FOOTPRINT* part : b.Footprints() )
+    {
+        if( part->Pads().size() > IC_PADS && elapsed() < groupEnd )
+            regroup( part );
+    }
+
+    // What the group step moved may have opened a way with fewer vias to a net that had none before
+    improve( elapsed() + timeCap * IMPROVE_SHARE );
+    viaScale = 1;
+    mayLeave = true;
+    held.insert( plannedCopper.begin(), plannedCopper.end() );
+
+    // Takes up aTracks, of the nets of aBeside, runs aFirst for net aOwn and routes the nets again; everything is put
     // back unless aFirst succeeds and aKeep likes the result
-    auto elbowRoom = [&]( const std::map<int, NETINFO_ITEM*>& aBeside, int aOwn,
+    auto elbowRoom = [&]( const std::map<int, NETINFO_ITEM*>& aBeside, const std::vector<PCB_TRACK*>& aTracks, int aOwn,
                           const std::function<bool()>& aFirst, const std::function<bool()>& aKeep )
     {
         SNAPSHOT                before = snapshot();
         auto                    had = failures;
         std::vector<PCB_TRACK*> own = tracksOf( aOwn, false );
 
-        for( const auto& [code, net] : aBeside )
-        {
-            for( PCB_TRACK* t : tracksOf( code, true ) )
-            {
-                if( taken( t ) )
-                    scratch.Take( t );
-            }
-        }
+        for( PCB_TRACK* t : aTracks )
+            scratch.Take( t );
 
         bool ok = aFirst();
 
@@ -6133,9 +6709,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
                                                   [&]( ZONE* z ) { return z->GetNetCode() == pad->GetNetCode(); } );
             ISLAND island = zoned ? islandOf( pad ) : std::nullopt;
 
-            // A bare via where the pour joins it to the pad well. A pad short of thermal spokes needs a
-            // track to a via, which DRC counts as a spoke: to the nearest one, else on a new stub
-            bool starved = island && spokes( pad ) < MIN_SPOKES;
+            // A bare via where the pour joins it to the pad. A pad the pour has no thermal spoke to needs a
+            // track to a via: to the nearest one, else on a new stub.  Too few spokes are made up for at the end
+            bool starved = island && !spokes( pad );
 
             if( starved ? joined( pad ) : ( covered( pad, zoned, island ) || ( island && stitch( pad, 0, false, island ) ) ) )
                 continue;
@@ -6180,13 +6756,22 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
     auto makeRoom = [&]( PAD* aPad, const SHAPE& aShape )
     {
         std::map<int, NETINFO_ITEM*> beside; // by net code, so the same board routes the same way each run
+        std::vector<PCB_TRACK*>      inWay;  // of each only up to the next pad or junction: the rest of it lies well
 
         for( PCB_TRACK* t : tracksOf( -1, true ) )
         {
-            if( taken( t ) && t->IsOnLayer( aPad->GetPrincipalLayer() )
-                && aShape.Collide( SEG( t->GetStart(), t->GetEnd() ), TIGHT_REACH ) )
+            if( !taken( t ) || !t->IsOnLayer( aPad->GetPrincipalLayer() )
+                || !aShape.Collide( SEG( t->GetStart(), t->GetEnd() ), TIGHT_REACH ) )
             {
-                beside[t->GetNetCode()] = t->GetNet();
+                continue;
+            }
+
+            beside[t->GetNetCode()] = t->GetNet();
+
+            for( PCB_TRACK* s : stretchOf( t ) )
+            {
+                if( taken( s ) && std::find( inWay.begin(), inWay.end(), s ) == inWay.end() )
+                    inWay.push_back( s );
             }
         }
 
@@ -6196,7 +6781,7 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         auto had = failures;
         int  count = stitched;
         bool ok = elbowRoom(
-                beside, aPad->GetNetCode(), [&]() { return stitch( aPad, 0, true, std::nullopt ); },
+                beside, inWay, aPad->GetNetCode(), [&]() { return stitch( aPad, 0, true, std::nullopt ); },
                 [&]()
                 {
                     return std::all_of( beside.begin(), beside.end(),
@@ -6224,56 +6809,11 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
         done.push_back( pad );
 
-        bool                    spoke = spoked.count( pad );
-        int                     reach = !spoke ? STITCH_REACH : tight( pad ) ? TIGHT_REACH : LOOSE_REACH;
-        std::shared_ptr<SHAPE>  shape = pad->GetEffectiveShape( pad->GetPrincipalLayer() );
-        std::vector<PCB_TRACK*> near;
+        bool                   spoke = spoked.count( pad );
+        int                    reach = !spoke ? STITCH_REACH : tight( pad ) ? TIGHT_REACH : LOOSE_REACH;
+        std::shared_ptr<SHAPE> shape = pad->GetEffectiveShape( pad->GetPrincipalLayer() );
 
-        for( PCB_TRACK* t : b.Tracks() )
-        {
-            if( t->Type() == PCB_VIA_T && t->GetNetCode() == pad->GetNetCode() && shape->Collide( t->GetPosition(), reach ) )
-            {
-                near.push_back( t );
-            }
-        }
-
-        std::sort( near.begin(), near.end(),
-                   [&]( PCB_TRACK* a, PCB_TRACK* c )
-                   {
-                       return ( a->GetPosition() - pad->GetPosition() ).EuclideanNorm()
-                              < ( c->GetPosition() - pad->GetPosition() ).EuclideanNorm();
-                   } );
-
-        NET_ROUTER router( b, *pad->GetNet(), arcs, {}, planeLayers );
-        bool       routed = false;
-
-        auto join = [&]( PCB_TRACK& aVia )
-        {
-            NET_ROUTE route = router.Route( *pad, pad->GetPosition(), aVia, aVia.GetPosition() );
-
-            // A spoke that changes layer is no spoke
-            if( route.built.items.empty()
-                || ( spoke && std::any_of( route.built.items.begin(), route.built.items.end(),
-                                           []( const auto& item ) { return item->Type() == PCB_VIA_T; } ) ) )
-            {
-                return false;
-            }
-
-            for( auto& item : route.built.items )
-                scratch.Add( std::move( item ) );
-
-            return true;
-        };
-
-        for( size_t i = 0; i < std::min<size_t>( near.size(), 3 ) && !routed; ++i )
-        {
-            routed = join( *near[i] );
-            stitched += routed;
-        }
-
-        // No via of its own in reach: a new one on a stub, else one farther off, routed to
-        if( !routed && !( spoke && stitch( pad, 0, true, std::nullopt ) )
-            && !stitch( pad, 0, false, std::nullopt, reach, join ) && !makeRoom( pad, *shape ) )
+        if( !joinVia( pad, reach, spoke ) && !makeRoom( pad, *shape ) )
         {
             unreached.push_back( itemName( pad ) );
         }
@@ -6699,6 +7239,108 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
         }
     }
 
+    // Tracks laid since the plane vias were placed cut into the pours, which are filled round them now: a pad left with
+    // too few thermal spokes gets a short track into the pour for each one missing.  Counted as KiCad's DRC counts them,
+    // which leaves out a pad the pour does not reach at all
+    auto brace = [&]( PAD* aPad, const ZONE& aZone, PCB_LAYER_ID aLayer )
+    {
+        const std::shared_ptr<SHAPE_POLY_SET>& fill = aZone.GetFilledPolysList( aLayer );
+        const VECTOR2I                         from = aPad->GetPosition();
+        SHAPE_POLY_SET                         grown;
+        int                                    count = 0;
+        aPad->TransformShapeToPolygon( grown, aLayer, aZone.GetThermalReliefGap() / 2, ARC_LOW_DEF, ERROR_OUTSIDE );
+        const SHAPE_LINE_CHAIN& ring = grown.Outline( 0 );
+
+        for( int i = 0; i < fill->OutlineCount(); ++i )
+        {
+            std::vector<SHAPE_LINE_CHAIN::INTERSECTION> hits;
+            std::set<VECTOR2I>                          points;
+            fill->Outline( i ).Intersect( ring, hits, true );
+
+            for( const SHAPE_LINE_CHAIN::INTERSECTION& hit : hits )
+                points.insert( hit.p );
+
+            count += int( points.size() ) / 2;
+        }
+
+        if( !count )
+            return false;
+
+        for( PCB_TRACK* t : b.GetConnectivity()->GetConnectedTracks( aPad ) )
+        {
+            const bool out = ring.PointInside( t->GetStart() );
+            count += ( out || ring.PointInside( t->GetEnd() ) ) && fill->Collide( out ? t->GetEnd() : t->GetStart() );
+        }
+
+        const int had = count;
+
+        for( int d = 0; d < 8 && count < MIN_SPOKES; ++d )
+        {
+            for( int dist = STUB_STEP; dist <= STUB_MAX; dist += STUB_STEP )
+            {
+                VECTOR2I off( KiROUND( dist * std::cos( d * M_PI / 4 ) ), KiROUND( dist * std::sin( d * M_PI / 4 ) ) );
+                RotatePoint( off, aPad->GetOrientation() );
+
+                if( ring.PointInside( from + off ) || !fill->Collide( from + off ) )
+                    continue;
+
+                // Not where the pour has a spoke already
+                std::vector<SHAPE_LINE_CHAIN::INTERSECTION> edge;
+                ring.Intersect( SEG( from, from + off ), edge );
+
+                if( std::ranges::any_of( edge, [&]( const auto& hit ) { return fill->Collide( hit.p ); } ) )
+                    break;
+
+                // As wide as the pad's other stubs, or between close neighbours as narrow as the board allows
+                const int least = b.GetDesignSettings().m_TrackMinWidth;
+
+                for( int width : { std::max( least, StubWidth( *aPad ) ), least } )
+                {
+                    auto track = std::make_unique<PCB_TRACK>( &b );
+                    track->SetNet( aPad->GetNet() );
+                    track->SetLayer( aLayer );
+                    track->SetWidth( width );
+                    track->SetStart( from );
+                    track->SetEnd( from + off );
+
+                    std::vector<UNCHECKED> unchecked;
+                    std::vector<DRC_HIT>   bad = CheckItems( b, { track.get() }, unchecked );
+
+                    if( std::ranges::all_of( bad, []( const DRC_HIT& h ) { return h.kind.EndsWith( wxS( "_margin" ) ); } ) )
+                    {
+                        scratch.Add( std::move( track ) );
+                        ++count;
+                        break;
+                    }
+                }
+
+                break;
+            }
+        }
+
+        return count > had;
+    };
+
+    bool braced = false;
+
+    for( ZONE* zone : b.Zones() )
+    {
+        if( zone->GetIsRuleArea() || !zone->IsFilled() || zone->GetPadConnection() != ZONE_CONNECTION::THERMAL )
+            continue;
+
+        for( PCB_LAYER_ID layer : zone->GetLayerSet().CuStack() )
+        {
+            for( PAD* pad : b.GetPads() )
+            {
+                if( pad->GetNetCode() == zone->GetNetCode() && pad->FlashLayer( layer ) )
+                    braced |= brace( pad, *zone, layer );
+            }
+        }
+    }
+
+    if( braced )
+        refill();
+
     for( NETINFO_ITEM* net : counted )
     {
         int code = net->GetNetCode();
@@ -6759,6 +7401,9 @@ json RouteBoard( ROUTING_SESSION& aS, const json& aArgs )
 
     if( !pourNeeded.empty() )
         report["pour_needed"] = pourNeeded; // add_zone for these, then refill
+
+    if( !noBallVias.empty() )
+        report["no_via_between_balls"] = noBallVias; // no size the rules allow fits there: set a smaller via for these parts
 
     if( !replaned.empty() )
         report["rerouted_off_planes"] = replaned;

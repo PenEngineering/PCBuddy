@@ -591,7 +591,7 @@ void SquareRoads( std::vector<GIVEN_ROAD>& aRoads, BOARD& aBoard, int aWidth, in
     aBoard.GetBoardPolygonOutlines( outline, false );
 
     const int apart = aClearance + aWidth / 2;
-    const int toEdge = aBoard.GetDesignSettings().m_CopperEdgeClearance + aWidth / 2;
+    const int toEdge = EdgeClearance( aBoard ) + aWidth / 2;
 
     // The wide roads take their places first, the narrow ones go where those left room
     std::vector<size_t> order( aRoads.size() );

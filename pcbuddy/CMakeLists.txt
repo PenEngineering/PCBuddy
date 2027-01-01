@@ -98,6 +98,7 @@ add_library( pcbuddy_pcb STATIC
     pcb/power_sim.cpp
     pcb/topo/lanes.cpp
     pcb/topo/draw_plan.cpp
+    pcb/topo/ball_vias.cpp
     pcb/topo/pin_rows.cpp
     pcb/topo/roads.cpp
     pcb/topo/room_map.cpp

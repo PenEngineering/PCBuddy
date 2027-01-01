@@ -18,6 +18,7 @@
  */
 
 
+#include <boost/test/data/test_case.hpp>
 #include "tools_fixture.h"
 
 #include <pcbuddy/agent/tool_progress.h>
@@ -606,6 +607,43 @@ BOOST_AUTO_TEST_CASE( RouteBoardJoinsWhatTheTracksCutOffASmallPour )
 }
 
 
+BOOST_AUTO_TEST_CASE( ASearchKnowsWhereItNeedsAVia )
+{
+    // A track from edge to edge walls the pins off on their layer: the search goes under it at once, and does not look at
+    // the whole of that layer first
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  half = 10, side = 8;
+    const size_t  MOST_STEPS = 4000000; ///< drawing the grid takes 2.7 million, a look at all of the layer as much again
+    pad( wxS( "R1" ), a, -side, 0 );
+    pad( wxS( "R2" ), a, side, 0 );
+
+    PCB_TRACK* wall = new PCB_TRACK( m_board.get() );
+    wall->SetLayer( F_Cu );
+    wall->SetNet( newNet( wxS( "TEST_WALL" ) ) );
+    wall->SetWidth( mm( 0.5 ) );
+    wall->SetStart( VECTOR2I( 0, mm( -half ) ) );
+    wall->SetEnd( VECTOR2I( 0, mm( half ) ) );
+    m_board->Add( wall );
+
+    PCB_SHAPE* outline = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( mm( -half ), mm( -half ) ) );
+    outline->SetEnd( VECTOR2I( mm( half ), mm( half ) ) );
+    m_board->Add( outline );
+    m_board->BuildConnectivity();
+
+    const std::vector<PAD*> pads = m_board->GetPads();
+    NET_ROUTER              router( *m_board, *a, {} );
+    const size_t            before = SearchSteps();
+    const NET_ROUTE         route = router.Route( *pads[0], pads[0]->GetPosition(), *pads[1], pads[1]->GetPosition() );
+
+    BOOST_CHECK_LT( SearchSteps() - before, MOST_STEPS );
+    BOOST_CHECK_MESSAGE( route.failure.empty(), route.failure );
+    BOOST_CHECK_EQUAL( std::ranges::count_if( route.built.items, []( const auto& i ) { return i->Type() == PCB_VIA_T; } ), 2 );
+}
+
+
 BOOST_AUTO_TEST_CASE( ANetWithARoadIsRoutedAlongIt )
 {
     // The way straight across is free, the road goes round 20 mm to the side
@@ -781,6 +819,48 @@ BOOST_AUTO_TEST_CASE( RouteBoardMovesSignalsToGiveAPlanePadItsVia )
     BOOST_TEST_MESSAGE( report.dump() );
     BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
     BOOST_CHECK( !report.contains( "unreached_plane_pads" ) || report["unreached_plane_pads"].empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardMovesOnlyThePieceBesideAPlanePad )
+{
+    // As above, both signals laid already, and TEST_A goes on past R3 to R6: that piece is not in the way of the via
+    const double far = 20, beside = 0.6, on = 10;
+
+    blank();
+    NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* c = newNet( wxS( "TEST_B" ) );
+    pad( wxS( "R1" ), g, 0, 0 );
+    m_board->FindFootprintByReference( wxS( "R1" ) )->Pads().front()->SetSize( PADSTACK::ALL_LAYERS, { mm( 0.5 ), mm( 0.5 ) } );
+    m_board->GetDesignSettings().m_NetSettings->GetDefaultNetclass()->SetViaDiameter( mm( 0.9 ) );
+    pad( wxS( "R2" ), a, -far, beside );
+    pad( wxS( "R3" ), a, far, beside );
+    pad( wxS( "R6" ), a, far, on );
+    pad( wxS( "R4" ), c, -far, -beside );
+    pad( wxS( "R5" ), c, far, -beside );
+
+    draw( wxS( "TEST_A" ), { { mm( -far ), mm( beside ) }, { mm( far ), mm( beside ) } }, 0.25 );
+    draw( wxS( "TEST_B" ), { { mm( -far ), mm( -beside ) }, { mm( far ), mm( -beside ) } }, 0.25 );
+    draw( wxS( "TEST_A" ), { { mm( far ), mm( beside ) }, { mm( far ), mm( on ) } }, 0.25 );
+    const KIID past = m_board->Tracks().front()->m_Uuid; // the newest is the first
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { F_Cu, B_Cu } ) );
+    zone->SetNet( g );
+
+    for( auto [x, y] : { std::pair{ -24, -6 }, { 24, -6 }, { 24, 14 }, { -24, 14 } } )
+        zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    nlohmann::json report = call( "route_board", { { "mode", "improve" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+    BOOST_CHECK( !report.contains( "unreached_plane_pads" ) || report["unreached_plane_pads"].empty() );
+    BOOST_CHECK( std::ranges::any_of( m_board->Tracks(), [&]( PCB_TRACK* t ) { return t->m_Uuid == past; } ) );
 }
 
 
@@ -1229,6 +1309,256 @@ BOOST_AUTO_TEST_CASE( RouteBoardGivesAPlanePadOneVia )
     BOOST_CHECK_EQUAL( std::ranges::count_if( m_board->Tracks(),
                                               [&]( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T && t->GetNet() == g; } ),
                        1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardPutsNoPlaneViaOnAPin )
+{
+    // Two ground pins side by side in a row of a connector: the spot nearest to the one is on the other.  Both pads of
+    // the capacitor are wide enough for a via, with room beside them.  The pad under the IC is not, though one would lie within it
+    const double pitch = 0.5, capPad = 1.2, heatPad = 0.9, icX = -5, rowAt = 2.5;
+    const int    pins = 8, ground = 3;
+
+    blank();
+    NETINFO_ITEM*         g = net( wxS( "GND" ) );
+    std::vector<PART_PAD> row;
+
+    for( int k = 0; k < pins; ++k )
+    {
+        const bool grounded = k == ground || k == ground + 1;
+        NETINFO_ITEM* n = grounded ? g : newNet( wxString::Format( wxS( "TEST_%d" ), k ) );
+        row.push_back( { "", n, "passive", { mm( k * pitch ), 0 } } );
+    }
+
+    FOOTPRINT* conn = addPart( wxS( "J1" ), wxS( "connector" ), { 0, 0 }, row );
+    FOOTPRINT* cap = addPart( wxS( "C1" ), wxS( "100nF" ), { mm( 10 ), 0 },
+                              { { "1", newNet( wxS( "TEST_V" ) ), "passive", { 0, 0 } }, { "2", g, "passive", { mm( 2 ), 0 } } } );
+
+    for( PAD* p : conn->Pads() )
+        p->SetSize( PADSTACK::ALL_LAYERS, { mm( 0.25 ), mm( 1.1 ) } );
+
+    for( PAD* p : cap->Pads() )
+        p->SetSize( PADSTACK::ALL_LAYERS, { mm( capPad ), mm( capPad ) } );
+
+    std::vector<PART_PAD> ic{ { "", g, "passive", { 0, 0 } } };
+
+    for( int k = 0; k < pins; ++k )
+        ic.push_back( { wxString::Format( wxS( "%d" ), k + 1 ), nullptr, "passive", { mm( ( k / 2 - 1.5 ) * pitch ), mm( k % 2 ? rowAt : -rowAt ) } } );
+
+    FOOTPRINT* chip = addPart( wxS( "U1" ), wxS( "MCU" ), { mm( icX ), 0 }, ic );
+
+    for( PAD* p : chip->Pads() )
+        p->SetSize( PADSTACK::ALL_LAYERS, p->GetNet() == g ? VECTOR2I( mm( heatPad ), mm( heatPad ) ) : VECTOR2I( mm( 0.25 ), mm( 0.6 ) ) );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { In1_Cu } ) );
+    zone->SetNet( g );
+
+    for( auto [x, y] : { std::pair{ -10, -10 }, { 20, -10 }, { 20, 10 }, { -10, 10 } } )
+        zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 2 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+    int vias = 0;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T )
+            continue;
+
+        ++vias;
+
+        for( PAD* p : m_board->GetPads() )
+            BOOST_CHECK( !p->HitTest( t->GetPosition(), t->GetBoundingBox().GetWidth() / 2 ) );
+    }
+
+    BOOST_CHECK_GE( vias, 3 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardPutsAPlaneViaBesideTheEndOfALongPad )
+{
+    // A via finds room only in a window beside one end of the pad's long side, on no way out from its centre
+    const double length = 3, width = 1, viaR = 0.25, slack = 0.05, windowX = 1, windowY = 0.85, areaAt = 10, zoneAt = 5;
+
+    blank();
+    NETINFO_ITEM* g = net( wxS( "GND" ) );
+    PAD*          pin = addPart( wxS( "J1" ), wxS( "connector" ), { 0, 0 }, { { "1", g, "passive", { 0, 0 } } } )->Pads().front();
+    pin->SetSize( PADSTACK::ALL_LAYERS, { mm( length ), mm( width ) } );
+
+    auto area = [&]( const LSET& aLayers, double aLeft, double aTop, double aRight, double aBottom )
+    {
+        ZONE* zone = new ZONE( m_board.get() );
+        zone->SetLayerSet( aLayers );
+
+        for( auto [x, y] : { std::pair{ aLeft, aTop }, { aRight, aTop }, { aRight, aBottom }, { aLeft, aBottom } } )
+            zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+        m_board->Add( zone );
+        return zone;
+    };
+
+    area( LSET( { In1_Cu } ), -zoneAt, -zoneAt, zoneAt, zoneAt )->SetNet( g );
+
+    const double half = viaR + slack, left = windowX - half, right = windowX + half, top = windowY - half, bottom = windowY + half;
+
+    for( ZONE* keepout : { area( LSET( { F_Cu, B_Cu } ), -areaAt, -areaAt, left, areaAt ), area( LSET( { F_Cu, B_Cu } ), right, -areaAt, areaAt, areaAt ),
+                           area( LSET( { F_Cu, B_Cu } ), left, -areaAt, right, top ), area( LSET( { F_Cu, B_Cu } ), left, bottom, right, areaAt ) } )
+    {
+        keepout->SetIsRuleArea( true );
+        keepout->SetDoNotAllowVias( true );
+        keepout->SetDoNotAllowTracks( false );
+        keepout->SetDoNotAllowPads( false );
+    }
+
+    m_board->BuildConnectivity();
+    call( "route_board", { { "mode", "from_scratch" }, { "time_s", 2 } } );
+    int vias = 0;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T )
+            continue;
+
+        ++vias;
+        BOOST_CHECK( !pin->HitTest( t->GetPosition(), mm( viaR ) ) );
+    }
+
+    BOOST_CHECK_EQUAL( vias, 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardMovesAPlaneViaOutOfTheOnlyWayOfALink )
+{
+    // The only way from pad to pad is a lane with room for one track, and the ground pad's nearest spot for a via is in it;
+    // its other spot is on the far side
+    const double linkX = 4, wallX = 2, wallY = 30, laneTop = 1.4, laneBottom = 2, padY = 2.6, padSize = 0.6, pocketX = 0.5, pocketBottom = 4.4,
+                 noViaTop = 3, noViaBottom = 3.6, zoneAt = 5;
+
+    blank();
+    NETINFO_ITEM* g = net( wxS( "GND" ) );
+    NETINFO_ITEM* s = newNet( wxS( "SIG" ) );
+    addPart( wxS( "R1" ), wxS( "resistor" ), { mm( -linkX ), 0 }, { { "1", s, "passive", { 0, 0 } } } );
+    addPart( wxS( "R2" ), wxS( "resistor" ), { mm( linkX ), 0 }, { { "1", s, "passive", { 0, 0 } } } );
+    PAD* pin = addPart( wxS( "J1" ), wxS( "connector" ), { 0, mm( padY ) }, { { "1", g, "passive", { 0, 0 } } } )->Pads().front();
+    pin->SetSize( PADSTACK::ALL_LAYERS, { mm( padSize ), mm( padSize ) } );
+
+    auto area = [&]( const LSET& aLayers, double aLeft, double aTop, double aRight, double aBottom )
+    {
+        ZONE* zone = new ZONE( m_board.get() );
+        zone->SetLayerSet( aLayers );
+
+        for( auto [x, y] : { std::pair{ aLeft, aTop }, { aRight, aTop }, { aRight, aBottom }, { aLeft, aBottom } } )
+            zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+        m_board->Add( zone );
+        return zone;
+    };
+
+    auto keepOut = [&]( double aLeft, double aTop, double aRight, double aBottom, bool aTracks )
+    {
+        ZONE* zone = area( LSET::AllCuMask(), aLeft, aTop, aRight, aBottom );
+        zone->SetIsRuleArea( true );
+        zone->SetDoNotAllowVias( true );
+        zone->SetDoNotAllowTracks( aTracks );
+        zone->SetDoNotAllowPads( false );
+        zone->SetDoNotAllowZoneFills( false );
+    };
+
+    area( LSET( { In1_Cu } ), -zoneAt, -zoneAt, zoneAt, zoneAt )->SetNet( g );
+    keepOut( -wallX, -wallY, wallX, laneTop, true );
+    keepOut( -wallX, laneBottom, -pocketX, wallY, true );
+    keepOut( pocketX, laneBottom, wallX, wallY, true );
+    keepOut( -pocketX, pocketBottom, pocketX, wallY, true );
+    keepOut( -pocketX, noViaTop, pocketX, noViaBottom, false );
+
+    m_board->BuildConnectivity();
+    nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 2 }, { "place_lanes", false } } );
+
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+
+    int vias = 0;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+    {
+        if( t->Type() != PCB_VIA_T || t->GetNetCode() != g->GetNetCode() )
+            continue;
+
+        ++vias;
+        BOOST_CHECK( !pin->HitTest( t->GetPosition(), static_cast<PCB_VIA*>( t )->GetWidth( F_Cu ) / 2 ) );
+    }
+
+    BOOST_CHECK_EQUAL( vias, 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardJoinsAPadToAViaUnderAnOldPour )
+{
+    // As above, but the ground pad's other way is a track to the via of the pad below it: there is room for that one
+    // only.  The pour on the top is as it was filled before the tracks were taken up, over both pads and the via
+    const double linkX = 4, wallX = 2, wallY = 30, laneTop = 1.4, laneBottom = 2, padY = 2.6, lowerY = 6, padSize = 0.6, pocketX = 0.5,
+                 pocketBottom = 7.6, noViaTop = 3, noViaBottom = 6.6, zoneAt = 9, restAt = 12;
+    const int    others = 8;
+
+    blank();
+    NETINFO_ITEM* g = net( wxS( "GND" ) );
+    NETINFO_ITEM* s = newNet( wxS( "SIG" ) );
+    addPart( wxS( "R1" ), wxS( "resistor" ), { mm( -linkX ), 0 }, { { "1", s, "passive", { 0, 0 } } } );
+    addPart( wxS( "R2" ), wxS( "resistor" ), { mm( linkX ), 0 }, { { "1", s, "passive", { 0, 0 } } } );
+
+    // Parts of enough pins to be ICs: each ground pin has a via of its own on a short track
+    for( auto [ref, y] : { std::pair{ wxS( "J1" ), padY }, { wxS( "J2" ), lowerY } } )
+    {
+        std::vector<PART_PAD> pins = { { "1", g, "passive", { 0, 0 } } };
+
+        for( int i = 0; i < others; ++i )
+            pins.push_back( { "2", NETINFO_LIST::OrphanedItem(), "passive", { 0, mm( restAt + i ) } } );
+
+        PAD* pin = addPart( ref, wxS( "connector" ), { 0, mm( y ) }, pins )->Pads().front();
+        pin->SetSize( PADSTACK::ALL_LAYERS, { mm( padSize ), mm( padSize ) } );
+    }
+
+    auto area = [&]( const LSET& aLayers, double aLeft, double aTop, double aRight, double aBottom )
+    {
+        ZONE* zone = new ZONE( m_board.get() );
+        zone->SetLayerSet( aLayers );
+
+        for( auto [x, y] : { std::pair{ aLeft, aTop }, { aRight, aTop }, { aRight, aBottom }, { aLeft, aBottom } } )
+            zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+        m_board->Add( zone );
+        return zone;
+    };
+
+    auto keepOut = [&]( double aLeft, double aTop, double aRight, double aBottom, bool aTracks )
+    {
+        ZONE* zone = area( LSET::AllCuMask(), aLeft, aTop, aRight, aBottom );
+        zone->SetIsRuleArea( true );
+        zone->SetDoNotAllowVias( true );
+        zone->SetDoNotAllowTracks( aTracks );
+        zone->SetDoNotAllowPads( false );
+        zone->SetDoNotAllowZoneFills( aTracks );
+    };
+
+    ZONE* pour = area( LSET( { F_Cu, In1_Cu } ), -zoneAt, -zoneAt, zoneAt, zoneAt );
+    pour->SetNet( g );
+    pour->SetFilledPolysList( F_Cu, *pour->Outline() );
+    pour->SetIsFilled( true );
+    keepOut( -wallX, -wallY, wallX, laneTop, true );
+    keepOut( -wallX, laneBottom, -pocketX, wallY, true );
+    keepOut( pocketX, laneBottom, wallX, wallY, true );
+    keepOut( -pocketX, pocketBottom, pocketX, wallY, true );
+    keepOut( -pocketX, noViaTop, pocketX, noViaBottom, false );
+
+    m_board->BuildConnectivity();
+    nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 2 }, { "place_lanes", false } } );
+
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
 }
 
 
@@ -1792,6 +2122,62 @@ BOOST_AUTO_TEST_CASE( RouteBoardLeadsEverySupplyPinToACapOfItsOwn )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardLeavesAGroundPinTheRoomForItsViaWhenItLeadsASupplyToItsCap )
+{
+    // C1 is close to pin 1 of U1: a track from pin 3 to it would run right in front of the ground pin 2 between them
+    blank();
+    m_board->SetCopperLayerCount( 4 );
+    m_board->SetEnabledLayers( m_board->GetEnabledLayers() | LSET( { In1_Cu, In2_Cu } ) );
+    NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
+    NETINFO_ITEM* g = newNet( wxS( "TEST_GND" ) );
+    const double  halfX = 14, halfY = 10, pinX = -4, capX = -5.5, firstY = -2;
+
+    const char* const     numbers[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
+    std::vector<PART_PAD> pins;
+
+    for( int n = 0; n < 10; ++n )
+    {
+        NETINFO_ITEM* net = n == 0 || n == 2 ? v : n == 1 ? g : nullptr;
+        pins.push_back( { numbers[n], net, net == v ? "power_in" : "passive",
+                          { mm( n < 5 ? pinX : -pinX ), mm( n % 5 + firstY ) } } );
+    }
+
+    addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), pins );
+    addPart( wxS( "C1" ), wxS( "100n" ), VECTOR2I( 0, 0 ),
+             { { "1", v, "passive", { mm( capX ), mm( firstY ) } }, { "2", g, "passive", { mm( capX ), mm( firstY - 1.5 ) } } } );
+
+    PCB_SHAPE* outline = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( mm( -halfX ), mm( -halfY ) ) );
+    outline->SetEnd( VECTOR2I( mm( halfX ), mm( halfY ) ) );
+    m_board->Add( outline );
+
+    for( auto [net, layer] : { std::pair{ g, In1_Cu }, { v, In2_Cu } } )
+    {
+        ZONE* zone = new ZONE( m_board.get() );
+        zone->SetLayerSet( LSET( { layer } ) );
+        zone->SetNet( net );
+
+        for( auto [x, y] : { std::pair( -halfX, -halfY ), { halfX, -halfY }, { halfX, halfY }, { -halfX, halfY } } )
+            zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+
+        m_board->Add( zone );
+    }
+
+    m_board->BuildConnectivity();
+
+    const nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+
+    const SEG front( VECTOR2I( mm( pinX ), mm( firstY + 1 ) ), VECTOR2I( mm( capX ), mm( firstY + 1 ) ) );
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        BOOST_CHECK( t->GetNet() != v || t->Type() == PCB_VIA_T || !front.Intersects( SEG( t->GetStart(), t->GetEnd() ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardTakesAnIcsSupplyUnderASignalPin )
 {
     // The supply pins 1 and 3 of U1 have the signal pin 2 between them: joined round it on their layer they would shut
@@ -1799,15 +2185,15 @@ BOOST_AUTO_TEST_CASE( RouteBoardTakesAnIcsSupplyUnderASignalPin )
     blank();
     NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
     NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
-    const double  halfX = 14, halfY = 10, outerX = -4, innerX = -3.1;
+    const double  halfX = 12.8, halfY = 18, outerX = -4, innerX = -3.1; // no way round R2
+    const int     perRow = 16; // nor a short one round the end of U1
 
-    const char* const     numbers[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
     std::vector<PART_PAD> pins;
 
-    for( int n = 0; n < 10; ++n )
+    for( int n = 0; n < 2 * perRow; ++n )
     {
         NETINFO_ITEM* net = n == 0 || n == 2 ? v : n == 1 ? a : nullptr;
-        pins.push_back( { numbers[n], net, net == v ? "power_in" : "passive", { mm( n < 5 ? outerX : innerX ), mm( n % 5 - 2 ) } } );
+        pins.push_back( { wxString::Format( wxS( "%d" ), n + 1 ), net, net == v ? "power_in" : "passive", { mm( n < perRow ? outerX : innerX ), mm( n % perRow - 2 ) } } );
     }
 
     addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), pins );
@@ -2098,6 +2484,36 @@ BOOST_AUTO_TEST_CASE( RouteBoardEntersALaneThatTurnsAwayAheadOfThePin )
                                           return t->Type() == PCB_VIA_T && SEG( turn, end ).Distance( t->GetPosition() ) < mm( 0.1 )
                                                  && ( t->GetPosition() - pin ).EuclideanNorm() < mm( 3 );
                                       } ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardLeavesAPinByOneViaForAllItsLinks )
+{
+    // The pin on the back has a via into the lane beside it.  Its other link ends a little nearer the pin than that via,
+    // but out past it: it goes on from there too, rather than by a second via.  No time to improve on the plan
+    blank();
+    NETINFO_ITEM* n = newNet( wxS( "TEST_N" ) );
+    NETINFO_ITEM* m = newNet( wxS( "TEST_M" ) );
+    const double  lane = 2, end = -16;
+
+    pad( wxS( "R1" ), n, 0, 0 );
+    m_board->FindFootprintByReference( wxS( "R1" ) )->Pads().front()->SetLayerSet( LSET( { B_Cu } ) );
+    pad( wxS( "R2" ), n, end, lane );
+    pad( wxS( "R3" ), n, 8, 0.2 );
+    pad( wxS( "R4" ), m, end, lane + 1.5 );
+    pad( wxS( "R5" ), m, 4, lane + 1.5 );
+
+    for( const wxString& ref : { wxString( wxS( "R2" ) ), wxString( wxS( "R3" ) ) } )
+        m_board->FindFootprintByReference( ref )->Pads().front()->SetLayerSet( LSET( { F_Cu } ) );
+
+    m_board->BuildConnectivity();
+
+    const nlohmann::json road = { { "nets", { "TEST_N", "TEST_M" } },
+                                  { "path", { { { "layer", "F.Cu" }, { "points", { { end, lane }, { 1, lane } } } } } } };
+    const nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 0 }, { "roads", { road } } } );
+
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+    BOOST_CHECK_EQUAL( std::ranges::count_if( m_board->Tracks(), []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } ), 1 );
 }
 
 
@@ -2842,6 +3258,51 @@ BOOST_AUTO_TEST_CASE( RouteBoardSpokesAStarvedPadDespiteASolidPourElsewhere )
 }
 
 
+BOOST_AUTO_TEST_CASE( RouteBoardGivesAPadShortOfSpokesATrackIntoThePour )
+{
+    // The pour lies to one side of J1, a pad with a hole, and reaches round it only by a tongue: one spoke of four.  A
+    // track into the pour makes the second, without a via
+    blank();
+    NETINFO_ITEM* g = newNet( wxS( "TEST_G" ) );
+    const double  size = 1, drill = 0.6, tongue = 0.6, deep = 6, farX = 8;
+
+    pad( wxS( "J1" ), g, 0, 0 );
+    PAD* pin = m_board->GetPads().front();
+    pin->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( size ), mm( size ) ) );
+    pin->SetAttribute( PAD_ATTRIB::PTH );
+    pin->SetDrillSize( VECTOR2I( mm( drill ), mm( drill ) ) );
+    pin->SetLayerSet( PAD::PTHMask() );
+    pin->SetThermalSpokeAngle( F_Cu, ANGLE_90 );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { F_Cu, B_Cu } ) );
+    zone->SetNet( g );
+    zone->SetPadConnection( ZONE_CONNECTION::THERMAL );
+    zone->SetThermalReliefGap( mm( 0.5 ) );
+
+    for( auto [x, y] : { std::pair( -tongue, -tongue ), { tongue, -tongue }, { tongue, -deep }, { farX, -deep }, { farX, deep },
+                         { tongue, deep }, { tongue, tongue }, { -tongue, tongue } } )
+    {
+        zone->AppendCorner( VECTOR2I( mm( x ), mm( y ) ), -1 );
+    }
+
+    m_board->Add( zone );
+    m_board->BuildConnectivity();
+
+    call( "route_board", { { "mode", "complete" }, { "time_s", 2 } } );
+
+    std::map<PCB_LAYER_ID, int> tracks;
+    int                         vias = 0;
+
+    for( PCB_TRACK* t : m_board->Tracks() )
+        t->Type() == PCB_VIA_T ? ++vias : ++tracks[t->GetLayer()];
+
+    BOOST_CHECK_EQUAL( vias, 0 );
+    BOOST_CHECK_EQUAL( tracks[F_Cu], 1 );
+    BOOST_CHECK_EQUAL( tracks[B_Cu], 1 );
+}
+
+
 BOOST_AUTO_TEST_CASE( RouteBoardLeavesNamedPlaneNetsWithoutAZone )
 {
     // No zone yet: TEST_G is named as a net the caller will pour
@@ -2919,6 +3380,373 @@ BOOST_AUTO_TEST_CASE( RouteBoardTakesNoLongWayRoundToSaveVias )
 
     BOOST_CHECK( connected( wxS( "TEST_A" ) ) );
     BOOST_CHECK_LT( netLength( wxS( "TEST_A" ) ), 2 * apart );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardImprovesAPlannedLinkThatIsOnNoRoad )
+{
+    // Two slanted pads leave a way between them, but the plan, to which a pad is its box, sees a wall and dives under it
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  out = 4.5, barX = 0.5, barY = 8, off = 3, blockX = 6, blockY = 8, blockAt = 9.8, half = 15;
+
+    FOOTPRINT* fp = addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ),
+                             { { "1", nullptr, "passive", { 0, mm( -off ) } }, { "2", nullptr, "passive", { 0, mm( off ) } },
+                               { "3", nullptr, "passive", { 0, mm( -blockAt ) } }, { "4", nullptr, "passive", { 0, mm( blockAt ) } } } );
+
+    for( PAD* p : fp->Pads() )
+    {
+        const bool bar = p->GetNumber() == wxS( "1" ) || p->GetNumber() == wxS( "2" );
+
+        p->SetSize( PADSTACK::ALL_LAYERS, bar ? VECTOR2I( mm( barX ), mm( barY ) ) : VECTOR2I( mm( blockX ), mm( blockY ) ) );
+        p->SetOrientation( bar ? ANGLE_45 : ANGLE_0 );
+    }
+
+    pad( wxS( "R1" ), a, -out, 0 );
+    pad( wxS( "R2" ), a, out, 0 );
+
+    PCB_SHAPE* outline = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( mm( -half ), mm( -half ) ) );
+    outline->SetEnd( VECTOR2I( mm( half ), mm( half ) ) );
+    m_board->Add( outline );
+    m_board->BuildConnectivity();
+
+    const nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+    BOOST_CHECK_EQUAL( std::ranges::count_if( m_board->Tracks(), []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } ), 0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardImprovesTheEndOfALaneOffItsRoad )
+{
+    // TEST_A runs on a road from R3 to R1 only; from there on to R2 it is a net like any other.  The plan dives under the
+    // slanted pads, which leave a way between them
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  out = 4.5, barX = 0.5, barY = 8, off = 3, blockX = 6, blockY = 8, blockAt = 9.8, half = 15, far = 30;
+
+    FOOTPRINT* fp = addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ),
+                             { { "1", nullptr, "passive", { 0, mm( -off ) } }, { "2", nullptr, "passive", { 0, mm( off ) } },
+                               { "3", nullptr, "passive", { 0, mm( -blockAt ) } }, { "4", nullptr, "passive", { 0, mm( blockAt ) } } } );
+
+    for( PAD* p : fp->Pads() )
+    {
+        const bool bar = p->GetNumber() == wxS( "1" ) || p->GetNumber() == wxS( "2" );
+
+        p->SetSize( PADSTACK::ALL_LAYERS, bar ? VECTOR2I( mm( barX ), mm( barY ) ) : VECTOR2I( mm( blockX ), mm( blockY ) ) );
+        p->SetOrientation( bar ? ANGLE_45 : ANGLE_0 );
+    }
+
+    pad( wxS( "R1" ), a, -out, 0 );
+    pad( wxS( "R2" ), a, out, 0 );
+    pad( wxS( "R3" ), a, -far, 0 );
+
+    PCB_SHAPE* outline = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( mm( -far - half ), mm( -half ) ) );
+    outline->SetEnd( VECTOR2I( mm( half ), mm( half ) ) );
+    m_board->Add( outline );
+    m_board->BuildConnectivity();
+
+    const nlohmann::json road = { { "nets", { "TEST_A" } },
+                                  { "path", { { { "layer", "F.Cu" }, { "points", { { -far + 1, 0 }, { -2 * out, 0 } } } } } } };
+    const nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 }, { "roads", { road } } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+    BOOST_CHECK_EQUAL( std::ranges::count_if( m_board->Tracks(), []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } ), 0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardImprovesASupplyLinkLaidBeforeThePlan )
+{
+    // The way out of the signal pin is kept free while the supply is joined to its cap, so that dives under it.  Behind
+    // the pins there is a way round without a via
+    blank();
+    NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  row = -4, pitch = 1, capX = 1, capY = -5.5, signalX = -1, farY = -24, edgeAt = 26;
+    const int     pins = 9, supplyPin = 2, signalPin = 3;
+
+    std::vector<PART_PAD> ic;
+
+    for( int k = 0; k < pins; ++k )
+    {
+        ic.push_back( { wxString::Format( wxS( "%d" ), k + 1 ), k == supplyPin ? v : k == signalPin ? a : nullptr,
+                        k == supplyPin ? "power_in" : "passive", { mm( ( k - pins / 2 ) * pitch ), mm( row ) } } );
+    }
+
+    for( PAD* p : addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), ic )->Pads() )
+        p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 0.5 ), mm( 0.5 ) ) );
+
+    pad( wxS( "C1" ), v, capX, capY );
+    pad( wxS( "R1" ), a, signalX, farY );
+
+    PCB_SHAPE* outline = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( mm( -edgeAt ), mm( -edgeAt ) ) );
+    outline->SetEnd( VECTOR2I( mm( edgeAt ), mm( edgeAt ) ) );
+    m_board->Add( outline );
+    m_board->BuildConnectivity();
+
+    // On a road the signal is in no group, which would untangle the two as well
+    const nlohmann::json road = { { "nets", { "TEST_A" } },
+                                  { "path", { { { "layer", "F.Cu" }, { "points", { { signalX, 2 * row }, { signalX, farY - row } } } } } } };
+    const nlohmann::json report = call( "route_board", { { "mode", "from_scratch" }, { "time_s", 5 }, { "roads", { road } } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+    BOOST_CHECK_EQUAL( report["unrouted_count"], 0 );
+    BOOST_CHECK_EQUAL( std::ranges::count_if( m_board->Tracks(), []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } ), 0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardRoutesTheNetsAboutAnIcAgainTogether )
+{
+    // The supply runs straight across the short way of the signal, which goes round its end.  Each alone is as short as
+    // it can be; with the signal straight and the supply round it there is less track
+    blank();
+    NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  across = 4, up = 1.5, round = 5.5, row = -4, pitch = 1, edgeAt = 12;
+    const int     pins = 9;
+
+    std::vector<PART_PAD> ic;
+
+    for( int k = 0; k < pins; ++k )
+        ic.push_back( { wxString::Format( wxS( "%d" ), k + 1 ), nullptr, "passive", { mm( ( k - pins / 2 ) * pitch ), mm( row ) } } );
+
+    for( PAD* p : addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), ic )->Pads() )
+        p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 0.5 ), mm( 0.5 ) ) );
+
+    pad( wxS( "C1" ), v, -across, 0 );
+    pad( wxS( "C2" ), v, across, 0 );
+    pad( wxS( "R1" ), a, 0, -up );
+    pad( wxS( "R2" ), a, 0, up );
+    draw( wxS( "TEST_VDD" ), { { mm( -across ), 0 }, { mm( across ), 0 } }, 0.38 );
+    draw( wxS( "TEST_A" ), { { 0, mm( -up ) }, { mm( round ), mm( -up ) }, { mm( round ), mm( up ) }, { 0, mm( up ) } }, 0.25 );
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( { mm( -edgeAt ), mm( -edgeAt ) } );
+    edge->SetEnd( { mm( edgeAt ), mm( edgeAt ) } );
+    m_board->Add( edge );
+    m_board->BuildConnectivity();
+
+    call( "route_board", { { "mode", "improve" }, { "time_s", 5 } } );
+
+    BOOST_CHECK( connected( wxS( "TEST_A" ) ) );
+    BOOST_CHECK( connected( wxS( "TEST_VDD" ) ) );
+    BOOST_CHECK_LT( netLength( wxS( "TEST_A" ) ), 3 * up );
+    BOOST_CHECK_LT( netLength( wxS( "TEST_VDD" ) ), 2 * 2 * across );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteNetPutsAViaWhereItsTracksMeetUnderAnOldPour )
+{
+    // The tracks of the two sides end at one point, and a pour filled before they were laid touches both: the net is
+    // to be joined there, not at a corner of the pour
+    blank();
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    const double  far = 6, side = 3;
+
+    pad( wxS( "R1" ), a, -far, 0 );
+    pad( wxS( "R2" ), a, far, 0 );
+    m_board->FindFootprintByReference( wxS( "R2" ) )->Pads().front()->SetLayerSet( LSET( { B_Cu } ) );
+    draw( wxS( "TEST_A" ), { { mm( -far ), 0 }, { 0, 0 } }, 0.25 );
+    draw( wxS( "TEST_A" ), { { 0, 0 }, { mm( far ), 0 } }, 0.25, false, B_Cu );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { F_Cu, B_Cu } ) );
+    zone->SetNet( newNet( wxS( "TEST_GND" ) ) );
+
+    for( const VECTOR2I& at : { VECTOR2I( -1, -1 ), VECTOR2I( 1, -1 ), VECTOR2I( 1, 1 ), VECTOR2I( -1, 1 ) } )
+        zone->AppendCorner( VECTOR2I( mm( at.x * side ), mm( at.y * side ) ), -1 );
+
+    m_board->Add( zone );
+
+    for( PCB_LAYER_ID layer : { F_Cu, B_Cu } )
+        zone->SetFilledPolysList( layer, *zone->Outline() );
+
+    zone->SetIsFilled( true );
+    m_board->BuildConnectivity();
+
+    call( "route_net", { { "net", "TEST_A" } } );
+
+    BOOST_CHECK( connected( wxS( "TEST_A" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardLeavesTheViaOfAWayPastAnIc )
+{
+    // As above, and a net from edge to edge changes sides beside the part.  Its ends are far from there, so it stays as
+    // it is, its via too: with that gone the net is open however the rest is routed
+    blank();
+    NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* past = newNet( wxS( "TEST_PAST" ) );
+    const double  across = 4, up = 1.5, round = 5.5, row = -4, pitch = 1, far = 18, beside = -2.75, edgeAt = 20;
+    const int     pins = 9;
+
+    std::vector<PART_PAD> ic;
+
+    for( int k = 0; k < pins; ++k )
+        ic.push_back( { wxString::Format( wxS( "%d" ), k + 1 ), nullptr, "passive", { mm( ( k - pins / 2 ) * pitch ), mm( row ) } } );
+
+    for( PAD* p : addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), ic )->Pads() )
+        p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 0.5 ), mm( 0.5 ) ) );
+
+    pad( wxS( "C1" ), v, -across, 0 );
+    pad( wxS( "C2" ), v, across, 0 );
+    pad( wxS( "R1" ), a, 0, -up );
+    pad( wxS( "R2" ), a, 0, up );
+    pad( wxS( "J1" ), past, -far, beside );
+    pad( wxS( "J2" ), past, far, beside );
+    m_board->FindFootprintByReference( wxS( "J2" ) )->Pads().front()->SetLayerSet( LSET( { B_Cu } ) );
+
+    draw( wxS( "TEST_VDD" ), { { mm( -across ), 0 }, { mm( across ), 0 } }, 0.38 );
+    draw( wxS( "TEST_A" ), { { 0, mm( -up ) }, { mm( round ), mm( -up ) }, { mm( round ), mm( up ) }, { 0, mm( up ) } }, 0.25 );
+    draw( wxS( "TEST_PAST" ), { { mm( -far ), mm( beside ) }, { 0, mm( beside ) } }, 0.25 );
+    draw( wxS( "TEST_PAST" ), { { 0, mm( beside ) }, { mm( far ), mm( beside ) } }, 0.25, false, B_Cu );
+    const KIID via = drawVia( wxS( "TEST_PAST" ), { 0, mm( beside ) }, 0.6, 0.3 )->m_Uuid;
+
+    // The pour is as it was filled before that net was laid: it touches both sides of it
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayerSet( LSET( { F_Cu, B_Cu } ) );
+    zone->SetNet( newNet( wxS( "TEST_GND" ) ) );
+
+    for( const VECTOR2I& at : { VECTOR2I( -3, -4 ), VECTOR2I( 3, -4 ), VECTOR2I( 3, -2 ), VECTOR2I( -3, -2 ) } )
+        zone->AppendCorner( VECTOR2I( mm( at.x ), mm( at.y ) ), -1 );
+
+    m_board->Add( zone );
+
+    for( PCB_LAYER_ID layer : { F_Cu, B_Cu } )
+        zone->SetFilledPolysList( layer, *zone->Outline() );
+
+    zone->SetIsFilled( true );
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( { mm( -edgeAt ), mm( -edgeAt ) } );
+    edge->SetEnd( { mm( edgeAt ), mm( edgeAt ) } );
+    m_board->Add( edge );
+    m_board->BuildConnectivity();
+
+    call( "route_board", { { "mode", "improve" }, { "time_s", 5 } } );
+
+    for( const wxString& name : { wxS( "TEST_A" ), wxS( "TEST_VDD" ), wxS( "TEST_PAST" ) } )
+        BOOST_CHECK( connected( name ) );
+
+    BOOST_CHECK( std::ranges::any_of( m_board->Tracks(), [&]( PCB_TRACK* i ) { return i->m_Uuid == via; } ) );
+
+    BOOST_CHECK_LT( netLength( wxS( "TEST_A" ) ), 3 * up );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardEndsAboutItsTimeWithAPartOfManyNets )
+{
+    // Every net is there, from one row of the part to a pin of the other across those of the rest: taken up together,
+    // they keep giving way to each other
+    blank();
+    const int    pins = 16, mix = 7; // no common factor: each pin leads to one of its own
+    const double pitch = 1.3, rowPitch = 0.7, across = ( pins + 1 ) * rowPitch, size = 0.6, hole = 0.3, width = 0.25, edgeAt = 2;
+    const double timeCap = 1, atMost = 30; // s: a try begun in time is finished, without a limit they take 100
+
+    std::vector<PART_PAD> ic;
+
+    for( int k = 0; k < pins; ++k )
+    {
+        const wxString name = wxString::Format( wxS( "TEST_%d" ), k );
+        NETINFO_ITEM*  net = newNet( name );
+        const double   from = k * pitch, to = ( k * mix % pins + 0.5 ) * pitch, row = ( k + 1 ) * rowPitch;
+
+        ic.push_back( { wxString::Format( wxS( "%d" ), k + 1 ), net, "passive", { mm( from ), 0 } } );
+        ic.push_back( { wxString::Format( wxS( "%d" ), pins + k + 1 ), net, "passive", { mm( to ), mm( across ) } } );
+
+        draw( name, { { mm( from ), 0 }, { mm( from ), mm( row ) } }, width, false, B_Cu );
+        draw( name, { { mm( from ), mm( row ) }, { mm( to ), mm( row ) } }, width );
+        draw( name, { { mm( to ), mm( row ) }, { mm( to ), mm( across ) } }, width, false, B_Cu );
+        drawVia( name, { mm( from ), mm( row ) }, size, hole );
+        drawVia( name, { mm( to ), mm( row ) }, size, hole );
+    }
+
+    for( PAD* p : addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( 0, 0 ), ic )->Pads() )
+    {
+        p->SetAttribute( PAD_ATTRIB::PTH );
+        p->SetLayerSet( PAD::PTHMask() );
+        p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( size ), mm( size ) ) );
+        p->SetDrillSize( { mm( hole ), mm( hole ) } );
+    }
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( { mm( -edgeAt ), mm( -edgeAt ) } );
+    edge->SetEnd( { mm( pins * pitch + edgeAt ), mm( across + edgeAt ) } );
+    m_board->Add( edge );
+    m_board->BuildConnectivity();
+
+    const nlohmann::json report = call( "route_board", { { "mode", "improve" }, { "time_s", timeCap } } );
+
+    BOOST_CHECK_LT( report["time_s"].get<double>(), atMost );
+}
+
+
+BOOST_AUTO_TEST_CASE( RouteBoardImprovesWhatTheNetsAboutAnIcMadeWayFor )
+{
+    // The signal goes round the end of the supply and shuts R3 in, so TEST_B leaves by a via.  Routed again together, the
+    // signal runs straight: only then is there a way for TEST_B without one.
+    blank();
+    NETINFO_ITEM* v = newNet( wxS( "TEST_VDD" ) );
+    NETINFO_ITEM* a = newNet( wxS( "TEST_A" ) );
+    NETINFO_ITEM* c = newNet( wxS( "TEST_B" ) );
+    const double  left = -8, right = 3.7, up = 2.5, inX = 4.6, round = 5.9, hopY = 1.1, farX = 24, icX = -2.75, row = -5, pitch = 0.5, edgeAt = 12, edgeLeft = -8.9, edgeX = 28;
+    const int     pins = 9;
+
+    std::vector<PART_PAD> ic;
+
+    for( int k = 0; k < pins; ++k )
+        ic.push_back( { wxString::Format( wxS( "%d" ), k + 1 ), nullptr, "passive", { mm( ( k - pins / 2 ) * pitch ), mm( row ) } } );
+
+    for( PAD* p : addPart( wxS( "U1" ), wxS( "MCU" ), VECTOR2I( mm( icX ), 0 ), ic )->Pads() )
+        p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( mm( 0.3 ), mm( 0.3 ) ) );
+
+    pad( wxS( "C1" ), v, left, 0 );
+    pad( wxS( "C2" ), v, right, 0 );
+    pad( wxS( "R1" ), a, 0, -up );
+    pad( wxS( "R2" ), a, 0, up );
+
+    pad( wxS( "R3" ), c, inX, 0 );
+    pad( wxS( "R4" ), c, farX, 0 );
+
+    ::PAD* through = m_board->FindFootprintByReference( wxS( "R4" ) )->Pads().front();
+    through->SetAttribute( PAD_ATTRIB::PTH );
+    through->SetLayerSet( ::PAD::PTHMask() );
+    through->SetDrillSize( { mm( 0.3 ), mm( 0.3 ) } );
+
+    draw( wxS( "TEST_VDD" ), { { mm( left ), 0 }, { mm( right ), 0 } }, 0.38 );
+    draw( wxS( "TEST_A" ), { { 0, mm( -up ) }, { mm( round ), mm( -up ) }, { mm( round ), mm( up ) }, { 0, mm( up ) } }, 0.25 );
+    draw( wxS( "TEST_B" ), { { mm( inX ), 0 }, { mm( inX ), mm( hopY ) } }, 0.25 );
+    drawVia( wxS( "TEST_B" ), { mm( inX ), mm( hopY ) }, 0.6, 0.3 );
+    draw( wxS( "TEST_B" ), { { mm( inX ), mm( hopY ) }, { mm( farX ), mm( hopY ) }, { mm( farX ), 0 } }, 0.25, false, B_Cu );
+
+    PCB_SHAPE* edge = new PCB_SHAPE( m_board.get(), SHAPE_T::RECTANGLE );
+    edge->SetLayer( Edge_Cuts );
+    edge->SetStart( { mm( edgeLeft ), mm( -edgeAt ) } );
+    edge->SetEnd( { mm( edgeX ), mm( edgeAt ) } );
+    m_board->Add( edge );
+
+    m_board->BuildConnectivity();
+
+    const nlohmann::json report = call( "route_board", { { "mode", "improve" }, { "time_s", 5 } } );
+
+    BOOST_TEST_MESSAGE( report.dump() );
+
+    for( const wxString& net : { wxS( "TEST_VDD" ), wxS( "TEST_A" ), wxS( "TEST_B" ) } )
+        BOOST_CHECK( connected( net ) );
+
+    BOOST_CHECK_EQUAL( std::ranges::count_if( m_board->Tracks(), []( PCB_TRACK* t ) { return t->Type() == PCB_VIA_T; } ), 0 );
 }
 
 

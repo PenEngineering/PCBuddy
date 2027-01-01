@@ -26,6 +26,7 @@
 #include <kiid.h>
 #include <math/box2.h>
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <geometry/seg.h>
@@ -102,6 +103,9 @@ public:
     /// A connection whose path hops layers is searched again over the whole board for a way round
     void SetWide( bool aWide ) { m_wide = aWide; }
 
+    /// Everything the searches so far looked at: copper outside it had no say in what they found
+    const BOX2I& Searched() const { return m_searched; }
+
     /// A route may end anywhere on the net's filled pours that aFrom is not joined to, by a via into them too
     void SetIntoPour( bool aInto ) { m_intoPour = aInto; }
 
@@ -165,13 +169,15 @@ private:
     /// sets aCost to its search cost and aStrip when it runs over a cap-to-IC return strip.
     NET_ROUTE routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
                        const VECTOR2I& aToPos, const BOX2I& aWindow, int aNeck, const CONGESTION* aCongestion,
-                       bool aOnRoad, bool& aRetry, float& aCost, bool& aStrip );
+                       bool aOnRoad, bool& aRetry, float& aCost, bool& aStrip,
+                       float aMost = std::numeric_limits<float>::max() ); ///< paths no cheaper than aMost are not looked for
 
     BOARD&                    m_board;
     NETINFO_ITEM&             m_net;
     /// Some 8 cells lie across a way out: the two vias that pin then has to take
     static constexpr float    WAY_OUT_COST = 750;
 
+    BOX2I                     m_searched;
     std::optional<bool>       m_arcCorners;
     std::vector<PCB_LAYER_ID> m_layers;
     int                       m_width;

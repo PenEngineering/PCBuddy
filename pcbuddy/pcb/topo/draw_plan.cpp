@@ -55,7 +55,7 @@ constexpr double BREACH_COST = 3000000;   ///< for each place where a clearance 
 constexpr double CROSS_COST = 1e9;        ///< for each lane crossed, in nm: more than any way round it
 constexpr int    STRAIGHT_OFF = 10;        ///< rounding of the ends of a line, in nm
 constexpr double SLACK = 100;             ///< rounding of a length, in nm
-constexpr double BESIDE_GAIN = 0.3; ///< share of the track saved where it runs right beside its neighbour
+constexpr double BESIDE_GAIN = 0.01;       ///< share of the track saved where it runs right beside its neighbour: picks among ways as short, pays for none longer
 constexpr double BESIDE_REACH = 1.2;      ///< how far off, in pitches, still counts as right beside
 constexpr int    SIDE_STEPS = 3;          ///< triangles a line may stray from the planned ones, and come back
 constexpr int    FAN_STEPS = 16;          ///< triangles round a pin it may leave by
@@ -2037,6 +2037,37 @@ bool SKETCH::Spread( bool aPull )
     for( VECTOR2D& m : move )
         m = m.EuclideanNorm() > SPREAD_STEP ? m.Resize( SPREAD_STEP ) : m;
 
+    // Nor may a via pass a lane, which stays where it is
+    std::vector<std::vector<SEG>> beside( vias.size() );
+
+    for( const LEG& leg : legs )
+    {
+        for( size_t piece : leg.lanes )
+        {
+            const SEG lane( leg.way[piece], leg.way[piece + 1] );
+
+            for( size_t v = 0; v < vias.size(); ++v )
+            {
+                if( ( vias[v].layer == NONE || vias[v].layer == leg.layer ) && legs[vias[v].leg].net != leg.net
+                    && lane.Side( at( vias[v] ) ) != 0 && lane.Distance( at( vias[v] ) ) <= SPREAD_STEP )
+                {
+                    beside[v].push_back( lane );
+                }
+            }
+        }
+    }
+
+    for( size_t v = 0; v < vias.size(); ++v )
+    {
+        auto passes = [&]( const SEG& aLane )
+        {
+            return aLane.Intersects( SEG( at( vias[v] ), KiROUND( VECTOR2D( at( vias[v] ) ) + move[v] ) ) );
+        };
+
+        while( std::ranges::any_of( beside[v], passes ) )
+            move[v] = move[v] / 2.0;
+    }
+
     // No triangle may turn over: its lanes would change sides.  But no lane runs between two points of one net
     // that touch: a third may pass their line
     auto touch = []( const BODY& aA, const BODY& aB )
@@ -2147,7 +2178,6 @@ bool SKETCH::Spread( bool aPull )
 
     return true;
 }
-
 } // namespace
 
 
@@ -2349,7 +2379,7 @@ std::vector<DRAWN_LINK> DrawPlan( const TOPO_MESH& aMesh, const std::vector<BUND
             const SPOT& spot = tree.spots[ends[end]];
 
             if( !spot.pin && std::ranges::none_of( sketch.vias, [&]( const PLAN_VIA& v ) { return v.spot == ends[end]; } ) )
-                sketch.vias.push_back( { ends[end], legs.size(), end, spot.via ? NONE : leg.layer, spot.via ? aVia / 2.0 : leg.width / 2 } );
+                sketch.vias.push_back( { ends[end], legs.size(), end, spot.via ? NONE : leg.layer, spot.via ? aMesh.ViaAt( VECTOR2I( spot.pos ), aVia ) / 2.0 : leg.width / 2 } );
         }
 
         legs.push_back( leg );

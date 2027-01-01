@@ -175,16 +175,21 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
             sides[s].along = VECTOR2D( -out.y, out.x );
         }
 
-        std::vector<double> places[4];
+        std::vector<std::pair<int, double>> places[4]; ///< how far off the part, in steps, and how far along the side
+        std::set<int>                       lines[4];  ///< those where the pins of a side stand; pads under the part and at its corners do not
 
         for( PAD* pad : fp->Pads() )
         {
             const int      s = PinSide( *pad );
             const double   along = VECTOR2D( pad->GetPosition() ).Dot( sides[s].along );
+            const int      line = KiROUND( VECTOR2D( pad->GetPosition() ).Dot( sides[s].out ) / ROW_STEP );
 
-            places[s].push_back( along );
+            places[s].emplace_back( line, along );
 
             auto pin = std::find_if( aPins.begin(), aPins.end(), [&]( const PIN_EXIT& e ) { return e.pad == pad; } );
+
+            if( pin != aPins.end() || aPassing.count( pad ) )
+                lines[s].insert( line );
 
             const BOX2I  size = pad->GetBoundingBox();
             const double across = ( std::abs( sides[s].out.x ) * size.GetWidth() + std::abs( sides[s].out.y ) * size.GetHeight() ) / 2;
@@ -216,8 +221,9 @@ std::vector<PIN_EXIT> PlanPinRows( BOARD& aBoard, const std::vector<PIN_EXIT>& a
 
             for( size_t i = 1; i < places[s].size(); ++i )
             {
-                if( places[s][i] - places[s][i - 1] > ROW_STEP )
-                    pitch = std::min( pitch, places[s][i] - places[s][i - 1] );
+                if( places[s][i].first == places[s][i - 1].first && lines[s].count( places[s][i].first )
+                    && places[s][i].second - places[s][i - 1].second > ROW_STEP )
+                    pitch = std::min( pitch, places[s][i].second - places[s][i - 1].second );
             }
 
             // Those that go the same way, by their road or on their own

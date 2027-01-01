@@ -33,6 +33,7 @@
 #include <pcb_shape.h>
 #include <pcb_track.h>
 #include <project/net_settings.h>
+#include <thread_pool.h>
 #include <zone.h>
 
 #include <pcbuddy/agent/tool_progress.h>
@@ -49,6 +50,7 @@
 // Windows headers define these as empty macros
 #undef near
 #undef far
+
 
 
 namespace
@@ -133,23 +135,24 @@ struct ROUTE_GRID
         return x < 0 || y < 0 || x >= w || y >= h ? -1 : y * w + x;
     }
 
-    /// Call aFn( cell, distance ) for each cell whose centre is closer than aReach to aShape.
+    /// Call aFn( cell, distance ) for each cell in the rows from aTop to before aBottom whose centre is closer than aReach
+    /// to aShape.
     template <typename FN>
-    void ForCells( const SHAPE& aShape, int aReach, FN aFn ) const
+    void ForCells( const SHAPE& aShape, int aReach, FN aFn, int aTop = 0, int aBottom = std::numeric_limits<int>::max() ) const
     {
         if( aShape.Type() == SH_COMPOUND )
         {
             for( const SHAPE* s : static_cast<const SHAPE_COMPOUND&>( aShape ).Shapes() )
-                ForCells( *s, aReach, aFn );
+                ForCells( *s, aReach, aFn, aTop, aBottom );
 
             return;
         }
 
         BOX2I box = aShape.BBox( aReach );
         int   x0 = std::max( 0, int( ( box.GetLeft() - origin.x ) / CELL ) );
-        int   y0 = std::max( 0, int( ( box.GetTop() - origin.y ) / CELL ) );
+        int   y0 = std::max( aTop, int( ( box.GetTop() - origin.y ) / CELL ) );
         int   x1 = std::min( w - 1, int( ( box.GetRight() - origin.x ) / CELL ) + 1 );
-        int   y1 = std::min( h - 1, int( ( box.GetBottom() - origin.y ) / CELL ) + 1 );
+        int   y1 = std::min( std::min( h, aBottom ) - 1, int( ( box.GetBottom() - origin.y ) / CELL ) + 1 );
 
         // A square-cornered rectangle is 0 away from every point in it: no need to ask the shape
         bool  plain = aShape.Type() == SH_RECT && aReach > 0 && static_cast<const SHAPE_RECT&>( aShape ).GetRadius() == 0;
@@ -912,7 +915,7 @@ NET_ROUTE NET_ROUTER::route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromP
         float pathCost = 0;
         bool  strip = false;
         out = routeIn( aFrom, aFromPos, aTo, aToPos, m_board.GetBoardEdgesBoundingBox(), neck, aCongestion, aOnRoad,
-                       retry, pathCost, strip );
+                       retry, pathCost, strip, bestCost );
 
         if( out.failure.empty() && pathCost < bestCost )
         {
@@ -928,8 +931,10 @@ NET_ROUTE NET_ROUTER::route( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromP
 NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFromPos, BOARD_CONNECTED_ITEM& aTo,
                                const VECTOR2I& aToPos, const BOX2I& aWindow, int aNeck,
                                const CONGESTION* aCongestion, bool aOnRoad, bool& aRetry, float& aCost,
-                               bool& aStrip )
+                               bool& aStrip, float aMost )
 {
+    m_searched.Merge( aWindow );
+
     size_t layers = m_layers.size();
     int    halfW = m_width / 2;
     int    halfN = aNeck / 2;
@@ -1073,99 +1078,110 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
             map.ForCells( SHAPE_SEGMENT( way, 0 ), halfW + MARGIN, [&]( int aCell, int ) { wayOut[l][aCell] = 1; } );
     }
 
-    for( const PLANE_AREA& a : m_planeAreas )
+    auto planeAreas = [&]( int aTop, int aBottom )
     {
-        if( a.area->Type() == SH_RECT && static_cast<const SHAPE_RECT&>( *a.area ).GetRadius() == 0
-            && a.area->BBox().Intersects( aWindow ) )
+        for( const PLANE_AREA& a : m_planeAreas )
         {
-            // The cells whose centres are in the rectangle, set a row at a time
-            BOX2I r = a.area->BBox();
-            auto  ceilDiv = []( int64_t n ) { return n >= 0 ? ( n + CELL - 1 ) / CELL : -( -n / CELL ); };
-            auto  floorDiv = []( int64_t n ) { return n >= 0 ? n / CELL : -( ( -n + CELL - 1 ) / CELL ); };
-            int   x0 = int( std::max<int64_t>( 0, ceilDiv( int64_t( r.GetLeft() ) - map.origin.x ) ) );
-            int   x1 = int( std::min<int64_t>( map.w - 1, floorDiv( int64_t( r.GetRight() ) - map.origin.x ) ) );
-            int   y0 = int( std::max<int64_t>( 0, ceilDiv( int64_t( r.GetTop() ) - map.origin.y ) ) );
-            int   y1 = int( std::min<int64_t>( map.h - 1, floorDiv( int64_t( r.GetBottom() ) - map.origin.y ) ) );
-
-            for( int y = y0; y <= y1; ++y )
+            if( a.area->Type() == SH_RECT && static_cast<const SHAPE_RECT&>( *a.area ).GetRadius() == 0
+                && a.area->BBox().Intersects( aWindow ) )
             {
-                uint8_t* row = &map.planeLevel[a.layer][size_t( y ) * map.w];
+                // The cells whose centres are in the rectangle, set a row at a time
+                BOX2I r = a.area->BBox();
+                auto  ceilDiv = []( int64_t n ) { return n >= 0 ? ( n + CELL - 1 ) / CELL : -( -n / CELL ); };
+                auto  floorDiv = []( int64_t n ) { return n >= 0 ? n / CELL : -( ( -n + CELL - 1 ) / CELL ); };
+                int   x0 = int( std::max<int64_t>( 0, ceilDiv( int64_t( r.GetLeft() ) - map.origin.x ) ) );
+                int   x1 = int( std::min<int64_t>( map.w - 1, floorDiv( int64_t( r.GetRight() ) - map.origin.x ) ) );
+                int   y0 = int( std::max<int64_t>( aTop, ceilDiv( int64_t( r.GetTop() ) - map.origin.y ) ) );
+                int   y1 = int( std::min<int64_t>( aBottom - 1, floorDiv( int64_t( r.GetBottom() ) - map.origin.y ) ) );
 
-                for( int x = x0; x <= x1; ++x )
-                    row[x] = std::max( row[x], a.level );
+                for( int y = y0; y <= y1; ++y )
+                {
+                    uint8_t* row = &map.planeLevel[a.layer][size_t( y ) * map.w];
+
+                    for( int x = x0; x <= x1; ++x )
+                        row[x] = std::max( row[x], a.level );
+                }
+            }
+            else if( a.area->BBox().Intersects( aWindow ) )
+            {
+                map.ForCells( *a.area, 1,
+                              [&]( int aCell, int )
+                              {
+                                  uint8_t& lv = map.planeLevel[a.layer][aCell];
+                                  lv = std::max( lv, a.level );
+                              }, aTop, aBottom );
             }
         }
-        else if( a.area->BBox().Intersects( aWindow ) )
-        {
-            map.ForCells( *a.area, 1,
-                          [&]( int aCell, int )
-                          {
-                              uint8_t& lv = map.planeLevel[a.layer][aCell];
-                              lv = std::max( lv, a.level );
-                          } );
-        }
-    }
+    };
 
-    for( const OBSTACLE& o : m_obstacles )
+    // Most of the time goes here, so the rows are shared out: no two threads write the same cell
+    auto obstacles = [&]( int aTop, int aBottom )
     {
-        int trackReach = o.track < 0 ? 0 : o.track + MARGIN + halfW + ( o.copper ? ROOM : 0 );
-        int viaReach = o.via < 0 ? 0 : o.via + MARGIN + halfV;
-        int viaRoom = o.pad && o.via >= 0 ? viaReach + VIA_ROOM : viaReach;
-        bool hug = o.track >= 0 && o.copper && !o.pad && o.shape->Type() == SH_SEGMENT;
-        int  reach = std::max( hug ? trackReach + HUG_BAND : trackReach, viaRoom );
+        planeAreas( aTop, aBottom );
 
-        if( !BOX2I( o.box ).Inflate( reach ).Intersects( aWindow ) )
-            continue;
-
-        // Copper on one layer couples into a track right over or under it on another
-        if( o.under )
+        for( const OBSTACLE& o : m_obstacles )
         {
-            map.ForCells( *o.shape, halfW,
-                          [&]( int aCell, int )
-                          {
-                              for( size_t l = 0; l < layers; ++l )
-                                  map.under[l][aCell] |= l != size_t( o.layer );
-                          } );
-        }
+            int trackReach = o.track < 0 ? 0 : o.track + MARGIN + halfW + ( o.copper ? ROOM : 0 );
+            int viaReach = o.via < 0 ? 0 : o.via + MARGIN + halfV;
+            int viaRoom = o.pad && o.via >= 0 ? viaReach + VIA_ROOM : viaReach;
+            bool hug = o.track >= 0 && o.copper && !o.pad && o.shape->Type() == SH_SEGMENT;
+            int  reach = std::max( hug ? trackReach + HUG_BAND : trackReach, viaRoom );
 
-        // A rip-up search may cross rippable copper, at a cost
-        if( o.soft && aCongestion )
-        {
+            if( !BOX2I( o.box ).Inflate( reach ).Intersects( aWindow ) )
+                continue;
+
+            // Copper on one layer couples into a track right over or under it on another
+            if( o.under )
+            {
+                map.ForCells( *o.shape, halfW,
+                              [&]( int aCell, int )
+                              {
+                                  for( size_t l = 0; l < layers; ++l )
+                                      map.under[l][aCell] |= l != size_t( o.layer );
+                              }, aTop, aBottom );
+            }
+
+            // A rip-up search may cross rippable copper, at a cost
+            if( o.soft && aCongestion )
+            {
+                map.ForCells( *o.shape, reach,
+                              [&]( int aCell, int aDist )
+                              {
+                                  if( aDist < o.track + MARGIN + halfW )
+                                      map.soft[o.layer][aCell] = 1;
+
+                                  if( aDist < viaReach )
+                                      map.viaSoft[aCell] = 1;
+                              }, aTop, aBottom );
+                continue;
+            }
+
             map.ForCells( *o.shape, reach,
                           [&]( int aCell, int aDist )
                           {
-                              if( aDist < o.track + MARGIN + halfW )
-                                  map.soft[o.layer][aCell] = 1;
+                              if( o.track >= 0 )
+                              {
+                                  int     base = o.track + MARGIN;
+                                  uint8_t state = aDist < base + halfN   ? BLOCKED
+                                                  : aDist < base + halfW ? NECK_CELL
+                                                  : aDist < trackReach   ? ROOM_CELL
+                                                                         : FREE;
+                                  uint8_t& cell = map.track[o.layer][aCell];
+                                  cell = std::max( cell, state );
 
-                              if( aDist < viaReach )
-                                  map.viaSoft[aCell] = 1;
-                          } );
-            continue;
+                                  if( hug && aDist >= trackReach && aDist < trackReach + HUG_BAND )
+                                      map.hug[o.layer][aCell] = 1;
+                              }
+
+                              if( o.via >= 0 && aDist < viaReach )
+                                  map.via[aCell] = 1;
+                              else if( aDist < viaRoom && !map.via[aCell] )
+                                  map.via[aCell] = 2;
+                          }, aTop, aBottom );
         }
+    };
 
-        map.ForCells( *o.shape, reach,
-                      [&]( int aCell, int aDist )
-                      {
-                          if( o.track >= 0 )
-                          {
-                              int     base = o.track + MARGIN;
-                              uint8_t state = aDist < base + halfN   ? BLOCKED
-                                              : aDist < base + halfW ? NECK_CELL
-                                              : aDist < trackReach   ? ROOM_CELL
-                                                                     : FREE;
-                              uint8_t& cell = map.track[o.layer][aCell];
-                              cell = std::max( cell, state );
-
-                              if( hug && aDist >= trackReach && aDist < trackReach + HUG_BAND )
-                                  map.hug[o.layer][aCell] = 1;
-                          }
-
-                          if( o.via >= 0 && aDist < viaReach )
-                              map.via[aCell] = 1;
-                          else if( aDist < viaRoom && !map.via[aCell] )
-                              map.via[aCell] = 2;
-                      } );
-    }
+    GetKiCadThreadPool().submit_blocks( 0, map.h, obstacles ).wait();
 
     // Plane layers: no track for a signal, none under a fast net for power; vias still pass
     for( size_t l = 0; l < layers; ++l )
@@ -1486,43 +1502,68 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         }
     }
 
-    // A plain flood fill first: it proves a window hopeless far faster than an exhaustive A*
-    std::vector<uint8_t> seen( target.size(), 0 );
-    std::vector<int>     queue( starts );
+    // A plain flood fill first, back from the goals and one via at a time.  It proves a window hopeless far faster than
+    // an exhaustive A*, and tells how many vias are left at least from each cell; those it has not come to by the time
+    // it meets a start have no fewer than that start
+    constexpr uint8_t    UNSEEN = std::numeric_limits<uint8_t>::max();
+    std::vector<uint8_t> viasLeft( target.size(), UNSEEN );
+    std::vector<uint8_t> closed( target.size(), 0 );
+    std::vector<int>     later; ///< a via away from the cells flooded so far
+    uint8_t              level = 0;
     bool                 reachable = false;
 
     for( int s : starts )
-        seen[s] = 1;
+        closed[s] = 1;
 
-    for( size_t q = 0; q < queue.size() && !reachable; ++q )
+    for( size_t node = 0; node < target.size(); ++node )
     {
-        int    node = queue[q];
-        int    cell = int( node % plane );
-        size_t l = node / plane;
-        int    x = cell % map.w;
-        int    y = cell / map.w;
+        if( target[node] )
+            later.push_back( int( node ) );
+    }
 
-        reachable = target[node];
+    while( !later.empty() )
+    {
+        std::vector<int> queue;
 
-        auto visit = [&]( size_t aLayer, int aCell )
+        auto visit = [&]( int aNode )
         {
-            size_t next = aLayer * plane + aCell;
-
-            if( !seen[next] && passable( aLayer, aCell ) )
+            if( viasLeft[aNode] == UNSEEN && ( closed[aNode] || passable( aNode / plane, int( aNode % plane ) ) ) )
             {
-                seen[next] = 1;
-                queue.push_back( int( next ) );
+                viasLeft[aNode] = level;
+                queue.push_back( aNode );
             }
         };
 
-        for( int d = 0; d < 8; ++d )
+        for( int node : std::exchange( later, {} ) )
+            visit( node );
+
+        for( size_t q = 0; q < queue.size() && !reachable; ++q )
         {
-            if( x + DX[d] >= 0 && y + DY[d] >= 0 && x + DX[d] < map.w && y + DY[d] < map.h )
-                visit( l, ( y + DY[d] ) * map.w + x + DX[d] );
+            int    node = queue[q];
+            int    cell = int( node % plane );
+            size_t l = node / plane;
+            int    x = cell % map.w;
+            int    y = cell / map.w;
+
+            reachable = closed[node];
+
+            for( int d = 0; d < 8; ++d )
+            {
+                if( x + DX[d] >= 0 && y + DY[d] >= 0 && x + DX[d] < map.w && y + DY[d] < map.h )
+                    visit( int( l * plane + ( y + DY[d] ) * map.w + x + DX[d] ) );
+            }
+
+            for( size_t l2 = 0; l2 < layers && map.via[cell] != 1; ++l2 )
+            {
+                if( viasLeft[l2 * plane + cell] == UNSEEN )
+                    later.push_back( int( l2 * plane + cell ) );
+            }
         }
 
-        for( size_t l2 = 0; l2 < layers && map.via[cell] != 1; ++l2 )
-            visit( l2, cell );
+        if( reachable )
+            break;
+
+        level = std::min<uint8_t>( level + 1, UNSEEN - 1 );
     }
 
     if( !reachable )
@@ -1556,18 +1597,24 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
     using ENTRY = std::pair<float, int>;
     std::priority_queue<ENTRY, std::vector<ENTRY>, std::greater<ENTRY>> open;
 
+    const auto viasOf = [&]( int aNode ) { return std::min( viasLeft[aNode], level ) * VIA_COST * m_viaScale; };
+
     // Weighted A* need not reopen a cell it has expanded; doing so only multiplies the work
-    std::vector<uint8_t>& closed = seen;
     std::fill( closed.begin(), closed.end(), 0 );
 
     auto relax = [&]( int aNode, int aFrom, float aCost, int aDir )
     {
         if( !closed[aNode] && aCost < cost[aNode] )
         {
+            const float ahead = heuristic( int( aNode % plane ) );
+
+            if( aCost + viasOf( aNode ) + ( 1 - HUG_DISCOUNT ) * ahead >= aMost )
+                return;
+
             cost[aNode] = aCost;
             parent[aNode] = aFrom;
             dir[aNode] = int8_t( aDir );
-            open.push( { aCost + GREED * heuristic( int( aNode % plane ) ), aNode } );
+            open.push( { aCost + viasOf( aNode ) + GREED * ahead, aNode } );
         }
     };
 
@@ -1591,7 +1638,7 @@ NET_ROUTE NET_ROUTER::routeIn( BOARD_CONNECTED_ITEM& aFrom, const VECTOR2I& aFro
         int    cell = int( node % plane );
         size_t l = node / plane;
 
-        if( closed[node] || f > cost[node] + GREED * heuristic( cell ) + 1e-3f )
+        if( closed[node] || f > cost[node] + viasOf( node ) + GREED * heuristic( cell ) + 1e-3f )
             continue;
 
         closed[node] = 1;

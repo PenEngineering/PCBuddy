@@ -22,6 +22,7 @@
  * own tracks must fit the mesh).  Without the variable the cases do nothing.
  */
 
+#include <boost/test/data/test_case.hpp>
 #include <qa_utils/wx_utils/unit_test_utils.h>
 #include <pcbnew_utils/board_file_utils.h>
 
@@ -117,6 +118,14 @@ BOOST_AUTO_TEST_CASE( PasteOpeningsAndPadsInsidePadsWallNothingIn )
     }
 
     BOOST_CHECK_EQUAL( checked, 1 );
+
+    // Mapped in part, the mesh has what lies there and nothing of the rest
+    const TOPO_MESH part( board, {}, TOPO_MESH::SAMPLE, BOX2I( VECTOR2I( -3 * MM, -6 * MM ), VECTOR2I( 12 * MM, 12 * MM ) ) );
+    auto            has = [&]( int aX, int aY ) { return std::ranges::any_of( part.Nodes(), [&]( const TOPO_NODE& n ) { return n.layers.any() && n.pos == VECTOR2I( aX * MM, aY * MM ); } ); };
+
+    BOOST_CHECK( has( 0, 0 ) && has( 6, 0 ) );
+    BOOST_CHECK( !has( -8, -8 ) && !has( 8, 8 ) );
+    BOOST_CHECK( !part.Edges().empty() );
 }
 
 
@@ -307,23 +316,74 @@ BOOST_AUTO_TEST_CASE( ClearanceOfTheNetclassCountsWhereTheBoardAsksLess )
 }
 
 
-BOOST_AUTO_TEST_CASE( TheEdgeAndHolesAskTheirOwnRoom )
+BOOST_AUTO_TEST_CASE( NoViaFindsAPlaceOnAPadOfItsOwnNet )
+{
+    // Two pads of one net side by side, a via does not fit between them; one beside the pair has the room
+    const int    NET = 1, VIA = pcbIUScale.mmToIU( 0.5 ), CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const double SIDE = 1.0, NEAR = 1.2, FAR = 6.0; // mm
+
+    BOARD board;
+    board.SetCopperLayerCount( 2 );
+
+    auto at = []( double aX, double aY ) { return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) ); };
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+    NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxS( "N1" ), NET );
+    board.Add( net );
+
+    for( double x : { 0.0, NEAR, FAR } )
+    {
+        PAD* pad = new PAD( fp );
+        pad->SetAttribute( PAD_ATTRIB::SMD );
+        pad->SetLayerSet( LSET( { F_Cu } ) );
+        pad->SetSize( PADSTACK::ALL_LAYERS, at( SIDE, SIDE ) );
+        pad->SetNet( net );
+        pad->SetPosition( at( x, 0 ) );
+        fp->Add( pad );
+    }
+
+    const TOPO_MESH                          mesh( board );
+    const std::vector<std::vector<VIA_SPOT>> spots = mesh.ViaSpots( VIA, CLEARANCE );
+
+    auto takes = [&]( double aFrom, double aTo )
+    {
+        for( size_t e = 0; e < mesh.Edges().size(); ++e )
+        {
+            const VECTOR2I a = mesh.Nodes()[mesh.Edges()[e].a].pos, b = mesh.Nodes()[mesh.Edges()[e].b].pos;
+
+            if( std::minmax( a.x, b.x ) == std::minmax( at( aFrom, 0 ).x, at( aTo, 0 ).x ) && a.y == 0 && b.y == 0 )
+                return std::ranges::any_of( spots[e], []( const VIA_SPOT& s ) { return s.net == 0 || s.net == NET; } );
+        }
+
+        BOOST_FAIL( "no edge between the pads" );
+        return false;
+    };
+
+    BOOST_CHECK( !takes( 0, NEAR ) );
+    BOOST_CHECK( takes( NEAR, FAR ) );
+}
+
+
+BOOST_DATA_TEST_CASE( TheEdgeAndHolesAskTheirOwnRoom, boost::unit_test::data::make( { 0, 300000 } ), lineWidth )
 {
     // The board wants more room at its edge and at holes than tracks keep from each other
     BOARD                  board;
     BOARD_DESIGN_SETTINGS& settings = board.GetDesignSettings();
     const int              MM = pcbIUScale.mmToIU( 1 );
     const int              CLEARANCE = pcbIUScale.mmToIU( 0.15 );
-    const int              EDGE = pcbIUScale.mmToIU( 0.25 );
+    const int              RULE = pcbIUScale.mmToIU( 0.25 );
+    const int              EDGE = RULE + lineWidth / 2; // from the side of the line that draws it
     const int              HOLE = pcbIUScale.mmToIU( 0.2 );
     const int              TOLERANCE = 10; // nm
 
     settings.m_NetSettings->GetDefaultNetclass()->SetClearance( CLEARANCE );
-    settings.m_CopperEdgeClearance = EDGE;
+    settings.m_CopperEdgeClearance = RULE;
     settings.m_HoleClearance = HOLE;
 
     PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
     outline->SetLayer( Edge_Cuts );
+    outline->SetWidth( lineWidth );
     outline->SetStart( { 0, 0 } );
     outline->SetEnd( { 10 * MM, 10 * MM } );
     board.Add( outline );

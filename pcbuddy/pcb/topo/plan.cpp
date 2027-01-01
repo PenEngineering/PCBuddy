@@ -252,7 +252,7 @@ std::vector<BUNDLE> FindBundles( BOARD& aBoard, int aReach, int aMinLink, size_t
 }
 
 
-std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths )
+std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths, const std::optional<BOX2I>& aWindow )
 {
     std::set<int> planes;
 
@@ -337,7 +337,7 @@ std::vector<BUNDLE> FindBuses( BOARD& aBoard, const PART_LENGTHS& aLengths )
         int      net = pads[i]->GetNetCode();
         VECTOR2I p = pads[i]->GetPosition();
 
-        if( net > 0 && !planes.count( net ) && seen.insert( { net, p.x, p.y } ).second )
+        if( net > 0 && !planes.count( net ) && ( !aWindow || aWindow->Contains( p ) ) && seen.insert( { net, p.x, p.y } ).second )
             pins[net].push_back( { p, row[i] } );
     }
 

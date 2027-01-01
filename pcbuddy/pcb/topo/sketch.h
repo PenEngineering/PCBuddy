@@ -91,9 +91,10 @@ void BridgeRoads( std::vector<GIVEN_ROAD>& aRoads, int aWidth, int aClearance );
 /**
  * The corners that lanes on their roads turn round, and the layer of each: where the roads that share nets,
  * taken together, bend inwards.  A lane drawn as short as it goes would cut them.  A corner on a road
- * of other nets is left out: it would stand in the way of the lanes there.
+ * of other nets is left out: it would stand in the way of the lanes there.  So is a gentle one with pins of the
+ * road's own links in the bend, which join the road past it.
  */
-std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> RoadTurns( const std::vector<GIVEN_ROAD>& aRoads, int aWidth, int aClearance );
+std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> RoadTurns( const std::vector<GIVEN_ROAD>& aRoads, const std::vector<BUNDLE>& aLinks, int aWidth, int aClearance );
 
 
 /// The lanes that the nets of the roads got.
@@ -108,6 +109,8 @@ struct LANES_GIVEN
 
     std::vector<std::array<LSET, 2>>             pins;      ///< given: by link and end, the layers of the pin there, which may have its via beside it
     std::vector<std::array<const PAD*, 2>>       pads;      ///< given: by link and end, the pad there, if any
+    bool                                         draft = false; ///< given: only lay the links and let each ask once for room, as for finding out where they leave their pins; no more tidying
+    bool                                         last = true;   ///< given: no round follows, so take links up in groups to make the whole cheaper
     std::vector<std::vector<std::map<int, int>>> lanes;     ///< by road, leg and net, as GIVEN_ROAD::LEG::lanes
     std::vector<std::vector<VECTOR2I>>           junctions; ///< by link, where it changes from a lane to one on another layer: they cross there
     std::vector<std::array<SHAPE_LINE_CHAIN, 2>> entries;   ///< by link and end, the lane it gets on to from a pin on another layer beside it; empty for others
@@ -129,11 +132,13 @@ struct LANES_GIVEN
  *              and each turns off it near where it goes
  * @param aRoads a link of a net with a road runs on that road only, but for getting to it from its pins
  * @param aFound takes the lanes the nets got on the roads, if given
+ * @param aCrew how many threads plan; the plan is the same with any number.  0 takes as many as the machine has
  * @return one plan per link, in the order given; .found is false where no way exists
  */
 std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aLinks, int aClearance,
                                     int aVia, const std::vector<bool>& aPlane = {},
                                     const std::vector<std::vector<size_t>>& aRows = {},
-                                    const std::vector<GIVEN_ROAD>& aRoads = {}, LANES_GIVEN* aFound = nullptr );
+                                    const std::vector<GIVEN_ROAD>& aRoads = {}, LANES_GIVEN* aFound = nullptr,
+                                    int aCrew = 0 );
 
 #endif

@@ -38,16 +38,23 @@
 #include <pcbuddy/pcb/net_router.h>
 #include <pcbuddy/pcb/topo/draw_plan.h>
 #include <pcbuddy/pcb/topo/lanes.h>
+#include <pcbuddy/pcb/topo/ball_vias.h>
 #include <pcbuddy/pcb/topo/pin_rows.h>
 #include <pcbuddy/pcb/topo/roads.h>
 #include <pcbuddy/pcb/topo/room_map.h>
 #include <pcbuddy/pcb/topo/sketch.h>
+#include <pcbuddy/pcb/topo/team.h>
 #include <pcbuddy/pcb/topo/topo_mesh.h>
+#include <project/net_settings.h>
 #include <settings/settings_manager.h>
 #include <wx/filename.h>
 #include <zone.h>
 
+#include <thread>
+#include <atomic>
+#include <chrono>
 #include <iostream>
+#include <random>
 
 
 static std::unique_ptr<BOARD> labBoard()
@@ -366,6 +373,13 @@ BOOST_AUTO_TEST_CASE( BusJoinsARowOfPinsToAColumnOfSmallParts )
 
     for( size_t i = 1; i < buses[0].from.size(); ++i )
         BOOST_CHECK_EQUAL( buses[0].from[i].y - buses[0].from[i - 1].y, step );
+
+    // Of a part of the board only the links that lie in it are planned
+    const VECTOR2I corner( pcbIUScale.mmToIU( -1 ), pcbIUScale.mmToIU( -1 ) );
+    buses = FindBuses( board, {}, BOX2I( corner, VECTOR2I( pcbIUScale.mmToIU( 21 ), pcbIUScale.mmToIU( 4 ) ) ) );
+
+    BOOST_REQUIRE_EQUAL( buses.size(), 1 );
+    BOOST_CHECK_EQUAL( buses[0].nets.size(), 2 );
 }
 
 
@@ -849,7 +863,7 @@ BOOST_AUTO_TEST_CASE( RoadsTurnRoundTheirOwnCornersOnly )
 
     const GIVEN_ROAD bent{ { 1 }, { { F_Cu, SHAPE_LINE_CHAIN( { at( 0, 0 ), at( 20, 0 ), at( 20, 20 ) } ) } } };
 
-    const auto alone = RoadTurns( { bent }, WIDTH, CLEARANCE );
+    const auto alone = RoadTurns( { bent }, {}, WIDTH, CLEARANCE );
     BOOST_REQUIRE_EQUAL( alone.size(), 1 );
 
     // The inner corner is on the side the road bends to
@@ -862,8 +876,34 @@ BOOST_AUTO_TEST_CASE( RoadsTurnRoundTheirOwnCornersOnly )
         return GIVEN_ROAD{ { 2 }, { { aLayer, SHAPE_LINE_CHAIN( { alone[0].first - along, alone[0].first + along } ) } } };
     };
 
-    BOOST_CHECK( !std::ranges::count( RoadTurns( { bent, passing( F_Cu ) }, WIDTH, CLEARANCE ), alone[0] ) );
-    BOOST_CHECK( std::ranges::count( RoadTurns( { bent, passing( B_Cu ) }, WIDTH, CLEARANCE ), alone[0] ) );
+    BOOST_CHECK( !std::ranges::count( RoadTurns( { bent, passing( F_Cu ) }, {}, WIDTH, CLEARANCE ), alone[0] ) );
+    BOOST_CHECK( std::ranges::count( RoadTurns( { bent, passing( B_Cu ) }, {}, WIDTH, CLEARANCE ), alone[0] ) );
+}
+
+
+// A pin in the bend of its road joins it past the corner: a point to turn round there would press the whole road outwards
+BOOST_AUTO_TEST_CASE( RoadDoesNotTurnRoundACornerItsPinsLieIn )
+{
+    const int WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    auto turns = [&]( const VECTOR2I& aBend, int aNet, const VECTOR2I& aPin )
+    {
+        const GIVEN_ROAD road{ { 1, 2 }, { { F_Cu, SHAPE_LINE_CHAIN( { at( 20, 0 ), aBend, at( 10, 40 ) } ) } } };
+        return RoadTurns( { road }, { { { aNet }, { aPin }, { at( 10, 39 ) }, { WIDTH } } }, WIDTH, CLEARANCE ).size();
+    };
+
+    const VECTOR2I gentle = at( 10, 10 ), square = at( 10, 0 );
+
+    BOOST_CHECK_EQUAL( turns( gentle, 2, at( 19, 4 ) ), 0 );
+    BOOST_CHECK_EQUAL( turns( gentle, 2, at( 15, 2 ) ), 1 ); // on the other side of the road
+    BOOST_CHECK_EQUAL( turns( gentle, 3, at( 19, 4 ) ), 1 ); // of another net
+    BOOST_CHECK_EQUAL( turns( square, 2, at( 15, 4 ) ), 1 );
 }
 
 
@@ -1037,6 +1077,78 @@ BOOST_AUTO_TEST_CASE( DrawnLanesRunOneViaApart )
 
             if( narrow )
                 BOOST_CHECK_LT( pitch, VIA + CLEARANCE );
+        }
+    }
+}
+
+
+/// A via goes through every layer: it needs room beside the tracks on those that the link does not run on, planes too.
+BOOST_DATA_TEST_CASE( SketchPutsNoViaOnATrackOfALayerBetween, boost::unit_test::data::make( { false, true } ), plane )
+{
+    const int NET_LINK = 1, NET_TRACK = 2;
+    const int WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int VIA = pcbIUScale.mmToIU( 0.5 );
+
+    BOARD board;
+    board.SetCopperLayerCount( 4 );
+
+    auto at = []( double aX, double aY ) { return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) ); };
+
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 30, 10 ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    std::map<int, NETINFO_ITEM*> nets;
+
+    for( int code : { NET_LINK, NET_TRACK } )
+        board.Add( nets[code] = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), code ), code ) );
+
+    const VECTOR2I from = at( 10, 5 ), to = at( 20, 5 );
+
+    for( const auto& [pos, layer] : { std::pair( from, F_Cu ), std::pair( to, B_Cu ) } )
+    {
+        PAD* pad = new PAD( fp );
+        pad->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+        pad->SetAttribute( PAD_ATTRIB::SMD );
+        pad->SetLayerSet( LSET( { layer } ) );
+        pad->SetSize( PADSTACK::ALL_LAYERS, at( 0.4, 0.4 ) );
+        pad->SetNet( nets[NET_LINK] );
+        pad->SetPosition( pos );
+        fp->Add( pad );
+    }
+
+    // Tracks side by side with no room for a via between them, all the way from one pad to the other and past both
+    for( double x = 8; x <= 22; x += 0.5 )
+    {
+        PCB_TRACK* track = new PCB_TRACK( &board );
+        track->SetStart( at( x, 1 ) );
+        track->SetEnd( at( x, 9 ) );
+        track->SetLayer( In2_Cu );
+        track->SetWidth( WIDTH );
+        track->SetNet( nets[NET_TRACK] );
+        board.Add( track );
+    }
+
+    const std::vector<BUNDLE>     links{ { { NET_LINK }, { from }, { to }, { WIDTH } } };
+    TOPO_MESH                     mesh( board );
+    const std::vector<TOPO_PLAN>  plans = RouteSketch( mesh, links, CLEARANCE, VIA, { false, plane, plane, false } );
+    const std::vector<DRAWN_LINK> drawn = DrawPlan( mesh, links, plans, CLEARANCE, VIA );
+
+    BOOST_REQUIRE( plans[0].found );
+    BOOST_REQUIRE( !drawn[0].vias.empty() );
+
+    for( const VECTOR2I& via : drawn[0].vias )
+    {
+        for( PCB_TRACK* track : board.Tracks() )
+        {
+            BOOST_TEST( SEG( track->GetStart(), track->GetEnd() ).Distance( via ) + 1 >= VIA / 2 + CLEARANCE + WIDTH / 2,
+                        "via at " << via.x << "," << via.y << " on the track at " << track->GetStart().x );
         }
     }
 }
@@ -1501,6 +1613,378 @@ BOOST_AUTO_TEST_CASE( NetLeavesAJoinedRoadWhereItsOwnDoes )
     }
 }
 
+
+// Where a bus turns a corner over a gap between two roads its lanes do it on a slant.  A net that leaves the bus there on
+// a slant of its own stays outside them: a lane with a square corner would cut across it
+BOOST_AUTO_TEST_CASE( LanesTurnASquareCornerOnASlant )
+{
+    const int NETS = 3;
+    const int WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int VIA = pcbIUScale.mmToIU( 0.5 );
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    BOARD      board;
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 50, 50 ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    std::vector<BUNDLE> links;
+    std::vector<int>    nets;
+
+    auto link = [&]( const VECTOR2I& aFrom, const VECTOR2I& aTo )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), int( nets.size() ) ) );
+        board.Add( net );
+
+        for( const VECTOR2I& pos : { aFrom, aTo } )
+        {
+            ::PAD* p = new ::PAD( fp );
+            p->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+            p->SetAttribute( PAD_ATTRIB::SMD );
+            p->SetLayerSet( LSET( { F_Cu } ) );
+            p->SetSize( PADSTACK::ALL_LAYERS, at( 0.4, 0.4 ) );
+            p->SetNet( net );
+            p->SetPosition( pos );
+            fp->Add( p );
+        }
+
+        links.push_back( { { net->GetNetCode() }, { aFrom }, { aTo }, { WIDTH } } );
+        nets.push_back( net->GetNetCode() );
+    };
+
+    for( int i = 0; i < NETS; ++i )
+        link( at( 4, 15 + i ), at( 27 - i, 46 ) );
+
+    const std::vector<GIVEN_ROAD> roads = {
+        { nets, { { F_Cu, SHAPE_LINE_CHAIN( { at( 6, 16 ), at( 24, 16 ) } ) } } },
+        { nets, { { F_Cu, SHAPE_LINE_CHAIN( { at( 26, 18 ), at( 26, 42 ) } ) } } }
+    };
+
+    TOPO_MESH   mesh( board );
+    LANES_GIVEN found;
+    RouteSketch( mesh, links, CLEARANCE, VIA, {}, {}, roads, &found );
+
+    for( int net : nets )
+    {
+        std::vector<SHAPE_LINE_CHAIN> ways;
+
+        for( const LANES_GIVEN::LINE& line : found.lines )
+        {
+            if( line.net == net )
+                ways.push_back( line.way );
+        }
+
+        BOOST_REQUIRE_EQUAL( ways.size(), 2 );
+        BOOST_REQUIRE_EQUAL( ways[0].CLastPoint(), ways[1].CPoint( 0 ) );
+        ways[0].Append( ways[1] );
+
+        for( int s = 1; s < ways[0].SegmentCount(); ++s )
+        {
+            const SEG in = ways[0].CSegment( s - 1 ), out = ways[0].CSegment( s );
+            BOOST_CHECK_GT( VECTOR2D( in.B - in.A ).Resize( 1.0 ).Dot( VECTOR2D( out.B - out.A ).Resize( 1.0 ) ), 0.5 );
+        }
+    }
+}
+
+
+// A net leaves the others early by a road of its own, and that comes back beside them farther along.  It is still the
+// first to leave, and lies on the side it leaves to: not inside those that leave there later
+BOOST_AUTO_TEST_CASE( NetWhoseRoadComesBackLiesWhereItLeaves )
+{
+    const int WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int VIA = pcbIUScale.mmToIU( 0.5 );
+    const int LATER = 2; // these leave after the first net
+    const int STAY = 3; // and these go on to the end of the road
+    const int NETS = 1 + LATER + STAY;
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    BOARD      board;
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 50, 50 ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    std::vector<BUNDLE> links;
+    std::vector<int>    nets;
+
+    auto link = [&]( const VECTOR2I& aFrom, const VECTOR2I& aTo, PCB_LAYER_ID aFirst = B_Cu )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), int( nets.size() ) ) );
+        board.Add( net );
+
+        for( const VECTOR2I& pos : { aFrom, aTo } )
+        {
+            ::PAD* p = new ::PAD( fp );
+            p->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+            p->SetAttribute( PAD_ATTRIB::SMD );
+            p->SetLayerSet( LSET( { pos == aFrom ? aFirst : B_Cu } ) );
+            p->SetSize( PADSTACK::ALL_LAYERS, at( 0.4, 0.4 ) );
+            p->SetNet( net );
+            p->SetPosition( pos );
+            fp->Add( p );
+        }
+
+        links.push_back( { { net->GetNetCode() }, { aFrom }, { aTo }, { WIDTH } } );
+        nets.push_back( net->GetNetCode() );
+    };
+
+    link( at( 20, 3 ), at( 35, 38 ), F_Cu );
+
+    for( int i = 0; i < LATER; ++i )
+        link( at( 25 + i, 3 ), at( 6, 27 + i ) );
+
+    for( int i = 0; i < STAY; ++i )
+        link( at( 25 + LATER + i, 3 ), at( 24 + i, 47 ) );
+
+    std::vector<GIVEN_ROAD> roads = {
+        { { nets[3], nets[4], nets[5] }, { { B_Cu, SHAPE_LINE_CHAIN( { at( 25, 5 ), at( 25, 44 ) } ) } } },
+        { { nets[1], nets[2] }, { { B_Cu, SHAPE_LINE_CHAIN( { at( 25, 5 ), at( 25, 27 ), at( 8, 27 ) } ) } } },
+        { { nets[0] }, { { B_Cu, SHAPE_LINE_CHAIN( { at( 25, 5 ), at( 25, 12 ) } ) } } },
+        { { nets[0] }, { { F_Cu, SHAPE_LINE_CHAIN( { at( 24.6, 12 ), at( 12, 12 ), at( 12, 38 ), at( 34, 38 ) } ) } } }
+    };
+
+    JoinRoads( roads, LanePitch( WIDTH, CLEARANCE, VIA ) );
+
+    TOPO_MESH   mesh( board );
+    LANES_GIVEN found;
+    RouteSketch( mesh, links, CLEARANCE, VIA, {}, {}, roads, &found );
+
+    // Where the lanes cross the height of the first piece of road all of them run on
+    const SEG        across( at( 15, 9 ), at( 35, 9 ) );
+    std::vector<int> places( NETS, 0 );
+
+    for( const LANES_GIVEN::LINE& line : found.lines )
+    {
+        std::vector<SHAPE_LINE_CHAIN::INTERSECTION> hits;
+
+        if( line.way.Intersect( across, hits ) )
+            places[std::ranges::find( nets, line.net ) - nets.begin()] = hits.front().p.x;
+    }
+
+    for( int i = 0; i < NETS; ++i )
+        BOOST_REQUIRE_GT( places[i], 0 );
+
+    for( int i = 1; i < NETS; ++i )
+        BOOST_CHECK_LT( places[0], places[i] );
+}
+
+
+// A board with the pins of a few nets on it and the lanes the nets get on given roads
+struct LANE_ORDER_BOARD
+{
+    const int WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int VIA = pcbIUScale.mmToIU( 0.5 );
+
+    BOARD               board;
+    FOOTPRINT*          fp;
+    std::vector<BUNDLE> links;
+    LANES_GIVEN         found;
+
+    LANE_ORDER_BOARD( int aNets )
+    {
+        PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+        outline->SetLayer( Edge_Cuts );
+        outline->SetStart( At( 0, 0 ) );
+        outline->SetEnd( At( 50, 50 ) );
+        board.Add( outline );
+        board.Add( fp = new FOOTPRINT( &board ) );
+
+        for( int code = 1; code <= aNets; ++code )
+            board.Add( new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), code ), code ) );
+    }
+
+    static VECTOR2I At( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    }
+
+    const PAD* Pin( int aNet, double aX, double aY, PCB_LAYER_ID aLayer )
+    {
+        PAD* p = new PAD( fp );
+        p->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+        p->SetAttribute( PAD_ATTRIB::SMD );
+        p->SetLayerSet( LSET( { aLayer } ) );
+        p->SetSize( PADSTACK::ALL_LAYERS, At( 0.4, 0.4 ) );
+        p->SetNetCode( aNet );
+        p->SetPosition( At( aX, aY ) );
+        fp->Add( p );
+        return p;
+    }
+
+    void Link( int aNet, const PAD* aFrom, const PAD* aTo )
+    {
+        links.push_back( { { aNet }, { aFrom->GetPosition() }, { aTo->GetPosition() }, { WIDTH } } );
+        found.pins.push_back( { aFrom->GetLayerSet(), aTo->GetLayerSet() } );
+        found.pads.push_back( { aFrom, aTo } );
+    }
+
+    /// The nets from the top down where their lanes on the front cross aX
+    std::vector<int> Order( const std::vector<GIVEN_ROAD>& aRoads, double aX )
+    {
+        TOPO_MESH mesh( board );
+        RouteSketch( mesh, links, CLEARANCE, VIA, {}, {}, aRoads, &found );
+
+        const SEG                        across( At( aX, 15 ), At( aX, 25 ) );
+        std::vector<std::pair<int, int>> places;
+
+        for( const LANES_GIVEN::LINE& line : found.lines )
+        {
+            std::vector<SHAPE_LINE_CHAIN::INTERSECTION> hits;
+
+            if( line.layer == F_Cu && line.way.Intersect( across, hits ) )
+                places.push_back( { hits.front().p.y, line.net } );
+        }
+
+        std::ranges::sort( places );
+        std::vector<int> order;
+
+        for( const auto& [y, net] : places )
+            order.push_back( net );
+
+        return order;
+    }
+};
+
+
+// Where a bus turns into its next leg and one of its nets also leaves by a road of its own under it, that net lies on the
+// side it leaves to, seen from where the bus goes on
+BOOST_AUTO_TEST_CASE( NetThatForksOffWhereItsBusTurnsLiesOnThatSide )
+{
+    const int    NETS = 3;
+    const double ROAD_Y = 20, TURN_X = 30, END_X = 40, FAR = 12;
+
+    for( int side : { -1, 1 } ) // the fork goes up, the bus down, or the other way round
+    {
+        for( int forks = 1; forks <= NETS; ++forks )
+        {
+            BOOST_TEST_CONTEXT( "side " << side << " net " << forks )
+            {
+                LANE_ORDER_BOARD b( NETS );
+
+                for( int net = 1; net <= NETS; ++net )
+                {
+                    const PAD* from = b.Pin( net, 5.8 - 0.6 * net, ROAD_Y, F_Cu );
+                    const PAD* to = b.Pin( net, END_X + 1 + net, ROAD_Y - side * ( END_X - TURN_X + 1 + net ), F_Cu );
+                    b.Link( net, from, to );
+
+                    if( net == forks )
+                        b.Link( net, to, b.Pin( net, TURN_X, ROAD_Y + side * ( FAR + 1 ), B_Cu ) );
+                }
+
+                const std::vector<int> order = b.Order(
+                        { { { 1, 2, 3 }, { { F_Cu, SHAPE_LINE_CHAIN( { b.At( 6, ROAD_Y ), b.At( TURN_X, ROAD_Y ) } ) } } },
+                          { { 1, 2, 3 }, { { F_Cu, SHAPE_LINE_CHAIN( { b.At( TURN_X, ROAD_Y ),
+                                                                       b.At( END_X, ROAD_Y - side * ( END_X - TURN_X ) ) } ) } } },
+                          { { forks }, { { B_Cu, SHAPE_LINE_CHAIN( { b.At( TURN_X, ROAD_Y ),
+                                                                     b.At( TURN_X, ROAD_Y + side * FAR ) } ) } } } }, 15 );
+
+                BOOST_REQUIRE_EQUAL( order.size(), size_t( NETS ) );
+                BOOST_CHECK_EQUAL( side < 0 ? order.front() : order.back(), forks );
+            }
+        }
+    }
+}
+
+
+// A net that leaves its bus halfway by roads of its own on another layer has its vias in its own lane there and crosses
+// none: that does not decide where it lies, its pins do
+BOOST_AUTO_TEST_CASE( HopsUnderABusDoNotDecideItsOrder )
+{
+    const int    NETS = 3;
+    const double ROAD_Y = 20, END_X = 44, FAR = 12, STEP = 1.5;
+
+    for( int side : { -1, 1 } ) // the hops go to
+    {
+        LANE_ORDER_BOARD        b( NETS );
+        std::vector<GIVEN_ROAD> roads = {
+            { { 1, 2, 3 }, { { F_Cu, SHAPE_LINE_CHAIN( { b.At( 6, ROAD_Y ), b.At( END_X, ROAD_Y ) } ) } } }
+        };
+
+        for( int net = 1; net <= NETS; ++net )
+        {
+            const PAD* from = b.Pin( net, 4, ROAD_Y + side * ( net - 2 ) * STEP, B_Cu );
+            b.Link( net, from, b.Pin( net, END_X + 1 + net, ROAD_Y, F_Cu ) );
+        }
+
+        // Its other pins hang on the bus by short roads, each linked to the next
+        const PAD* last = nullptr;
+
+        for( double x : { 12.0, 20.0, 28.0, 36.0 } )
+        {
+            const PAD* pin = b.Pin( 1, x, ROAD_Y + side * ( FAR + 1 ), B_Cu );
+            roads.push_back( { { 1 }, { { B_Cu, SHAPE_LINE_CHAIN( { b.At( x, ROAD_Y ), b.At( x, ROAD_Y + side * FAR ) } ) } } } );
+
+            if( last )
+                b.Link( 1, last, pin );
+
+            last = pin;
+        }
+
+        const std::vector<int> order = b.Order( roads, 12 );
+        BOOST_REQUIRE_EQUAL( order.size(), size_t( NETS ) );
+        BOOST_CHECK_EQUAL( side < 0 ? order.back() : order.front(), 1 );
+    }
+}
+
+
+// A net whose roads lead on from its bus, one after the other, to a pin does not leave the bus straight to that pin,
+// whatever way its link found first
+BOOST_AUTO_TEST_CASE( NetLeavesItsBusWhereItsRoadsLeadToThePin )
+{
+    const int    NETS = 3;
+    const double ROAD_Y = 20, END_X = 44, BACK_Y = 34, PIN_X = 20, STEP = 1.5;
+
+    for( int side : { -1, 1 } ) // the roads lead round to
+    {
+        LANE_ORDER_BOARD b( NETS );
+
+        for( int net = 1; net <= NETS; ++net )
+        {
+            const PAD* from = b.Pin( net, 4, ROAD_Y + side * ( net - 2 ) * STEP, B_Cu );
+
+            if( net == 1 )
+            {
+                const PAD* beside = b.Pin( net, PIN_X, ROAD_Y - side * 1.5, B_Cu );
+                b.Link( net, from, beside );
+                b.Link( net, beside, b.Pin( net, PIN_X, ROAD_Y + side * ( BACK_Y - ROAD_Y + 1 ), F_Cu ) );
+            }
+            else
+            {
+                b.Link( net, from, b.Pin( net, PIN_X - 12, ROAD_Y + side * ( BACK_Y - ROAD_Y - net ), F_Cu ) );
+            }
+        }
+
+        const double           back = ROAD_Y + side * ( BACK_Y - ROAD_Y );
+        const std::vector<int> nets = { 1, 2, 3 };
+        const std::vector<int> order = b.Order(
+                { { nets, { { F_Cu, SHAPE_LINE_CHAIN( { b.At( 6, ROAD_Y ), b.At( END_X, ROAD_Y ) } ) } } },
+                  { nets, { { F_Cu, SHAPE_LINE_CHAIN( { b.At( END_X, ROAD_Y ), b.At( END_X, back ) } ) } } },
+                  { nets, { { F_Cu, SHAPE_LINE_CHAIN( { b.At( END_X, back ), b.At( PIN_X - 10, back ) } ) } } } }, 12 );
+
+        BOOST_REQUIRE_EQUAL( order.size(), size_t( NETS ) );
+        BOOST_CHECK_EQUAL( side < 0 ? order.back() : order.front(), 1 );
+    }
+}
 
 // Nets that share another road too stay neighbours: one that only comes along for a while does not lie between them,
 // though its pins would have it there
@@ -2352,6 +2836,98 @@ BOOST_AUTO_TEST_CASE( LaneIsDrawnWhereItRunsWithNothingBesideIt )
         }
 
         BOOST_CHECK_MESSAGE( off < OFF, off / 1e6 << " mm off at " << point / 1e6 );
+    }
+}
+
+
+// A row of pins beside the corner of a road: each net runs on a diagonal to where that meets its lane, all of them side
+// by side.  Square to the road instead, each would run sideways to the corner first
+BOOST_AUTO_TEST_CASE( NetsOfAPinRowJoinTheirRoadOnADiagonal )
+{
+    const int    NETS = 7;
+    const int    WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int    CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int    VIA = pcbIUScale.mmToIU( 0.5 );
+    const int    SIDEWAYS = pcbIUScale.mmToIU( 0.5 ); // less is no more than a corner
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    const std::vector<VECTOR2I> PINS{ at( 12.43, 15.08 ), at( 12.151, 17.487 ), at( 14.34, 17.4 ), at( 15.36, 17.4 ),
+                                      at( 16.63, 17.4 ),  at( 17.9, 17.4 ),  at( 19.17, 17.4 ) };
+
+    BOARD      board;
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 40, 50 ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    std::vector<BUNDLE> links;
+    std::vector<int>    codes;
+
+    for( int i = 0; i < NETS; ++i )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), i + 1 ), i + 1 );
+        board.Add( net );
+
+        const VECTOR2I from = PINS[i], to = at( 7 + i, 46 );
+
+        for( const VECTOR2I& pos : { from, to } )
+        {
+            PAD* p = new PAD( fp );
+            p->SetAttribute( PAD_ATTRIB::SMD );
+            p->SetLayerSet( LSET( { F_Cu } ) );
+            p->SetSize( PADSTACK::ALL_LAYERS, at( 0.5, 0.5 ) );
+            p->SetNet( net );
+            p->SetPosition( pos );
+            fp->Add( p );
+        }
+
+        links.push_back( { { net->GetNetCode() }, { from }, { to }, { WIDTH } } );
+        codes.push_back( net->GetNetCode() );
+    }
+
+    // Other parts to both sides of the road, as on any board
+    for( double y = 24; y <= 44; y += 4 )
+    {
+        for( double x : { 4.0, 15.0, 20.0 } )
+        {
+            PAD* p = new PAD( fp );
+            p->SetAttribute( PAD_ATTRIB::SMD );
+            p->SetLayerSet( LSET( { F_Cu } ) );
+            p->SetSize( PADSTACK::ALL_LAYERS, at( 0.5, 0.5 ) );
+            p->SetPosition( at( x, y ) );
+            fp->Add( p );
+        }
+    }
+
+    const GIVEN_ROAD road{ codes, { { F_Cu, SHAPE_LINE_CHAIN( { at( 13.9955, 15.9959 ), at( 9.9939, 19.9975 ), at( 9.9939, 43 ) } ) } } };
+    TOPO_MESH        mesh( board );
+
+    const std::vector<TOPO_PLAN>  plans = RouteSketch( mesh, links, CLEARANCE, VIA, {}, { { 1, 2, 3, 4, 5, 6 } }, { road } );
+    const std::vector<DRAWN_LINK> drawn = DrawPlan( mesh, links, plans, CLEARANCE, VIA );
+
+    // The first one is no pin of the row
+    for( int i = 1; i < NETS; ++i )
+    {
+        BOOST_REQUIRE( drawn[i].drawn );
+
+        for( const DRAWN_LINK::RUN& run : drawn[i].runs )
+        {
+            for( size_t k = 0; k + 1 < run.points.size(); ++k )
+            {
+                const VECTOR2I way = run.points[k + 1] - run.points[k];
+
+                BOOST_CHECK_MESSAGE( way.y != 0 || std::abs( way.x ) < SIDEWAYS,
+                                     "N" << i + 1 << " goes " << way.x / 1e6 << " mm sideways at " << run.points[k] / 1e6 );
+            }
+        }
     }
 }
 
@@ -3934,6 +4510,239 @@ BOOST_AUTO_TEST_CASE( NetHasALaneOnItsRoadThoughItsFirstWayRunsElsewhere )
 }
 
 
+// The via a net of the road starts at moves to the lane the net gets, so it takes none from the others: they lie side by side
+BOOST_AUTO_TEST_CASE( ViaOfANetOfTheRoadKeepsNoLaneFree )
+{
+    const int    WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int    CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int    VIA = pcbIUScale.mmToIU( 0.5 );
+    const int    PITCH = LanePitch( WIDTH, CLEARANCE, VIA );
+    const double ROAD_Y = 20.0, START = 8.0, END = 42.0, VIA_X = 11.0;
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    BOARD      board;
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 50, 40 ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    NETINFO_ITEM* nets[2];
+
+    for( int n = 0; n < 2; ++n )
+    {
+        nets[n] = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), n + 1 ), n + 1 );
+        board.Add( nets[n] );
+    }
+
+    auto pad = [&]( const VECTOR2I& aAt, NETINFO_ITEM* aNet )
+    {
+        PAD* p = new PAD( fp );
+        p->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+        p->SetAttribute( PAD_ATTRIB::SMD );
+        p->SetLayerSet( LSET( { F_Cu } ) );
+        p->SetSize( PADSTACK::ALL_LAYERS, at( 0.3, 0.3 ) );
+
+        if( aNet )
+            p->SetNet( aNet );
+
+        p->SetPosition( aAt );
+        fp->Add( p );
+    };
+
+    // The second net gets on by a via in the middle of the lane the first one would have
+    const VECTOR2I low = at( 4, ROAD_Y - 0.25 ), lowEnd = at( 46, ROAD_Y - 0.25 );
+    const VECTOR2I start = at( VIA_X, ROAD_Y ) - VECTOR2I( 0, PITCH / 2 ), end = at( 46, ROAD_Y + 0.75 );
+    pad( low, nets[0] );
+    pad( lowEnd, nets[0] );
+    pad( end, nets[1] );
+
+    for( double x = START; x <= END; x += 2 )
+    {
+        pad( at( x, ROAD_Y - 3 ), nullptr );
+        pad( at( x, ROAD_Y + 3 ), nullptr );
+    }
+
+    // Parts leave them only the two lanes in the middle and, for the first net, the one below
+    pad( at( 20, ROAD_Y ) + VECTOR2I( 0, PITCH * 3 / 2 ), nullptr );
+    pad( at( 24, ROAD_Y ) - VECTOR2I( 0, PITCH * 5 / 2 ), nullptr );
+    pad( at( 28, ROAD_Y ) - VECTOR2I( 0, PITCH / 2 ), nets[0] );
+
+    PCB_VIA* via = new PCB_VIA( &board );
+    via->SetPosition( start );
+    via->SetWidth( PADSTACK::ALL_LAYERS, VIA );
+    via->SetDrill( VIA / 2 );
+    via->SetNet( nets[1] );
+    board.Add( via );
+
+    const std::vector<BUNDLE> links{ { { 1 }, { low }, { lowEnd }, { WIDTH } }, { { 2 }, { start }, { end }, { WIDTH } } };
+    const GIVEN_ROAD          road{ { 1, 2 }, { { F_Cu, SHAPE_LINE_CHAIN( { at( START, ROAD_Y ), at( END, ROAD_Y ) } ) } } };
+    TOPO_MESH                 mesh( board );
+    LANES_GIVEN               found;
+    RouteSketch( mesh, links, CLEARANCE, VIA, {}, {}, { road }, &found );
+
+    BOOST_REQUIRE_EQUAL( found.lanes.size(), 1 );
+    BOOST_REQUIRE( found.lanes[0][0].contains( 1 ) && found.lanes[0][0].contains( 2 ) );
+    BOOST_CHECK_EQUAL( std::abs( found.lanes[0][0].at( 2 ) - found.lanes[0][0].at( 1 ) ), 1 );
+}
+
+
+// On any board the ways of two nets, drawn straight from edge to edge, do not cross on a layer: on each edge they stand
+// in the order they were planned in, a via where there is room for it, and none goes over an edge twice
+BOOST_DATA_TEST_CASE( PlannedWaysOfTwoNetsDoNotCross, boost::unit_test::data::make( { 3, 18, 20, 38, 42, 46 } ), seed )
+{
+    const int    WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int    CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int    VIA = pcbIUScale.mmToIU( 0.5 );
+    const int    LINKS = 16, ON_ROAD = 5, PARTS = 24, TRACKS = 8;
+    const double SIZE_X = 30.0, SIZE_Y = 20.0, STEP = 0.5;
+
+    std::mt19937 random( seed );
+    BOARD        board;
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( SIZE_X, SIZE_Y ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    // Pads stand on a grid, no two next to each other
+    std::set<std::pair<int, int>> used;
+
+    auto place = [&]( double aFromX, double aToX )
+    {
+        while( true )
+        {
+            const int x = int( ( aFromX + 1 ) / STEP ) + int( random() % int( ( aToX - aFromX - 2 ) / STEP ) );
+            const int y = int( 1 / STEP ) + int( random() % int( ( SIZE_Y - 2 ) / STEP ) );
+            bool      free = true;
+
+            for( int dx : { -1, 0, 1 } )
+            {
+                for( int dy : { -1, 0, 1 } )
+                    free = free && !used.contains( { x + dx, y + dy } );
+            }
+
+            if( free )
+            {
+                used.emplace( x, y );
+                return at( x * STEP, y * STEP );
+            }
+        }
+    };
+
+    auto pad = [&]( const VECTOR2I& aAt, PCB_LAYER_ID aLayer, NETINFO_ITEM* aNet )
+    {
+        PAD* p = new PAD( fp );
+        p->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+        p->SetAttribute( PAD_ATTRIB::SMD );
+        p->SetLayerSet( LSET( { aLayer } ) );
+        p->SetSize( PADSTACK::ALL_LAYERS, at( 0.4, 0.4 ) );
+
+        if( aNet )
+            p->SetNet( aNet );
+
+        p->SetPosition( aAt );
+        fp->Add( p );
+    };
+
+    std::vector<BUNDLE> links;
+    GIVEN_ROAD          road{ {}, { { F_Cu, SHAPE_LINE_CHAIN( { at( 8, 10 ), at( 15, 10 ), at( 22, 13 ) } ) } } };
+
+    for( int net = 1; net <= LINKS; ++net )
+    {
+        NETINFO_ITEM* info = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), net ), net );
+        board.Add( info );
+
+        const bool     rides = net <= ON_ROAD;
+        const VECTOR2I from = place( 0, rides ? 8 : SIZE_X ), to = place( rides ? 22 : 0, SIZE_X );
+        pad( from, F_Cu, info );
+        pad( to, net % 2 ? F_Cu : B_Cu, info );
+        links.push_back( { { net }, { from }, { to }, { WIDTH } } );
+
+        if( rides )
+            road.nets.push_back( net );
+    }
+
+    for( int k = 0; k < PARTS; ++k )
+        pad( place( 0, SIZE_X ), k % 2 ? F_Cu : B_Cu, nullptr );
+
+    for( int k = 0; k < TRACKS; ++k )
+    {
+        PCB_TRACK*     track = new PCB_TRACK( &board );
+        const VECTOR2I start = place( 0, SIZE_X );
+        track->SetStart( start );
+        track->SetEnd( start + at( k % 2 ? 1.5 : 0, k % 2 ? 0 : 1.5 ) );
+        track->SetLayer( B_Cu );
+        track->SetWidth( WIDTH );
+        board.Add( track );
+    }
+
+    TOPO_MESH                    mesh( board );
+    const std::vector<TOPO_PLAN> plans = RouteSketch( mesh, links, CLEARANCE, VIA, {}, {}, { road } );
+
+    struct PIECE
+    {
+        int net, layer;
+        SEG seg;
+    };
+
+    std::vector<PIECE> pieces;
+
+    for( size_t i = 0; i < links.size(); ++i )
+    {
+        if( !plans[i].found )
+            continue;
+
+        const std::vector<VECTOR2D>   line = lineOf( mesh, plans[i], links[i] );
+        std::set<std::pair<int, int>> over;
+
+        // Along an edge up to the pin it ends at, a way may lie on either side of a via on that edge
+        auto along = [&]( size_t aStep, const VECTOR2I& aPin )
+        {
+            const TOPO_EDGE& e = mesh.Edges()[plans[i].steps[aStep].edge];
+            return mesh.Nodes()[e.a].pos == aPin || mesh.Nodes()[e.b].pos == aPin;
+        };
+
+        for( size_t k = 0; k + 1 < line.size(); ++k )
+        {
+            const bool last = k == plans[i].steps.size();
+
+            if( plans[i].steps.empty() || ( !( k == 0 && along( 0, links[i].from[0] ) ) && !( last && along( k - 1, links[i].to[0] ) ) ) )
+                pieces.push_back( { links[i].nets[0], last ? int( links[i].nets[0] % 2 == 0 ) : plans[i].steps[k].layer,
+                                SEG( VECTOR2I( line[k] ), VECTOR2I( line[k + 1] ) ) } );
+
+            if( !last )
+                BOOST_TEST( over.emplace( plans[i].steps[k].edge, plans[i].steps[k].layer ).second, "net " << i + 1 << " goes over an edge twice" );
+        }
+    }
+
+    for( const PIECE& a : pieces )
+    {
+        for( const PIECE& b : pieces )
+        {
+            if( a.net < b.net && a.layer == b.layer )
+                BOOST_TEST( !a.seg.Intersects( b.seg ), "nets " << a.net << " and " << b.net << " cross on layer " << a.layer << ": " << a.seg.A.Format() << a.seg.B.Format() << " " << b.seg.A.Format() << b.seg.B.Format() );
+        }
+    }
+}
+
+
 // A net that has a road in common with others for a part only changes layer where that part ends, though the rest of
 // the road would lead it to its pin without
 BOOST_AUTO_TEST_CASE( NetChangesLayerWhereItsPartOfARoadEnds )
@@ -4765,6 +5574,94 @@ BOOST_AUTO_TEST_CASE( NetWithABranchRoadToItsPinLeavesTheRoadWhereThatDoes )
 }
 
 
+// Pads lie under a road, on the other layer, and the way round them is empty: it was drawn there, so its nets keep to it
+BOOST_AUTO_TEST_CASE( NetsKeepToTheirRoadAmongPads )
+{
+    const int    NETS = 5;
+    const int    WIDTH = pcbIUScale.mmToIU( 0.2 );
+    const int    CLEARANCE = pcbIUScale.mmToIU( 0.15 );
+    const int    VIA = pcbIUScale.mmToIU( 0.5 );
+    const int    PIN_SIZE = pcbIUScale.mmToIU( 0.25 );
+    const double MIDDLE = 20.0;
+    const double LANE_STEP = 0.5;
+    const double ROAD_ASIDE = NETS * LANE_STEP / 2;
+    const double ROAD_LENGTH = 8.0; // it ends at its pins
+    const double FIRST = MIDDLE - ROAD_LENGTH / 2, LAST = MIDDLE + ROAD_LENGTH / 2;
+    const double PAD_STEP = 1.0;
+    const double PAD_ASIDE = 1.0; // within the road, on the other layer
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    BOARD      board;
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 2 * MIDDLE, 2 * MIDDLE ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    auto pad = [&]( const VECTOR2I& aAt, NETINFO_ITEM* aNet, PCB_LAYER_ID aLayer )
+    {
+        PAD* p = new PAD( fp );
+        p->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+        p->SetAttribute( PAD_ATTRIB::SMD );
+        p->SetLayerSet( LSET( { aLayer } ) );
+        p->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::RECTANGLE );
+        p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( PIN_SIZE, PIN_SIZE ) );
+
+        if( aNet )
+            p->SetNet( aNet );
+
+        p->SetPosition( aAt );
+        fp->Add( p );
+    };
+
+    std::vector<BUNDLE> links;
+    std::vector<int>    nets;
+
+    for( int i = 0; i < NETS; ++i )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), i + 1 ), i + 1 );
+        board.Add( net );
+
+        const double   y = MIDDLE + ( i - ( NETS - 1 ) / 2.0 ) * LANE_STEP;
+        const VECTOR2I from = at( FIRST, y ), to = at( LAST, y );
+        pad( from, net, F_Cu );
+        pad( to, net, F_Cu );
+        links.push_back( { { net->GetNetCode() }, { from }, { to }, { WIDTH } } );
+        nets.push_back( net->GetNetCode() );
+    }
+
+    for( double x = FIRST + PAD_STEP; x < LAST; x += PAD_STEP )
+    {
+        for( double aside : { -PAD_ASIDE, PAD_ASIDE } )
+            pad( at( x, MIDDLE + aside ), nullptr, B_Cu );
+    }
+
+    const GIVEN_ROAD       road{ nets, { { F_Cu, SHAPE_LINE_CHAIN( { at( FIRST, MIDDLE ), at( LAST, MIDDLE ) } ) } } };
+    TOPO_MESH              mesh( board );
+    std::vector<TOPO_PLAN> plans = RouteSketch( mesh, links, CLEARANCE, VIA, {}, {}, { road } );
+
+    for( int i = 0; i < NETS; ++i )
+    {
+        BOOST_REQUIRE( plans[i].found );
+
+        for( const TOPO_PLAN::STEP& step : plans[i].steps )
+        {
+            const TOPO_EDGE& edge = mesh.Edges()[step.edge];
+            const VECTOR2I   mid = ( mesh.Nodes()[edge.a].pos + mesh.Nodes()[edge.b].pos ) / 2;
+            BOOST_TEST( std::abs( mid.y - at( 0, MIDDLE ).y ) < at( 0, ROAD_ASIDE ).y,
+                        "net " << i << " leaves its road at " << pcbIUScale.IUTomm( mid.x ) << "," << pcbIUScale.IUTomm( mid.y ) );
+        }
+    }
+}
+
+
 // A net whose road is walled off goes round the wall beside it, not another way across the board, though that costs less:
 // here along its second road, which ends far from the pin but nearly free
 BOOST_AUTO_TEST_CASE( NetStepsRoundAWallOnItsRoad )
@@ -4886,7 +5783,7 @@ BOOST_AUTO_TEST_CASE( PinsNearerThanTheirRoadAreNeighbours )
 
     const std::vector<GIVEN_ROAD> roads{ { { 1 }, { { F_Cu, SHAPE_LINE_CHAIN( { at( 5, ROAD_Y ), at( 45, ROAD_Y ) } ) } } } };
     const TOPO_MESH               mesh( board );
-    const ROOM_MAP                room( mesh, CLEARANCE, WIDTH, {}, roads );
+    ROOM_MAP                      room( mesh, CLEARANCE, WIDTH, {}, roads );
     const std::vector<std::vector<VECTOR2I>> all{ { pin }, { nearby }, { far } };
     const std::vector<double>              length = room.Lengths( { 1 }, { pin }, all );
     const std::vector<double>              fromNearby = room.Lengths( { 1 }, { nearby }, all );
@@ -5308,6 +6205,204 @@ BOOST_AUTO_TEST_CASE( SmallerRoadGetsABridgeWhereRoadsCross )
 
 
 // Every other pin of a side changes layer: the vias keep pin order and leave a track's room to the pins between
+// Every ball of a grid has a via of its own between four balls, pointing away from the middle, turned part or not; where
+// such a place is shut the ball turns another way.  Pins about an edge are no ball grid
+BOOST_AUTO_TEST_CASE( BallsShareOutThePlacesBetweenThem )
+{
+    const int BALLS = 8;
+    const int PITCH = pcbIUScale.mmToIU( 0.8 );
+
+    for( const double turn : { 0.0, 90.0, 30.0 } )
+    {
+        BOARD      board;
+        FOOTPRINT* fp = new FOOTPRINT( &board );
+        board.Add( fp );
+
+        for( int i = 0; i < BALLS * BALLS; ++i )
+        {
+            PAD* p = new PAD( fp );
+            p->SetAttribute( PAD_ATTRIB::SMD );
+            p->SetLayerSet( LSET( { F_Cu } ) );
+            p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( PITCH / 2, PITCH / 2 ) );
+            p->SetPosition( VECTOR2I( ( 2 * ( i % BALLS ) - BALLS + 1 ) * PITCH / 2, ( 2 * ( i / BALLS ) - BALLS + 1 ) * PITCH / 2 ) );
+            fp->Add( p );
+        }
+
+        fp->SetOrientationDegrees( turn );
+
+        const std::vector<PAD*>   pads( fp->Pads().begin(), fp->Pads().end() );
+        const std::map<PAD*, int> rings = BallRings( *fp );
+        BOOST_REQUIRE_EQUAL( rings.size(), pads.size() );
+        BOOST_CHECK_EQUAL( rings.at( pads.front() ), 1 );
+        BOOST_CHECK_EQUAL( rings.at( pads[( BALLS + 1 ) * ( BALLS / 2 )] ), BALLS / 2 );
+
+        // The place the second ball of the second row would take
+        const VECTOR2I shut = pads[BALLS + 1]->GetPosition() + ( pads[0]->GetPosition() - pads[BALLS + 1]->GetPosition() ) / 2;
+
+        for( const bool closed : { false, true } )
+        {
+            const std::vector<PIN_EXIT> exits = PlanBallVias( *fp, pads, [&]( const PIN_EXIT& aExit )
+                                                              { return !closed || ( aExit.way.back() - shut ).EuclideanNorm() > PITCH / 4; } );
+            BOOST_REQUIRE_EQUAL( exits.size(), pads.size() );
+
+            for( const PIN_EXIT& exit : exits )
+            {
+                const VECTOR2I at = exit.way.back();
+
+                if( !closed )
+                    BOOST_CHECK_GT( at.EuclideanNorm(), exit.pad->GetPosition().EuclideanNorm() );
+
+                for( const PIN_EXIT& other : exits )
+                    BOOST_CHECK( other.pad == exit.pad || ( other.way.back() - at ).EuclideanNorm() > 0.9 * PITCH );
+
+                for( const PAD* pad : pads )
+                    BOOST_CHECK_GT( ( pad->GetPosition() - at ).EuclideanNorm(), 0.7 * PITCH );
+            }
+        }
+
+        // Only the outermost balls
+        while( fp->Pads().size() > size_t( 4 * ( BALLS - 1 ) ) )
+        {
+            const auto inner = std::ranges::find_if( fp->Pads(), [&]( PAD* p ) { return rings.at( p ) > 1; } );
+            PAD*       gone = *inner;
+            fp->Remove( gone );
+            delete gone;
+        }
+
+        BOOST_CHECK_EQUAL( BallRings( *fp ).size(), 0 );
+    }
+}
+
+
+// The usual via does not fit between four balls: the smallest that the rules allow does, there and only there.  Where the
+// rules allow none that fits, a ball in the middle has no way out
+BOOST_DATA_TEST_CASE( BallsTooCloseForTheUsualViaTakeASmallerOne, boost::unit_test::data::make( { false, true } ), allowed )
+{
+    const int             BALLS = 8, MIDDLE = BALLS / 2;
+    const int             PITCH = pcbIUScale.mmToIU( 0.8 ), BALL = pcbIUScale.mmToIU( 0.45 ), WIDTH = pcbIUScale.mmToIU( 0.127 );
+    const int             USUAL = pcbIUScale.mmToIU( 0.6 ), SMALL = pcbIUScale.mmToIU( 0.4 ), SMALL_DRILL = pcbIUScale.mmToIU( 0.2 );
+    const VECTOR2I        AWAY( 2 * BALLS * PITCH, MIDDLE * PITCH );
+    BOARD                 board;
+    BOARD_DESIGN_SETTINGS& settings = board.GetDesignSettings();
+
+    settings.m_NetSettings->GetDefaultNetclass()->SetViaDiameter( USUAL );
+    settings.m_NetSettings->GetDefaultNetclass()->SetViaDrill( USUAL / 2 );
+    settings.m_NetSettings->GetDefaultNetclass()->SetClearance( WIDTH );
+    settings.m_MinClearance = WIDTH;
+    settings.m_ViasMinSize = SMALL;
+    settings.m_ViasMinAnnularWidth = ( SMALL - SMALL_DRILL ) / 2;
+    settings.m_MinThroughDrill = allowed ? SMALL_DRILL : USUAL / 2;
+
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( VECTOR2I( -4 * PITCH, -4 * PITCH ) );
+    outline->SetEnd( VECTOR2I( AWAY.x + 4 * PITCH, ( BALLS + 4 ) * PITCH ) );
+    board.Add( outline );
+
+    NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxS( "N1" ), 1 );
+    board.Add( net );
+
+    auto addPad = [&]( FOOTPRINT* aPart, const VECTOR2I& aAt, PCB_LAYER_ID aLayer )
+    {
+        PAD* pad = new PAD( aPart );
+        pad->SetAttribute( PAD_ATTRIB::SMD );
+        pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
+        pad->SetLayerSet( LSET( { aLayer } ) );
+        pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( BALL, BALL ) );
+        pad->SetPosition( aAt );
+        aPart->Add( pad );
+        return pad;
+    };
+
+    FOOTPRINT* chip = new FOOTPRINT( &board );
+    board.Add( chip );
+
+    for( int i = 0; i < BALLS * BALLS; ++i )
+    {
+        PAD* ball = addPad( chip, VECTOR2I( i % BALLS, i / BALLS ) * PITCH, F_Cu );
+
+        if( i == MIDDLE * BALLS + MIDDLE )
+            ball->SetNet( net );
+    }
+
+    FOOTPRINT* other = new FOOTPRINT( &board );
+    board.Add( other );
+    addPad( other, AWAY, B_Cu )->SetNet( net );
+
+    settings.m_DRCEngine = std::make_shared<DRC_ENGINE>( &board, &settings );
+    settings.m_DRCEngine->InitEngine( wxFileName() );
+
+    const std::vector<BALL_VIA> vias = BallVias( board );
+    BOOST_REQUIRE_EQUAL( vias.size(), allowed ? 1 : 0 );
+
+    if( allowed )
+    {
+        BOOST_CHECK_EQUAL( vias.front().via.m_Diameter, SMALL );
+        BOOST_CHECK_EQUAL( vias.front().via.m_Drill, SMALL_DRILL );
+    }
+
+    TOPO_MESH mesh( board );
+    BOOST_CHECK_EQUAL( mesh.ViaAt( VECTOR2I( PITCH / 2, PITCH / 2 ), USUAL ), allowed ? SMALL : USUAL );
+    BOOST_CHECK_EQUAL( mesh.ViaAt( AWAY, USUAL ), USUAL );
+
+    const std::vector<BUNDLE> links{ { { 1 }, { VECTOR2I( MIDDLE, MIDDLE ) * PITCH }, { AWAY }, { WIDTH } } };
+    BOOST_CHECK_EQUAL( RouteSketch( mesh, links, WIDTH, USUAL ).front().found, allowed );
+}
+
+
+BOOST_AUTO_TEST_CASE( LinksOfBallsGoByWhereTheyLead )
+{
+    const int BALLS = 6;
+    const int PITCH = pcbIUScale.mmToIU( 0.8 );
+    BOARD     board;
+
+    auto addGrid = [&]( int aColumns, int aRows, const VECTOR2I& aAt )
+    {
+        FOOTPRINT* fp = new FOOTPRINT( &board );
+        board.Add( fp );
+
+        for( int i = 0; i < aColumns * aRows; ++i )
+        {
+            PAD* p = new PAD( fp );
+            p->SetAttribute( PAD_ATTRIB::SMD );
+            p->SetLayerSet( LSET( { F_Cu } ) );
+            p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( PITCH / 2, PITCH / 2 ) );
+            p->SetPosition( aAt + VECTOR2I( i % aColumns * PITCH, i / aColumns * PITCH ) );
+            fp->Add( p );
+        }
+
+        return std::vector<PAD*>( fp->Pads().begin(), fp->Pads().end() );
+    };
+
+    const std::vector<PAD*> chip = addGrid( BALLS, BALLS, { 0, 0 } );
+    const std::vector<PAD*> memory = addGrid( BALLS, BALLS, { 30 * PITCH, 0 } );
+    const std::vector<PAD*> header = addGrid( 1, BALLS, { -30 * PITCH, 0 } ); // its pins stand in one row
+
+    std::map<PAD*, int> balls = BallRings( *chip.front()->GetParentFootprint() );
+    balls.merge( BallRings( *memory.front()->GetParentFootprint() ) );
+    BOOST_REQUIRE_EQUAL( balls.size(), chip.size() + memory.size() );
+
+    // All from the chip's first two rows: eight to the memory, four to the header in between, and one to a small part
+    std::vector<std::array<PAD*, 2>> pins;
+
+    for( int i = 0; i < 2 * BALLS; ++i )
+        pins.push_back( { chip[i], i % 3 ? memory[i] : header[i / 3] } );
+
+    pins.push_back( { chip.back(), nullptr } );
+
+    const auto rows = LinkRows( pins, balls );
+    BOOST_REQUIRE_EQUAL( rows.size(), 2 );
+    BOOST_CHECK_EQUAL( rows[0].size(), 8 );
+    BOOST_CHECK_EQUAL( rows[1].size(), 4 );
+
+    for( const auto& [link, end] : rows[0] )
+        BOOST_CHECK( balls.count( pins[link][1 - end] ) );
+
+    for( const auto& [link, end] : rows[1] )
+        BOOST_CHECK_EQUAL( pins[link][end]->GetParentFootprint(), header.front()->GetParentFootprint() );
+}
+
+
 BOOST_AUTO_TEST_CASE( PinRowLeavesRoomForThePinsBetween )
 {
     BOARD     board;
@@ -5412,6 +6507,61 @@ BOOST_AUTO_TEST_CASE( PinRowOfATightSideStandsATrackOffItsPins )
 
         BOOST_REQUIRE_EQUAL( exits.size(), 1 );
         BOOST_CHECK_LE( std::abs( exits[0].way.back().y - ( HALF + off ) ), STEP );
+    }
+}
+
+
+// The ground pads under a part and the pins of its other sides say nothing of how close the pins of a row stand
+BOOST_AUTO_TEST_CASE( PinRowStaysOneRowWithPadsUnderItsPart )
+{
+    const int PINS = 7;
+    const int PITCH = pcbIUScale.mmToIU( 1.27 );
+    const int VIA_PITCH = pcbIUScale.mmToIU( 0.65 );
+    const int TRACK_PITCH = pcbIUScale.mmToIU( 0.35 );
+    const int START = pcbIUScale.mmToIU( 0.4 );
+    const int SIZE = pcbIUScale.mmToIU( 0.9 );
+    const int DEPTH = pcbIUScale.mmToIU( 18 );
+    const int ASIDE = pcbIUScale.mmToIU( 0.1 );
+
+    BOARD                 board;
+    std::vector<PIN_EXIT> asked;
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    auto addPad = [&]( const VECTOR2I& aAt )
+    {
+        PAD* p = new PAD( fp );
+        p->SetAttribute( PAD_ATTRIB::SMD );
+        p->SetLayerSet( LSET( { F_Cu } ) );
+        p->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( SIZE, SIZE ) );
+        p->SetPosition( aAt );
+        fp->Add( p );
+        return p;
+    };
+
+    for( int i = 0; i < PINS; ++i )
+    {
+        PAD* p = addPad( { i * PITCH, 0 } );
+
+        // Their plans change layer now off the part, now under it
+        if( i && i < PINS - 1 )
+            asked.push_back( { p, VECTOR2I( i * PITCH, i % 2 ? -PITCH : PITCH ), {}, 0 } );
+    }
+
+    addPad( { PINS / 2 * PITCH + ASIDE, 2 * PITCH } );
+    addPad( { 0, DEPTH } );
+    addPad( { ( PINS - 1 ) * PITCH, DEPTH } );
+
+    const std::vector<PIN_EXIT> exits = PlanPinRows( board, asked, {}, VIA_PITCH, TRACK_PITCH, START,
+                                                     []( const std::vector<PIN_EXIT>& ) { return true; }, []( const PIN_EXIT& ) { return true; } );
+
+    BOOST_REQUIRE_EQUAL( exits.size(), asked.size() );
+
+    for( const PIN_EXIT& exit : exits )
+    {
+        BOOST_CHECK_EQUAL( exit.way.back().y, exits.front().way.back().y );
+        BOOST_CHECK_LE( std::abs( exit.way.back().y ), SIZE / 2 + START + pcbIUScale.mmToIU( 0.05 ) );
     }
 }
 
@@ -5608,7 +6758,327 @@ BOOST_AUTO_TEST_CASE( SketchKeepsPinOrderInsideABus )
 }
 
 
+// Only one track fits between two balls, so a bus comes apart at the edge of the ball grid; up to there it stays
+// together and passes a wall where it is wide enough for all of it, not each link where it fits alone.  From balls deep
+// in the grid it gathers all along that edge
+BOOST_DATA_TEST_CASE( SketchKeepsABusTogetherUpToTheBallsItLeadsTo, boost::unit_test::data::make( { false, true } ), fromBalls )
+{
+    BOARD               board;
+    const int           WIDTH = pcbIUScale.mmToIU( 0.127 );
+    const int           ROWS = 10, COLUMNS = fromBalls ? 20 : 10, FIRST_ROW = fromBalls ? 0 : 3, COLUMN = fromBalls ? 8 : 5, LINKS = 4;
+    const double        PITCH = 0.8, HEADER_X = 3, HEADER_PAD = 0.6, WALL_X = 12;
+    const double        WALL_STEP = 0.6, NARROW_Y = 11.5, NARROW = 0.2, WIDE_FROM = 13.5, WIDE_TO = 16, HEIGHT = 24;
+    std::vector<BUNDLE> links;
+    std::vector<size_t> row;
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    auto addPart = [&]()
+    {
+        FOOTPRINT* fp = new FOOTPRINT( &board );
+        board.Add( fp );
+        return fp;
+    };
+
+    auto addPad = [&]( FOOTPRINT* aPart, const VECTOR2I& aAt, double aSize )
+    {
+        PAD* pad = new PAD( aPart );
+        pad->SetAttribute( PAD_ATTRIB::SMD );
+        pad->SetLayerSet( LSET( { F_Cu } ) );
+        pad->SetSize( PADSTACK::ALL_LAYERS, at( aSize, aSize ) );
+        pad->SetPosition( aAt );
+        aPart->Add( pad );
+        return pad;
+    };
+
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 40, HEIGHT ) );
+    board.Add( outline );
+
+    FOOTPRINT* wall = addPart();
+
+    for( double y = NARROW_Y + NARROW + WALL_STEP / 2; y < HEIGHT; y += WALL_STEP )
+    {
+        if( y < WIDE_FROM || y > WIDE_TO )
+            addPad( wall, at( WALL_X, y ), 0.5 );
+    }
+
+    for( double y = NARROW_Y - NARROW - WALL_STEP / 2; y > 0; y -= WALL_STEP )
+        addPad( wall, at( WALL_X, y ), 0.5 );
+
+    FOOTPRINT*        chip = addPart();
+    std::vector<PAD*> balls;
+
+    for( int i = 0; i < ROWS * COLUMNS; ++i )
+        balls.push_back( addPad( chip, at( 20 + i % COLUMNS * PITCH, 8 + i / COLUMNS * PITCH ), 0.4 ) );
+
+    FOOTPRINT* header = addPart();
+
+    for( int k = 0; k < LINKS; ++k )
+    {
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), k + 1 ), k + 1 );
+        board.Add( net );
+
+        PAD* pin = addPad( header, at( HEADER_X, 10 + k ), HEADER_PAD );
+        PAD* ball = balls[( FIRST_ROW + k ) * COLUMNS + COLUMN];
+        pin->SetNet( net );
+        ball->SetNet( net );
+        row.push_back( links.size() );
+
+        const VECTOR2I ends[] = { pin->GetPosition(), ball->GetPosition() };
+        links.push_back( { { k + 1 }, { ends[fromBalls] }, { ends[!fromBalls] }, { WIDTH } } );
+    }
+
+    TOPO_MESH              mesh( board );
+    std::vector<TOPO_PLAN> plans = RouteSketch( mesh, links, WIDTH, 0, {}, { row } );
+    const double           wallAt = pcbIUScale.mmToIU( WALL_X );
+
+    for( size_t k = 0; k < links.size(); ++k )
+    {
+        BOOST_REQUIRE( plans[k].found );
+
+        const std::vector<VECTOR2D> line = lineOf( mesh, plans[k], links[k] );
+
+        // One that never got on its bus comes in round the back of the header
+        for( const VECTOR2D& at : line )
+            BOOST_CHECK_GT( at.x, pcbIUScale.mmToIU( HEADER_X - HEADER_PAD / 2 ) - 1 );
+
+        for( size_t i = 0; i + 1 < line.size(); ++i )
+        {
+            if( ( line[i].x < wallAt ) != ( line[i + 1].x < wallAt ) )
+                BOOST_CHECK_GT( line[i].y + ( line[i + 1].y - line[i].y ) * ( wallAt - line[i].x ) / ( line[i + 1].x - line[i].x ), pcbIUScale.mmToIU( NARROW_Y + 1 ) );
+        }
+    }
+}
+
+
 // The plan of a lab board, to be looked at beside its own routing
+// Tries are kept as if made one after another: an early one that takes long goes before a later one done sooner
+BOOST_AUTO_TEST_CASE( TeamKeepsTheEarliestTryNotTheFastest )
+{
+    const int         CREW = 4, TRIES = 12, SLOW = 1, FAST = 2;
+    const auto        LONG = std::chrono::milliseconds( 50 );
+    TEAM              team( CREW );
+    std::vector<int>  kept( CREW, -1 );
+    std::atomic<bool> fastDone = false;
+    {
+        std::vector<std::jthread> crew;
+
+        for( int me = 0; me < CREW; ++me )
+        {
+            crew.emplace_back( [&, me]()
+            {
+                kept[me] = team.FirstKept( me, 0, TRIES, [&]( int aTry )
+                {
+                    if( aTry == SLOW )
+                    {
+                        fastDone.wait( false );
+                        std::this_thread::sleep_for( LONG );
+                    }
+
+                    if( aTry == FAST )
+                    {
+                        fastDone = true;
+                        fastDone.notify_all();
+                    }
+
+                    return aTry == SLOW || aTry == FAST;
+                } );
+            } );
+        }
+    }
+
+    BOOST_CHECK( kept == std::vector<int>( CREW, SLOW ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( ATryThatAnEarlierOneBeatStops )
+{
+    constexpr int  CREW = 2;
+    constexpr auto PATIENCE = std::chrono::seconds( 10 ); // far longer than a thread takes to see it
+
+    TEAM              team( CREW );
+    std::atomic<bool> laterRuns = false;
+    std::atomic<bool> stopped = false;
+
+    auto plan = [&]( int aMe )
+    {
+        return team.FirstKept( aMe, 0, CREW, [&]( int aTry )
+        {
+            const auto end = std::chrono::steady_clock::now() + PATIENCE;
+
+            if( aTry == 0 )
+            {
+                while( !laterRuns && std::chrono::steady_clock::now() < end )
+                    std::this_thread::yield();
+
+                return true;
+            }
+
+            laterRuns = true;
+
+            while( !team.Beaten( aMe ) && std::chrono::steady_clock::now() < end )
+                std::this_thread::yield();
+
+            stopped = team.Beaten( aMe );
+            return true;
+        } );
+    };
+
+    int         other = -1;
+    std::thread second( [&]() { other = plan( 1 ); } );
+    const int   first = plan( 0 );
+    second.join();
+
+    BOOST_CHECK( stopped );
+    BOOST_CHECK_EQUAL( first, 0 );
+    BOOST_CHECK_EQUAL( other, 0 );
+}
+
+
+// The tries of a plan are shared out between threads: the first that makes the board cheaper counts, not the first
+// to be done, so the plan is the one a single thread makes
+BOOST_AUTO_TEST_CASE( SketchIsTheSameWithAnyCrew )
+{
+    BOARD               board;
+    const int           WIDTH = pcbIUScale.mmToIU( 0.15 );
+    const int           LINKS = 10, STRIDE = 3; // the pins of one side meet those of the other in a mixed up order
+    const int           CREW = 4;
+    std::vector<BUNDLE> links;
+    std::vector<size_t> row;
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 20, 30 ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    for( int i = 0; i < LINKS; ++i )
+    {
+        const int     code = i + 1;
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), code ), code );
+        board.Add( net );
+
+        const VECTOR2I pin = at( 3 + i, 5 ), target = at( 3 + i * STRIDE % LINKS, 25 );
+
+        for( const VECTOR2I& pos : { pin, target } )
+        {
+            PAD* pad = new PAD( fp );
+            pad->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+            pad->SetAttribute( PAD_ATTRIB::SMD );
+            pad->SetLayerSet( LSET( { F_Cu } ) );
+            pad->SetSize( PADSTACK::ALL_LAYERS, at( 0.6, 0.6 ) );
+            pad->SetNet( net );
+            pad->SetPosition( pos );
+            fp->Add( pad );
+        }
+
+        row.push_back( links.size() );
+        links.push_back( { { code }, { pin }, { target }, { WIDTH } } );
+    }
+
+    TOPO_MESH mesh( board );
+
+    auto planned = [&]( int aCrew )
+    {
+        std::vector<std::vector<std::pair<int, int>>> ways;
+
+        for( const TOPO_PLAN& plan : RouteSketch( mesh, links, WIDTH, pcbIUScale.mmToIU( 0.5 ), {}, { row }, {}, nullptr, aCrew ) )
+        {
+            ways.emplace_back();
+
+            for( const TOPO_PLAN::STEP& step : plan.steps )
+                ways.back().emplace_back( step.edge, step.layer );
+        }
+
+        return ways;
+    };
+
+    BOOST_CHECK( planned( 1 ) == planned( CREW ) );
+}
+
+
+// Where the pins get their vias is found out on drafts: every link laid, but not tidied up to the end
+BOOST_AUTO_TEST_CASE( DraftLaysTheLinksAndLeavesThemUntidy )
+{
+    BOARD               board;
+    const int           WIDTH = pcbIUScale.mmToIU( 0.15 );
+    const int           LINKS = 10, STRIDE = 3; // the pins of one side meet those of the other in a mixed up order
+    std::vector<BUNDLE> links;
+    std::vector<size_t> row;
+
+    auto at = []( double aX, double aY )
+    {
+        return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+    };
+
+    PCB_SHAPE* outline = new PCB_SHAPE( &board, SHAPE_T::RECTANGLE );
+    outline->SetLayer( Edge_Cuts );
+    outline->SetStart( at( 0, 0 ) );
+    outline->SetEnd( at( 20, 30 ) );
+    board.Add( outline );
+
+    FOOTPRINT* fp = new FOOTPRINT( &board );
+    board.Add( fp );
+
+    for( int i = 0; i < LINKS; ++i )
+    {
+        const int     code = i + 1;
+        NETINFO_ITEM* net = new NETINFO_ITEM( &board, wxString::Format( wxS( "N%d" ), code ), code );
+        board.Add( net );
+
+        const VECTOR2I pin = at( 3 + i, 5 ), target = at( 3 + i * STRIDE % LINKS, 25 );
+
+        for( const VECTOR2I& pos : { pin, target } )
+        {
+            PAD* pad = new PAD( fp );
+            pad->SetNumber( wxString::Format( wxS( "%d" ), int( fp->Pads().size() ) + 1 ) );
+            pad->SetAttribute( PAD_ATTRIB::SMD );
+            pad->SetLayerSet( LSET( { F_Cu } ) );
+            pad->SetSize( PADSTACK::ALL_LAYERS, at( 0.6, 0.6 ) );
+            pad->SetNet( net );
+            pad->SetPosition( pos );
+            fp->Add( pad );
+        }
+
+        row.push_back( links.size() );
+        links.push_back( { { code }, { pin }, { target }, { WIDTH } } );
+    }
+
+    TOPO_MESH mesh( board );
+
+    auto vias = [&]( bool aDraft )
+    {
+        LANES_GIVEN found;
+        found.draft = aDraft;
+        size_t count = 0;
+
+        for( const TOPO_PLAN& plan : RouteSketch( mesh, links, WIDTH, pcbIUScale.mmToIU( 0.5 ), {}, { row }, {}, &found ) )
+        {
+            BOOST_CHECK( plan.found );
+            count += plan.changes.size();
+        }
+
+        return count;
+    };
+
+    BOOST_CHECK_LT( vias( false ), vias( true ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( SketchDump )
 {
     std::unique_ptr<BOARD> board = labBoard();

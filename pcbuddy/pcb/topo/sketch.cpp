@@ -19,6 +19,7 @@
 
 #include <pcbuddy/pcb/topo/roads.h>
 #include <pcbuddy/pcb/topo/sketch.h>
+#include <pcbuddy/pcb/topo/team.h>
 #include <pcbuddy/pcb/topo/topo_mesh.h>
 
 #include <algorithm>
@@ -32,14 +33,17 @@
 #include <geometry/shape_rect.h>
 #include <geometry/shape_poly_set.h>
 #include <layer_ids.h>
+#include <thread_pool.h>
 
 #include <limits>
 #include <functional>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <queue>
 #include <random>
 #include <set>
+#include <thread>
 #include <utility>
 #include <tuple>
 #include <unordered_map>
@@ -74,6 +78,7 @@ constexpr double UNDER_COST = 0.25;       ///< what crossing a lane on another l
 constexpr double WENT_COST = 0.01;        ///< and lying the other way round than two nets went in: it only decides between equals
 constexpr double DRAWN_COST = 1000;      ///< and lying on the other side than their roads were drawn, or between nets that share another road too: more than any crossings
 constexpr double SHUT = std::numeric_limits<double>::infinity();
+constexpr double UNKNOWN = -1;       ///< a price not worked out yet
 constexpr int    SIDE = 1 << 16;      ///< places along one side of a triangle's rim; more than any edge holds
 constexpr int    NONE = -1;
 
@@ -85,6 +90,11 @@ constexpr int    TIGHTEN_SWEEPS = 200;     ///< passes pulling every path tight;
 constexpr int    REGROUP_TRIES = 1300;     ///< sets of links planned again together
 constexpr int    REGROUP_TRIES_EACH = 12;  ///< but no more than this for each link
 constexpr unsigned REGROUP_SEED = 1;       ///< the same tries every run
+constexpr int    REGROUP_AHEAD = 64;       ///< tries drawn at once, to share out
+constexpr size_t BOXED_IN = 256;         ///< places looked at round a pin before it counts as free
+constexpr double STRIDE = 2;               ///< a search looks again at what is left once it has come this many times as far
+constexpr size_t LONG_SEARCH = 50000;      ///< places looked at before a search is tried from the other end
+constexpr size_t LONGER = 4;               ///< and how many times as many each end gets the next time
 constexpr int    REGROUP_LINKS = 12;       ///< most links taken up at once
 constexpr int    SHUN_MIN = 3000000;       ///< how far round it the dear spot reaches, in nm
 constexpr int    SHUN_MAX = 20000000;
@@ -94,8 +104,10 @@ constexpr double ROW_DETOUR = 2;           ///< a link leaves with its row at up
 constexpr int    ROAD_SLACK = 1500000;     ///< how far a link may be beside the road it is given, past the room for all on it, in nm
 constexpr double ROAD_END = 1.5;           ///< times that far round an end of a road it may be on any layer, to find room for a via
 constexpr int    LANE_PIN = 1500000;      ///< how far beside the straight way from a pin to its road a link may cross the lanes there, in nm
+constexpr double LANE_ALONE = 1.2;         ///< how much each mm a link runs beside its road alone counts, against one on it
 constexpr double OFF_ROAD = 10;            ///< a way beside the roads is this many times as long, where it is chosen which of them a link takes
 constexpr double LANE_SHIFT = 1.0;         ///< what giving a net the lane beside the one it went in costs, in blocked crossings
+constexpr double SQUARE_TURN = 0.1;        ///< two ways whose directions have less than this in common (the cosine) meet square
 constexpr double LANE_LEFT = 4e6;          ///< what each crossing beside its lane costs a link that finds no way in it
 constexpr double LANE_BLOCKED = 1e6;       ///< what each crossing costs a lane where a pad or via stands on it
 constexpr int    LANE_SNUG = 1000;         ///< lanes lie on whole nm and cross edges askew: so much less room between them still counts as enough, in nm
@@ -134,17 +146,95 @@ struct STATE
     int  came = NONE; ///< the lane it came over that edge in
     int  back = 0;    ///< turned back at a via on that edge: which edge of the triangle it came in by, from 1 on
 
+    bool operator==( const STATE& ) const = default;
+
     uint64_t key() const
     {
         // An edge has under 2^10 places, a net under 2^8 lanes, a board up to 2^5 layers and under 2^20 edges
         return ( ( ( ( ( ( uint64_t( tri + 1 ) << 1 | left ) << 5 | layer ) << 20 | uint64_t( edge + 1 ) ) << 8 | uint64_t( lane + 1 ) ) << 2 | back ) << 10 ) | gap;
     }
 };
+
+
+// What each state of a search cost to get to.  One table serves all searches, one after another, so none has to
+// make its own
+class COSTS
+{
+public:
+    // Forgets the last search
+    void Clear()
+    {
+        ++m_search;
+        m_count = 0;
+    }
+
+    // Takes a cost in unless the state has one as low
+    bool Lower( uint64_t aKey, double aCost )
+    {
+        if( 2 * m_count >= m_slots.size() )
+            grow();
+
+        SLOT& slot = m_slots[find( aKey )];
+
+        if( slot.search == m_search && slot.cost <= aCost )
+            return false;
+
+        m_count += slot.search != m_search;
+        slot = { aKey, aCost, m_search };
+        return true;
+    }
+
+    // Of a state that has one
+    double Of( uint64_t aKey ) const { return m_slots[find( aKey )].cost; }
+
+private:
+    struct SLOT
+    {
+        uint64_t key = 0;
+        double   cost = 0;
+        uint64_t search = 0; ///< the one it is from; of an older one it is free
+    };
+
+    static constexpr int      FIRST_BITS = 12;
+    static constexpr uint64_t GOLDEN = 0x9E3779B97F4A7C15; ///< 2^64 over the golden ratio, spreads keys that are close
+
+    size_t find( uint64_t aKey ) const
+    {
+        size_t at = ( aKey * GOLDEN ) >> ( 64 - m_bits );
+
+        while( m_slots[at].search == m_search && m_slots[at].key != aKey )
+            at = ( at + 1 ) & ( m_slots.size() - 1 );
+
+        return at;
+    }
+
+    void grow()
+    {
+        const std::vector<SLOT> was = std::move( m_slots );
+        m_bits = was.empty() ? FIRST_BITS : m_bits + 1;
+        m_slots.assign( size_t( 1 ) << m_bits, {} );
+
+        for( const SLOT& slot : was )
+        {
+            if( slot.search == m_search )
+                m_slots[find( slot.key )] = slot;
+        }
+    }
+
+    std::vector<SLOT> m_slots;
+    int               m_bits = 0;
+    size_t            m_count = 0;
+    uint64_t          m_search = 1;
+};
 } // namespace
 
 
 bool GIVEN_ROAD::LEG::Crosses( const SEG& aEdge, double aReach ) const
 {
+    // Most edges are nowhere near it
+    if( !line.BBox( KiROUND( aReach ) + 1 ).Intersects( BOX2I::ByCorners( aEdge.A, aEdge.B ) ) )
+        return false;
+
     return line.Distance( aEdge.Center() ) <= aReach || line.Collide( aEdge );
 }
 
@@ -223,7 +313,7 @@ void BridgeRoads( std::vector<GIVEN_ROAD>& aRoads, int aWidth, int aClearance )
 }
 
 
-std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> RoadTurns( const std::vector<GIVEN_ROAD>& aRoads, int aWidth, int aClearance )
+std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> RoadTurns( const std::vector<GIVEN_ROAD>& aRoads, const std::vector<BUNDLE>& aLinks, int aWidth, int aClearance )
 {
     struct GROUP
     {
@@ -279,13 +369,48 @@ std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> RoadTurns( const std::vector<GIVE
                 } );
     };
 
+    // Nor does one go round a corner its own pins lie in the bend of: straight on beside the one side they meet the other.
+    // A point there would push the whole road away from them
+    auto cutShort = [&]( const GROUP& aGroup, const SHAPE_LINE_CHAIN& aChain, int aCorner )
+    {
+        const int n = aChain.PointCount();
+        const SEG sides[2] = { { aChain.CPoint( aCorner ), aChain.CPoint( ( aCorner + n - 1 ) % n ) },
+                               { aChain.CPoint( aCorner ), aChain.CPoint( ( aCorner + 1 ) % n ) } };
+
+        // Round a square corner or a sharper one the road goes about something
+        if( VECTOR2D( sides[0].A - sides[0].B ).Dot( sides[1].B - sides[1].A ) < LANE_SNUG )
+            return false;
+
+        return std::ranges::any_of( aLinks,
+                [&]( const BUNDLE& link )
+                {
+                    return aGroup.nets.count( link.nets[0] )
+                           && std::ranges::any_of( std::array{ link.from[0], link.to[0] },
+                                   [&]( const VECTOR2I& pin )
+                                   {
+                                       for( int s : { 0, 1 } )
+                                       {
+                                           const SEG&     beside = sides[s];
+                                           const VECTOR2I on = beside.NearestPoint( pin );
+                                           const SEG      way( pin, pin + beside.A - beside.B );
+                                           const auto     meets = way.Intersect( sides[1 - s], false, true );
+
+                                           if( on != beside.A && on != beside.B && meets && sides[1 - s].Distance( *meets ) <= LANE_SNUG
+                                               && ( *meets - pin ).Dot( way.B - way.A ) > 0 )
+                                               return true;
+                                       }
+
+                                       return false;
+                                   } );
+                } );
+    };
+
     std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> turns;
 
     for( GROUP& group : groups )
     {
         for( auto& [layer, strip] : group.strips )
         {
-
             for( int o = 0; o < strip.OutlineCount(); ++o )
             {
                 for( int c = -1; c < strip.HoleCount( o ); ++c )
@@ -300,7 +425,8 @@ std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> RoadTurns( const std::vector<GIVE
                         const VECTOR2D after = VECTOR2D( chain.CPoint( ( k + 1 ) % n ) - chain.CPoint( k ) ).Resize( 1.0 );
                         const double   turn = before.Cross( after );
 
-                        if( turn * inward > 0 && std::abs( turn ) > ROAD_TURN && !onAnother( group, layer, chain.CPoint( k ) ) )
+                        if( turn * inward > 0 && std::abs( turn ) > ROAD_TURN && !onAnother( group, layer, chain.CPoint( k ) )
+                            && !cutShort( group, chain, k ) )
                             turns.push_back( { chain.CPoint( k ), layer } );
                     }
                 }
@@ -312,16 +438,20 @@ std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> RoadTurns( const std::vector<GIVE
 }
 
 
-std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aLinks, int aClearance,
-                                    int aVia, const std::vector<bool>& aPlane,
-                                    const std::vector<std::vector<size_t>>& aRows,
-                                    const std::vector<GIVEN_ROAD>& aRoads, LANES_GIVEN* aFound )
+namespace
 {
+std::vector<TOPO_PLAN> planSketch( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aLinks, int aClearance,
+                                   int aVia, const std::vector<bool>& aPlane,
+                                   const std::vector<std::vector<size_t>>& aRows,
+                                   const std::vector<GIVEN_ROAD>& aRoads, LANES_GIVEN* aFound, TEAM& aTeam, int aMe )
+{
+    const bool                             draft = aFound && aFound->draft;
     const std::vector<TOPO_NODE>&          nodes = aMesh.Nodes();
     const std::vector<TOPO_EDGE>&          edges = aMesh.Edges();
     const std::vector<std::array<int, 3>>& tris = aMesh.Triangles();
     const int                              layers = aMesh.LayerCount();
     const int                              laneWidth = UsualWidth( aLinks ); ///< the lanes of a road lie as far apart as its usual tracks need
+    std::vector<int>                       viaOf( edges.size() );   ///< by edge, the diameter of a via there
     std::map<int, int>                     widthOf; ///< by net
 
     for( const BUNDLE& link : aLinks )
@@ -363,6 +493,9 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         return ( VECTOR2D( nodes[edges[aEdge].a].pos ) + VECTOR2D( nodes[edges[aEdge].b].pos ) ) / 2;
     };
 
+    for( size_t e = 0; e < edges.size(); ++e )
+        viaOf[e] = aMesh.ViaAt( VECTOR2I( midOf( int( e ) ) ), aVia );
+
     // The edges among pads.  Long links that keep clear of them leave the room to the parts that need it
     std::vector<bool> crowded( edges.size(), false );
 
@@ -398,8 +531,27 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         std::array<double, 2>             body = {};             ///< and how much of the cut lies on those
     };
 
-    std::vector<CUT>              cutOf( edges.size() * layers );
+    // One table for all planners, that they make a part of each
+    auto                          cutTable = std::make_shared<std::vector<CUT>>( aMe ? 0 : edges.size() * layers );
     std::vector<std::vector<int>> nodeEdges( nodes.size() );
+
+    aTeam.Share<std::shared_ptr<std::vector<CUT>>>( aMe, std::shared_ptr( cutTable ), [&]( const auto& aAll ) { cutTable = *aAll[0]; } );
+
+    std::vector<CUT>& cutOf = *cutTable;
+
+    // Where on the board a via finds a place, one table for all planners as well
+    auto viaSpots = std::make_shared<std::vector<std::vector<VIA_SPOT>>>();
+
+    if( aMe == 0 && aVia > 0 )
+        *viaSpots = aMesh.ViaSpots( aVia, aClearance );
+
+    aTeam.Share<decltype( viaSpots )>( aMe, decltype( viaSpots )( viaSpots ), [&]( const auto& aAll ) { viaSpots = *aAll[0]; } );
+
+    auto bores = [&]( int aEdge, int aNet )
+    {
+        return std::ranges::any_of( ( *viaSpots )[aEdge], [&]( const VIA_SPOT& s )
+                                    { return s.net == 0 || s.net == aNet; } );
+    };
 
     for( int e = 0; e < int( edges.size() ); ++e )
     {
@@ -407,7 +559,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         nodeEdges[edges[e].b].push_back( e );
     }
 
-    for( int e = 0; e < int( edges.size() ); ++e )
+    for( int e = aMe; e < int( edges.size() ); e += aTeam.Count() )
     {
         for( int l = 0; l < layers; ++l )
         {
@@ -437,7 +589,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             cut.self = 0;
             cut.gap = gapOf[size_t( e ) * layers + l];
 
-            if( aMesh.Blocked( e, l ) )
+            if( isPlane( l ) || aMesh.Blocked( e, l ) )
                 continue;
 
             take( e );
@@ -481,6 +633,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 }
             }
 
+            cut.parts.shrink_to_fit();
+
             const VECTOR2D whole( nodes[tips[1]].pos - nodes[tips[0]].pos );
 
             for( int side : { 0, 1 } )
@@ -503,6 +657,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 cut.gap = std::max( cut.gap, int( std::abs( TOPO_MESH::ACROSS[d].Dot( whole ) ) - lost[d] ) );
         }
     }
+
+    aTeam.Wait();
 
     // What is planned: the paths crossing each edge from its first node, and each triangle's chords
     std::vector<std::vector<int>>   order( edges.size() * layers );
@@ -556,6 +712,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
     std::vector<bool> laned( aLinks.size(), false ); ///< the links that keep to their lanes all along their roads
     double           crossing = 0;                ///< what crossing a planned link costs while they negotiate; 0 = they do not cross
     std::vector<int> quarrels( aLinks.size() * aLinks.size(), 0 ); ///< per two links, how often one took a way through the other
+    std::vector<size_t> fought; ///< the places there of those the link being tried took its way through
 
     // The links of one bus never push each other out
     auto price = [&]( int aPath )
@@ -610,12 +767,14 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         SHAPE_LINE_CHAIN                line;
         std::unordered_map<int, double> crosses; ///< where it crosses edges, from their first node on
         std::unordered_map<int, SEG>    pieces;  ///< and which piece of it does
-        std::map<int, std::set<int>>    blocked; ///< those of them where something stands on it, and of which nets
+        std::map<int, std::map<int, bool>> blocked; ///< those of them where something stands on it, by net: whether it stays there
 
-        bool Blocked( int aEdge, int aNet ) const
+        /// A via that a net of aMates starts at does not count: it moves to the lane its net gets
+        bool Blocked( int aEdge, int aNet, const std::set<int>& aMates = {} ) const
         {
             const auto there = blocked.find( aEdge );
-            return there != blocked.end() && ( there->second.size() > 1 || !there->second.contains( aNet ) );
+            return there != blocked.end()
+                   && std::ranges::any_of( there->second, [&]( const auto& o ) { return o.first != aNet && ( o.second || !aMates.contains( o.first ) ); } );
         }
 
         /// Whether a pad or via is this far from the lane where it crosses the edge.  Measured from the lane itself:
@@ -652,7 +811,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                      std::set<int>* aOut = nullptr, const LANE* aLane = nullptr )
     {
         // A lane is known to pass the bodies there, a via in it is wider
-        if( aMesh.Blocked( aEdge, aLayer, aOwn, !aLane || aWidth >= aVia ) )
+        if( aMesh.Blocked( aEdge, aLayer, aOwn, !aLane || aWidth >= viaOf[aEdge] ) )
             return SHUT;
 
         // The links on the whole cut, in order, each with the edge it crosses there
@@ -699,7 +858,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 return aWidth;
 
             const bool via = widened[size_t( aOne.edge ) * layers + aLayer] > 0 && viaOn.count( { aOne.path, aOne.edge } );
-            return via ? std::max( aLinks[aOne.path].width[0], aVia ) : aLinks[aOne.path].width[0];
+            return via ? std::max( aLinks[aOne.path].width[0], viaOf[aOne.edge] ) : aLinks[aOne.path].width[0];
         };
 
         // What does not give way: a lane, or the body the cut ends at
@@ -908,6 +1067,15 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
     std::vector<int> corridor( aLinks.size(), NONE );
     std::vector<std::array<int, 3>> ends( aLinks.size() ); ///< start node, finish node, net
 
+    for( size_t i = 0; i < aLinks.size(); ++i )
+    {
+        const auto from = nodeAt.find( { aLinks[i].from[0].x, aLinks[i].from[0].y } );
+        const auto to = nodeAt.find( { aLinks[i].to[0].x, aLinks[i].to[0].y } );
+
+        if( from != nodeAt.end() && to != nodeAt.end() )
+            ends[i] = { from->second, to->second, aLinks[i].nets[0] };
+    }
+
     // Per triangle and layer, the stretches of the ways links would take with the board to themselves
     std::vector<std::vector<std::pair<int, VECTOR2D>>> wanted( tris.size() * layers );
 
@@ -1053,9 +1221,27 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
     };
 
     // The leader of a bus leaves it where it ends
+    // By edge, the ball field it lies in; one link at a time fits between balls, so a bus comes apart at the edge of the field
+    const auto fieldAt = [&]( const VECTOR2D& aAt )
+    {
+        const auto& all = aMesh.BallFields();
+        const auto  it = std::ranges::find_if( all, [&]( const BOX2I& aField ) { return aField.Contains( VECTOR2I( aAt ) ); } );
+        return it == all.end() ? NONE : int( it - all.begin() );
+    };
+
+    std::vector<int> field( edges.size() );
+
+    for( size_t e = 0; e < edges.size(); ++e )
+        field[e] = fieldAt( midOf( int( e ) ) );
+
+    const auto inFieldOf = [&]( int aEdge, const VECTOR2I& aPin ) { return field[aEdge] != NONE && aMesh.BallFields()[field[aEdge]].Contains( aPin ); };
+
     auto leaves = [&]( size_t aIndex, int aEdge )
     {
         const FOLLOW& f = follow[aIndex];
+
+        if( inFieldOf( aEdge, aLinks[aIndex].to[0] ) )
+            return true;
 
         return f.leader == NONE ? ( midOf( aEdge ) - VECTOR2D( aLinks[aIndex].to[0] ) ).EuclideanNorm() <= CORRIDOR_REACH
                                 : ( midOf( aEdge ) - f.leaveAt ).EuclideanNorm() <= f.reach;
@@ -1092,6 +1278,72 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         }
 
         return nullptr;
+    };
+
+    struct JOIN
+    {
+        VECTOR2I near;
+        VECTOR2I past;            ///< where the way along the piece beside the pin meets the piece past the corner
+        VECTOR2I corner;
+        double   off = SHUT;      ///< how far it misses that piece
+        bool     onward = false;  ///< whether it goes round the corner the way the line runs
+        bool     shorter = false; ///< whether that way is hardly longer than the road
+    };
+
+    auto joinOf = [&]( size_t aIndex, int aEnd, const SHAPE_LINE_CHAIN& aLine )
+    {
+        const VECTOR2I pin = aEnd ? aLinks[aIndex].to[0] : aLinks[aIndex].from[0];
+        JOIN           join{ aLine.NearestPoint( pin ), {}, {} };
+        const int      on = aLine.NearestSegment( pin );
+        const double   start = aLine.PathLength( join.near, on );
+        const double   until = aLine.PathLength( aLine.NearestPoint( aEnd ? aLinks[aIndex].from[0] : aLinks[aIndex].to[0] ) );
+        const int      next = on + ( until > start ? 1 : -1 );
+
+        if( next < 0 || next >= aLine.SegmentCount() )
+            return join;
+
+        const SEG          beside = aLine.CSegment( on ), past = aLine.CSegment( next );
+        const OPT_VECTOR2I at = past.Intersect( SEG( pin, pin + beside.B - beside.A ), false, true );
+
+        // Round a square corner or a sharper one it goes about something
+        if( !at || VECTOR2D( beside.B - beside.A ).Dot( past.B - past.A ) < LANE_SNUG )
+            return join;
+
+        join.past = past.NearestPoint( *at );
+        join.corner = next > on ? past.A : past.B;
+        join.onward = next > on;
+        join.off = past.Distance( *at );
+
+        const double onRoad = std::abs( until - start ) - std::abs( until - aLine.PathLength( join.past, next ) );
+        const double alone = ( join.past - pin ).EuclideanNorm() - ( join.near - pin ).EuclideanNorm();
+
+        join.shorter = join.off <= LANE_SNUG && LANE_ALONE * alone < onRoad;
+        return join;
+    };
+
+    // Where a link gets on a road from one of its pins: at the nearest point.  But where the road bends soon after that,
+    // the pin may lie beside the piece before the corner: then the link runs along with it and gets on past the corner,
+    // instead of sideways to its lane first.  Where others of the road do, one right beside its lane does too: in its lane
+    // before the corner it would stand in their way
+    auto joinAt = [&]( size_t aIndex, int aEnd, const OWN_LEG& aOwn )
+    {
+        const VECTOR2I pin = aEnd ? aLinks[aIndex].to[0] : aLinks[aIndex].from[0];
+        const JOIN     join = joinOf( aIndex, aEnd, aOwn.part.line );
+        bool           past = join.shorter;
+
+        for( size_t i = 0; i < aLinks.size() && !past && join.off <= aOwn.road->Reach( laneWidth, aClearance ); ++i )
+        {
+            const int      net = aLinks[i].nets[0];
+            const OWN_LEG* other = alg::contains( aOwn.road->nets, net ) ? ownOn( *aOwn.leg, net ) : nullptr;
+
+            for( int end = 0; other && end < 2 && !past; ++end )
+            {
+                const JOIN its = joinOf( i, end, other->part.line );
+                past = its.shorter && its.corner == join.corner && its.onward == join.onward;
+            }
+        }
+
+        return SEG( pin, past ? join.past : join.near );
     };
 
     // Whether a leg is a net's road beside a place
@@ -1319,7 +1571,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
                 away[end] = far;
                 beside[end] = reach;
-                ways[end] = SEG( pin, own.part.line.NearestPoint( pin ) );
+                ways[end] = joinAt( i, end, own );
             }
         }
 
@@ -1398,6 +1650,13 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
     bool                           leavesLane = false;      ///< whether it may go beside its lane where it has to
     bool                           keepsLane = false;       ///< whether the link that looks for its way does
 
+    // Whether a link pays for lying among pads: not on its own road, which was drawn past them
+    const auto amongPads = [&]( size_t aIndex, int aEdge, int aLayer )
+    {
+        const std::vector<char>& zones = inLane[aIndex];
+        return crowded[aEdge] && ( zones.empty() || zones[size_t( aEdge ) * layers + aLayer] == ANYWHERE );
+    };
+
     // The way of each link from its pins to the nearest of its roads: only there it gets on and off
     std::vector<std::array<SEG, 2>> ways( aLinks.size() );
 
@@ -1415,7 +1674,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 if( far < away )
                 {
                     away = far;
-                    ways[i][end] = SEG( pin, own.part.line.NearestPoint( pin ) );
+                    ways[i][end] = joinAt( i, end, own );
                 }
             }
         }
@@ -1430,11 +1689,33 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
     {
         const VECTOR2I          mid( midOf( aEdge ) );
         const SHAPE_LINE_CHAIN& own = ownOn( aLeg, aLinks[aIndex].nets[0] )->part.line;
+        VECTOR2I                across = mid; // where its road crosses the edge
+
+        for( int s = 0; s < own.SegmentCount(); ++s )
+        {
+            if( const OPT_VECTOR2I at = own.CSegment( s ).Intersect( SEG( nodes[edges[aEdge].a].pos, nodes[edges[aEdge].b].pos ) ) )
+            {
+                across = *at;
+                break;
+            }
+        }
 
         for( int end : { 0, 1 } )
         {
             if( ways[aIndex][end].Distance( mid ) <= LANE_PIN && !standsIn.contains( { aIndex, end, &aLeg } ) )
                 return false;
+
+            // Nor short of where it gets on: on a long way beside the road it is still on its way there
+            const VECTOR2I on = ways[aIndex][end].B;
+
+            if( !standsIn.contains( { aIndex, end, &aLeg } ) && own.Distance( on ) <= LANE_SNUG )
+            {
+                const VECTOR2I far = end ? aLinks[aIndex].from[0] : aLinks[aIndex].to[0];
+                const double   joins = own.PathLength( own.NearestPoint( on ) );
+
+                if( ( own.PathLength( own.NearestPoint( across ) ) - joins ) * ( own.PathLength( own.NearestPoint( far ) ) - joins ) < 0 )
+                    return false;
+            }
         }
 
         for( int point : { 0, -1 } )
@@ -1452,6 +1733,18 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
         return true;
     };
+
+    // The vias the links start at
+    std::set<int> startVias;
+
+    for( const auto& link : ends )
+    {
+        for( int n : { link[0], link[1] } )
+        {
+            if( nodes[n].round == aVia / 2 && nodes[n].half == VECTOR2I( aVia / 2, aVia / 2 ) && nodes[n].layers.count() > 1 )
+                startVias.insert( n );
+        }
+    }
 
     // Where a lane along a line crosses the edges, and where something stands on it
     auto layLane = [&]( LANE& aLane, const SHAPE_LINE_CHAIN& aLine )
@@ -1487,14 +1780,14 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     // Only where it passes the pad: the lane is free on the edges that run to it from further on
                     if( node.layers.Contains( aLane.on ) && VECTOR2D( *at - node.pos ).EuclideanNorm() < node.Reach( dir, aLane.on ) + room
                         && !aLane.Clears( e, node, room ) )
-                        aLane.blocked[e].insert( node.net );
+                        aLane.blocked[e][node.net] |= !startVias.contains( end );
                 }
 
                 // A body across the edge closes the lane only where the lane runs over it
                 for( int n : aMesh.Blockers( e ) )
                 {
                     if( nodes[n].layers.Contains( aLane.on ) && !aLane.Clears( e, nodes[n], room ) )
-                        aLane.blocked[e].insert( nodes[n].net );
+                        aLane.blocked[e][nodes[n].net] |= !startVias.contains( n );
                 }
 
                 break;
@@ -1627,25 +1920,24 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         {
             const int e = slot / layers;
             const SEG edge( nodes[edges[e].a].pos, nodes[edges[e].b].pos );
-            bool      inRoad = false;
-            bool      open = inLane[i][slot] != ANYWHERE;
 
-            for( const LANE_ROW& row : laneRows )
+            if( inLane[i][slot] != ANYWHERE )
+                continue;
+
+            const PCB_LAYER_ID layer = aMesh.LayerId( slot % layers );
+
+            const bool inRoad = std::ranges::any_of( laneRows, [&]( const LANE_ROW& row )
             {
-                const OWN_LEG* own = open ? nullptr : ownOn( *row.leg, aLinks[i].nets[0] );
+                const OWN_LEG* own = row.leg->layer == layer ? ownOn( *row.leg, aLinks[i].nets[0] ) : nullptr;
+                return own && own->part.Crosses( edge, row.road->Reach( laneWidth, aClearance ) );
+            } ) || std::ranges::any_of( gaps[aLinks[i].nets[0]], [&]( const GAP& gap )
+            {
+                return gap.leg.layer == layer && gap.leg.Crosses( edge, gap.reach );
+            } );
 
-                if( !own )
-                    continue;
-
-                open = !keepsTo( i, *row.leg, e );
-                inRoad |= aMesh.LayerId( slot % layers ) == row.leg->layer
-                          && own->part.Crosses( edge, row.road->Reach( laneWidth, aClearance ) );
-            }
-
-            for( const GAP& gap : gaps[aLinks[i].nets[0]] )
-                inRoad |= aMesh.LayerId( slot % layers ) == gap.leg.layer && gap.leg.Crosses( edge, gap.reach );
-
-            if( inRoad && !open )
+            // Only few edges are in its roads, and what keeps it there takes long to tell
+            if( inRoad && std::ranges::all_of( laneRows, [&]( const LANE_ROW& row )
+                        { return !ownOn( *row.leg, aLinks[i].nets[0] ) || keepsTo( i, *row.leg, e ); } ) )
                 inLane[i][slot] = LANE_ONLY;
         }
     };
@@ -1764,6 +2056,61 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         return aLane == NONE ? nullptr : &lanes[lanesOf[aIndex][aLane]];
     };
 
+    // Whether a via finds a place on an edge between the lanes beside its gaps, which stay where they are
+    struct VIA_GAP
+    {
+        int    layer;
+        int    gap;
+        double lane; ///< where its own lane crosses the edge, SHUT if it is in none there
+    };
+
+    auto holdsVia = [&]( int aEdge, const std::array<VIA_GAP, 2>& aGaps, int aNet )
+    {
+        double lo = 0, hi = SHUT;
+
+        for( const VIA_GAP& gap : aGaps )
+        {
+            const size_t slot = size_t( aEdge ) * layers + gap.layer;
+
+            if( gap.lane != SHUT )
+            {
+                lo = std::max( lo, gap.lane - VIA_STEP );
+                hi = std::min( hi, gap.lane + VIA_STEP );
+                continue;
+            }
+
+            for( int way : { -1, 1 } )
+            {
+                double room = viaOf[aEdge] / 2.0;
+                int    last = aNet;
+
+                for( int k = way < 0 ? gap.gap - 1 : gap.gap; k >= 0 && k < int( order[slot].size() ); k += way )
+                {
+                    const int path = order[slot][k];
+                    const int width = viaOn.contains( { path, aEdge } ) ? viaOf[aEdge] : aLinks[path].width[0];
+
+                    if( netOf( path ) != last )
+                        room += aClearance + width;
+
+                    last = netOf( path );
+
+                    if( last == aNet || laneAt[slot][k] == SHUT )
+                        continue;
+
+                    if( way < 0 )
+                        lo = std::max( lo, laneAt[slot][k] + room - width / 2.0 );
+                    else
+                        hi = std::min( hi, laneAt[slot][k] - room + width / 2.0 );
+
+                    break;
+                }
+            }
+        }
+
+        return std::ranges::any_of( ( *viaSpots )[aEdge], [&]( const VIA_SPOT& s )
+                                    { return ( s.net == 0 || s.net == aNet ) && s.at >= lo - VIA_STEP && s.at <= hi + VIA_STEP; } );
+    };
+
     // Whether a link beside its lanes pays for that at an edge on a layer
     auto leavesRoad = [&]( size_t aIndex, size_t aSlot )
     {
@@ -1796,7 +2143,18 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
     fits.fill( std::vector<std::vector<double>>( edges.size() * layers ) );
 
-    auto seek = [&]( size_t index )
+    // Where something stands in the way of nets that are not its own
+    std::vector<bool> walled( edges.size() * layers );
+
+    for( size_t at = 0; at < walled.size(); ++at )
+        walled[at] = aMesh.Blocked( int( at / layers ), int( at % layers ), {}, true );
+
+    COSTS best;
+
+    bool halted = false; ///< the search gave up at its limit
+
+    // aBack: from the finish to the start
+    auto seek = [&]( size_t index, size_t aLimit = std::numeric_limits<size_t>::max(), bool aBack = false )
     {
         const BUNDLE& link = aLinks[index];
         const int     path = int( index );
@@ -1808,8 +2166,12 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         if( from == nodeAt.end() || to == nodeAt.end() )
             return false;
 
+        if( aBack )
+            std::swap( from, to );
+
+        halted = false;
         const int start = from->second, finish = to->second;
-        ends[index] = { start, finish, net };
+
         const std::set<int> own = { net };
 
         auto onLayer = [&]( int aNode, int aLayer ) { return nodes[aNode].layers.Contains( aMesh.LayerId( aLayer ) ); };
@@ -1823,7 +2185,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
             // A bus narrows to single links at its pins, and where a link runs in a lane of its own it needs that alone
             const double wide = berth[index];
-            const bool   single = aLane || ( midOf( aEdge ) - VECTOR2D( nodes[start].pos ) ).EuclideanNorm() < wide
+            const bool   single = aLane || field[aEdge] != NONE || ( midOf( aEdge ) - VECTOR2D( nodes[start].pos ) ).EuclideanNorm() < wide
                                || ( midOf( aEdge ) - VECTOR2D( nodes[finish].pos ) ).EuclideanNorm() < wide;
 
             return room( aEdge, aLayer, single ? link.width[0] : berth[index], aGap, own, aOut, aLane );
@@ -1837,7 +2199,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
         fitted.clear();
 
-        auto fit = [&]( int aEdge, int aLayer, bool aIsVia ) -> const std::vector<double>&
+        auto fit = [&]( int aEdge, int aLayer, bool aIsVia, int aGap )
         {
             const size_t         at = size_t( aEdge ) * layers + aLayer;
             std::vector<double>& costs = fits[aIsVia][at];
@@ -1845,12 +2207,13 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             if( costs.empty() )
             {
                 fitted.push_back( at );
-
-                for( int g = 0; g <= int( order[at].size() ); ++g )
-                    costs.push_back( aIsVia ? room( aEdge, aLayer, aVia, g, own ) : open( aEdge, aLayer, g ) );
+                costs.assign( order[at].size() + 1, UNKNOWN );
             }
 
-            return costs;
+            if( costs[aGap] == UNKNOWN )
+                costs[aGap] = aIsVia ? room( aEdge, aLayer, viaOf[aEdge], aGap, own ) : open( aEdge, aLayer, aGap );
+
+            return costs[aGap];
         };
 
         // Dijkstra over crossings; the path to a state is kept as the states before it
@@ -1861,8 +2224,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             double cost;
         };
 
-        std::vector<NODE>                    found;
-        std::unordered_map<uint64_t, double>  best;
+        std::vector<NODE> found;
+        best.Clear();
         using Q = std::pair<double, int>;
         std::priority_queue<Q, std::vector<Q>, std::greater<Q>> queue;
 
@@ -1904,23 +2267,204 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             return range;
         };
 
+        // The least that is left to pay from an edge on a layer on, walked back from the finish, so the search heads
+        // there: past no wall, no more off a stretch than the links that run there give, and what its own net has for next to
+        // nothing.  It walks only as far as the search asks: what lies beyond costs at least as much as it has come
+        using AT = std::pair<double, size_t>;
+        std::vector<double> ahead( edges.size() * layers, SHUT );
+        std::priority_queue<AT, std::vector<AT>, std::greater<AT>> behind;
+        double     come = 0; ///< how far it has walked, with what is left to the start at least
+        const auto isOwn = [&]( int aPath ) { return netOf( aPath ) == net; };
+        bool       rideable = false;
+
+        for( size_t j = 0; j < plans.size() && !rideable; ++j )
+            rideable = int( j ) != path && plans[j].found && isOwn( int( j ) );
+
+        // The least there can be from the start to a place: the walk back heads there, not all about the finish
+        const auto aim = [&]( size_t aAt )
+        {
+            const VECTOR2D off = midOf( int( aAt / layers ) ) - VECTOR2D( nodes[start].pos );
+            return ( std::abs( off.x ) + std::abs( off.y ) ) * ( rideable ? OWN_COST : ALONG_COST );
+        };
+
+        auto reach = [&]( size_t aAt, double aCost )
+        {
+            if( aCost < ahead[aAt] )
+            {
+                ahead[aAt] = aCost;
+                behind.emplace( aCost + aim( aAt ), aAt );
+            }
+        };
+
+        for( int t : nodeTris[finish] )
+        {
+            for( int e : triEdges[t] )
+            {
+                for( int l = 0; l < layers; ++l )
+                {
+                    if( onLayer( finish, l ) )
+                        reach( size_t( e ) * layers + l, 0 );
+                }
+            }
+        }
+
+        if( behind.empty() )
+            return false;
+
+        const auto passes = [&]( size_t aAt )
+        {
+            const int e = int( aAt / layers ), l = int( aAt % layers );
+            return !isPlane( l ) && edgeTris[e].size() == 2 && !barred( index, aAt )
+                   && !( walled[aAt] && aMesh.Blocked( e, l, own, lanesOf[index].empty() ) );
+        };
+
+        // Whether any place on an edge takes the link, or a via of it
+        const auto takes = [&]( size_t aAt, bool aIsVia )
+        {
+            for( int g = 0; g <= int( order[aAt].size() ); ++g )
+            {
+                if( fit( int( aAt / layers ), int( aAt % layers ), aIsVia, g ) != SHUT )
+                    return true;
+            }
+
+            return false;
+        };
+
+        // Whether the link gets from any place on an edge to its finish, past the links that run round the pin
+        const auto endsBy = [&]( int aTri, int aEdge, int aLayer )
+        {
+            const PORT entry{ NONE, aEdge };
+
+            for( int g = 0; g <= int( order[size_t( aEdge ) * layers + aLayer].size() ); ++g )
+            {
+                if( cutsToPin( aTri, aLayer, net, place( aTri, entry, aLayer, NONE, g ), entry, finish ) != SHUT )
+                    return true;
+            }
+
+            return false;
+        };
+
+        // A finish that is boxed in shows within a few edges of it; from the start the search would go
+        // over the whole board first
+        const auto boxedIn = [&]()
+        {
+            std::vector<size_t> flood;
+            std::set<size_t>    seen;
+            const auto          add = [&]( size_t aAt )
+            {
+                if( seen.insert( aAt ).second )
+                    flood.push_back( aAt );
+            };
+
+            for( int t : nodeTris[finish] )
+            {
+                if( std::ranges::count( tris[t], start ) > 0 )
+                    return false;
+
+                for( int e : triEdges[t] )
+                {
+                    for( int l = 0; l < layers; ++l )
+                    {
+                        if( onLayer( finish, l ) && endsBy( t, e, l ) )
+                            add( size_t( e ) * layers + l );
+                    }
+                }
+            }
+
+            for( size_t k = 0; k < flood.size(); ++k )
+            {
+                const size_t at = flood[k];
+                const int    e = int( at / layers ), l = int( at % layers );
+
+                if( k == BOXED_IN || std::ranges::any_of( edgeTris[e], [&]( int t ) { return std::ranges::count( tris[t], start ) > 0; } ) )
+                    return false;
+
+                if( !passes( at ) )
+                    continue;
+
+                const bool changes = takes( at, true );
+
+                if( changes || takes( at, false ) )
+                {
+                    for( int t : edgeTris[e] )
+                    {
+                        for( int f : triEdges[t] )
+                            add( size_t( f ) * layers + l );
+                    }
+                }
+
+                for( int onto = 0; changes && onto < layers; ++onto )
+                    add( size_t( e ) * layers + onto );
+            }
+
+            return true;
+        };
+
+        if( lanesOf[index].empty() && boxedIn() )
+            return false;
+
+        auto walkBack = [&]()
+        {
+            const auto [key, at] = behind.top();
+            behind.pop();
+
+            const int e = int( at / layers ), l = int( at % layers );
+
+            if( const double cost = ahead[at]; key == cost + aim( at ) && passes( at ) )
+            {
+                for( int t : edgeTris[e] )
+                {
+                    const bool rides = rideable && std::ranges::any_of( chords[size_t( t ) * layers + l], [&]( const CHORD& c ) { return isOwn( c.path ); } );
+
+                    for( int f : triEdges[t] )
+                    {
+                        const size_t   from = size_t( f ) * layers + l;
+                        const VECTOR2D step = midOf( e ) - midOf( f );
+                        const int      beside = std::min( { GROUP_FULL, int( order[at].size() ), int( order[from].size() ) } );
+                        const double   share = rides ? OWN_COST : 1 - ( 1 - ALONG_COST ) * beside / GROUP_FULL + ( amongPads( index, e, l ) ? CROWD_COST : 0 );
+
+                        if( f != e )
+                            reach( from, cost + ( std::abs( step.x ) + std::abs( step.y ) ) * share );
+                    }
+                }
+
+                const bool there = rideable && std::ranges::any_of( order[at], [&]( int p ) { return isOwn( p ) && viaOn.count( { p, e } ); } );
+
+                for( int k = 0; k < layers; ++k )
+                {
+                    if( !isPlane( k ) )
+                        reach( size_t( e ) * layers + k, cost + ( there ? 0 : VIA_COST * ( met[e] ? SHARED_VIA : 1 ) ) );
+                }
+            }
+
+            come = behind.empty() ? SHUT : behind.top().first;
+        };
+
+        auto left = [&]( const STATE& aState )
+        {
+            if( aState.tri == NONE || aState.edge == NONE )
+                return 0.0;
+
+            const size_t at = size_t( aState.edge ) * layers + aState.layer;
+            return come == SHUT ? ahead[at] : std::min( std::max( 0.0, come - aim( at ) ), ahead[at] );
+        };
+
         auto push = [&]( const STATE& aState, int aPrev, double aCost )
         {
-            if( aCost == SHUT )
+            const double rest = aCost == SHUT ? SHUT : left( aState );
+
+            if( rest == SHUT )
                 return;
 
-            auto [it, fresh] = best.emplace( aState.key(), aCost );
-
-            if( !fresh && it->second <= aCost )
+            if( !best.Lower( aState.key(), aCost ) )
                 return;
 
-            it->second = aCost;
             found.push_back( { aState, aPrev, aCost } );
-            queue.emplace( aCost, int( found.size() ) - 1 );
+            queue.emplace( aCost + rest, int( found.size() ) - 1 );
         };
 
         // Its lane alone holds a link that has one: it follows no leader besides
-        const bool bound = !keepsLane && follow[index].leader != NONE;
+        const bool bound = !aBack && !keepsLane && follow[index].leader != NONE;
 
         // A link of a bus gets from its pin onto the strip its leader laid, crosses what the leader crosses, right
         // beside its neighbour there, and looks for its own way again only where it leaves.  By edge: its place on
@@ -1980,6 +2524,10 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             }
         }
 
+        // Out of a ball field each link comes by its own gap, so the bus gathers all along its edge, however deep the pin lies
+        const int  pinField = fieldAt( nodes[start].pos );
+        const auto fromField = [&]( int aEdge ) { return std::sqrt( double( aMesh.BallFields()[pinField].SquaredDistance( VECTOR2I( midOf( aEdge ) ) ) ) ); };
+
         const int  bus = bound ? offPin( follow[index].leader ).layer : NONE; ///< the layer it has to run on
         const bool onBus = bus != NONE && onLayer( start, bus );
         int        startLayers = 0;
@@ -1994,7 +2542,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     continue;
 
                 for( int t : nodeTris[start] )
-                    push( { t, l, NONE, 0, l, 0, keepsLane || ( !bound && busOf[index] == NONE ) }, NONE, 0 );
+                    push( { t, l, NONE, 0, l, 0, aBack || keepsLane || ( !bound && busOf[index] == NONE ) }, NONE, 0 );
             }
         }
 
@@ -2020,15 +2568,36 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         std::vector<std::tuple<int, int, double>> rim;     ///< chords of other nets: both places, price
         int goal = NONE;
 
-        while( !queue.empty() )
+        for( size_t looked = 0; !queue.empty(); ++looked )
         {
-            auto [c, at] = queue.top();
+            if( looked == aLimit || aTeam.Beaten( aMe ) )
+            {
+                halted = true;
+                return false;
+            }
+
+            const auto [key, at] = queue.top();
             queue.pop();
 
-            const STATE s = found[at].state;
+            const STATE  s = found[at].state;
+            const double c = found[at].cost;
 
-            if( c > best[s.key()] )
+            if( c > best.Of( s.key() ) )
                 continue;
+
+            // Walked back twice as far each time, so a place waits only a few times for what is left from it
+            const double stride = std::max( VIA_COST, STRIDE * come );
+
+            while( !aTeam.Beaten( aMe ) && s.edge != NONE && come < stride && come < ahead[size_t( s.edge ) * layers + s.layer] + aim( size_t( s.edge ) * layers + s.layer ) )
+                walkBack();
+
+            if( const double now = c + left( s ); now > key )
+            {
+                if( now < SHUT )
+                    queue.emplace( now, at );
+
+                continue;
+            }
 
             // The finish pin, by the cheapest way
             if( s.tri == NONE )
@@ -2103,7 +2672,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
                 if( onto == NONE )
                 {
-                    if( ( midOf( e ) - VECTOR2D( nodes[start].pos ) ).EuclideanNorm() <= follow[index].join + follow[index].reach )
+                    if( ( pinField != NONE && fromField( e ) <= follow[index].reach )
+                        || ( midOf( e ) - VECTOR2D( nodes[start].pos ) ).EuclideanNorm() <= follow[index].join + follow[index].reach )
                         steps.emplace_back( e, false );
 
                     continue;
@@ -2127,6 +2697,18 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 const bool              onStrip = bound && !s.left && s.layer == bus && rideAt[e] != NONE;
 
                 if( barred( index, size_t( e ) * layers + s.layer ) )
+                    continue;
+
+                // A way goes over an edge once on each layer: twice is a loop, and an edge has one place for it there
+                std::vector<bool> been( layers, false );
+
+                for( int k = at; k != NONE; k = found[k].prev )
+                {
+                    if( found[k].state.edge == e )
+                        been[found[k].state.layer] = been[found[k].state.from] = true;
+                }
+
+                if( been[s.layer] )
                     continue;
 
                 // The leader of a bus lays it along the road found for it
@@ -2203,26 +2785,26 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     if( rides( s.tri, s.layer, entry, s.gap, { NONE, e }, g, net, int( aLinks.size() ) ) )
                         cost += OWN_COST * length;
                     else
-                        cost += length * ( ( 1 - ( 1 - ALONG_COST ) * beside / GROUP_FULL ) + ( crowded[e] ? CROWD_COST : 0 ) )
+                        cost += length * ( ( 1 - ( 1 - ALONG_COST ) * beside / GROUP_FULL ) + ( amongPads( index, e, s.layer ) ? CROWD_COST : 0 ) )
                                 + ( across ? ACROSS_COST * inTheWay( s.tri, s.layer, path, step ) : 0 );
 
                     // Its lane tells where it crosses, so what stands elsewhere on the edge is no matter
                     auto drops = [&]( int aLayer, int aGap, int aLane )
                     {
-                        return aLane == NONE ? fit( e, aLayer, true )[aGap] : room( e, aLayer, aVia, aGap, own, nullptr, laneOf( index, aLane ) );
+                        return aLane == NONE ? fit( e, aLayer, true, aGap ) : room( e, aLayer, viaOf[e], aGap, own, nullptr, laneOf( index, aLane ) );
                     };
 
-                    push( { next, s.layer, e, g, s.layer, g, left, came, came }, at, cost + ( came == NONE ? fit( e, s.layer, false )[g] : open( e, s.layer, g, laneOf( index, came ) ) ) );
+                    push( { next, s.layer, e, g, s.layer, g, left, came, came }, at, cost + ( came == NONE ? fit( e, s.layer, false, g ) : open( e, s.layer, g, laneOf( index, came ) ) ) );
 
                     // Or down a via on this edge, to any place in the other layer's order
-                    if( !mayChange )
+                    if( !mayChange || aVia <= 0 || !bores( e, net ) )
                         continue;
 
                     const double drop = aVia > 0 ? drops( s.layer, g, came ) : SHUT;
 
                     for( int l = 0; l < layers; ++l )
                     {
-                        if( l == s.layer || isPlane( l ) || ( bound && l == bus && ( left ? kept[e] : rideAt[e] != NONE ) )
+                        if( l == s.layer || been[l] || isPlane( l ) || ( bound && l == bus && ( left ? kept[e] : rideAt[e] != NONE ) )
                             || barred( index, size_t( e ) * layers + l ) )
                             continue;
 
@@ -2249,6 +2831,9 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                             const double turned = laneFit( index, lane, e, l, k );
 
                             if( turned == SHUT )
+                                continue;
+
+                            if( !holdsVia( e, { VIA_GAP{ s.layer, g, laneOn( index, came, e ) }, VIA_GAP{ l, k, laneOn( index, lane, e ) } }, net ) )
                                 continue;
 
                             const double land = drops( l, k, lane );
@@ -2299,8 +2884,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 open( n.edge, n.from, n.out, laneOf( index, n.came ), &victims );
             else
             {
-                room( n.edge, n.from, aVia, n.out, own, &victims, laneOf( index, n.came ) );
-                room( n.edge, n.layer, aVia, n.gap, own, &victims, laneOf( index, n.lane ) );
+                room( n.edge, n.from, viaOf[n.edge], n.out, own, &victims, laneOf( index, n.came ) );
+                room( n.edge, n.layer, viaOf[n.edge], n.gap, own, &victims, laneOf( index, n.lane ) );
             }
 
             entry = { NONE, n.edge };
@@ -2311,6 +2896,82 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
     // The cheapest way for one link between what is planned; fills way, takes no places.  One that finds none in the
     // lanes of its road goes over the roads of others, then leaves its lanes where it must
+    const bool roaded = std::ranges::any_of( roadsAt, []( const auto& aRoads ) { return !aRoads.empty(); } );
+
+    // A way found from the finish, told from the start
+    auto turnRound = [&]( size_t aIndex )
+    {
+        std::vector<STATE> turned;
+
+        for( size_t k = way.size(); k-- > 0; )
+        {
+            STATE state = way[k];
+
+            if( k + 1 < way.size() )
+            {
+                const STATE& next = way[k + 1];
+                state = { way[k].tri, way[k].layer, next.edge, next.out, next.layer, next.gap, next.left, next.came, next.lane };
+            }
+            else
+            {
+                state = { way[k].tri, way[k].layer, NONE, 0, way[k].layer, 0, way[k].left };
+            }
+
+            turned.push_back( state );
+        }
+
+        way = turned;
+
+        // What a way costs counts the step off the pin it starts at, not the one onto the pin it ends at
+        const auto step = [&]( const STATE& aAt, const VECTOR2I& aPin )
+        {
+            const VECTOR2D off = midOf( aAt.edge ) - VECTOR2D( aPin );
+            return ( std::abs( off.x ) + std::abs( off.y ) ) * ( dear[aAt.edge] ? SHUN_COST : 1 ) * ( amongPads( aIndex, aAt.edge, aAt.layer ) ? 1 + CROWD_COST : 1 );
+        };
+
+        if( way.size() > 1 )
+            paid += step( way[1], aLinks[aIndex].from[0] ) - step( way.back(), aLinks[aIndex].to[0] );
+    };
+
+    // Shut in or among many planned links, an end costs a search that comes to it from far off most of its time, and
+    // one that starts there next to none.  Which end that is shows only on the way, so they take turns
+    auto find = [&]( size_t aIndex )
+    {
+        if( !lanesOf[aIndex].empty() )
+            return seek( aIndex, std::numeric_limits<size_t>::max(), false );
+
+        // In a bus only the start tells the strip.  A finish no way leads out of, not even off the strip, still spares the
+        // search from there the whole board
+        if( busOf[aIndex] != NONE || follow[aIndex].leader != NONE )
+        {
+            const bool any = seek( aIndex, LONG_SEARCH, false );
+
+            if( !halted )
+                return any;
+
+            const bool out = seek( aIndex, LONG_SEARCH, true );
+            return ( halted || out ) && seek( aIndex, std::numeric_limits<size_t>::max(), false );
+        }
+
+        for( size_t limit = LONG_SEARCH; !aTeam.Beaten( aMe ); limit *= LONGER )
+        {
+            for( bool back : { false, true } )
+            {
+                const bool any = seek( aIndex, limit, back );
+
+                if( halted )
+                    continue;
+
+                if( any && back )
+                    turnRound( aIndex );
+
+                return any;
+            }
+        }
+
+        return false;
+    };
+
     auto search = [&]( size_t aIndex )
     {
         keepsLane = !lanesOf[aIndex].empty() && !offRoad[aIndex].empty();
@@ -2321,9 +2982,12 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         {
             for( bool off : { true, false } )
             {
+                if( !off && !roaded )
+                    continue;
+
                 leavesLane = leaves;
                 keepsOff = off;
-                any = any || ( ( keepsLane || !leaves ) && seek( aIndex ) );
+                any = any || ( ( keepsLane || !leaves ) && find( aIndex ) );
             }
         }
 
@@ -2376,7 +3040,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     other.insert( other.begin() + std::min<size_t>( n.gap, other.size() ), path );
 
                     for( int l : { n.from, n.layer } )
-                        widened[size_t( n.edge ) * layers + l] += std::max( 0, aVia - aLinks[index].width[0] );
+                        widened[size_t( n.edge ) * layers + l] += std::max( 0, viaOf[n.edge] - aLinks[index].width[0] );
 
                     viaOn.emplace( path, n.edge );
                     plan.changes.push_back( { NONE, n.from, n.layer, {} } );
@@ -2597,7 +3261,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
     // A bus keeps its lines in order from pin to pin: each leaves it from the outside, on the side it goes to, and
     // those further out on that side leave with it.  One that has to cross many others for that does not belong in it
-    auto busAlong = [&]( size_t aLead, const std::vector<size_t>& aOpen, const std::set<int>& aGuide )
+    // One that comes to a way in aTried has been seen already: it has no members
+    auto busAlong = [&]( size_t aLead, const std::vector<size_t>& aOpen, const std::set<int>& aGuide, std::vector<std::vector<STATE>>& aTried )
     {
         BUS bus;
         bus.guide = aGuide;
@@ -2606,6 +3271,12 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         if( !searchLead( aLead, aGuide ) )
             return bus;
 
+        if( std::ranges::count( aTried, way ) )
+        {
+            return bus;
+        }
+
+        aTried.push_back( way );
         bus.gain = alone[aLead] - paid;
         bus.way = way;
         bus.members = { aLead };
@@ -2724,15 +3395,25 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         {
             BUS best;
             std::vector<std::vector<STATE>> leadWay( count );
+            const auto                      was = std::tuple( trail, strip, seat, follow );
+            size_t                          bestAt = 0; ///< the place of its leader among the open ones
 
-            for( size_t m : open )
+            for( size_t k = aMe; k < open.size(); k += aTeam.Count() )
             {
-                if( searchLead( m, {} ) )
-                    leadWay[m] = way;
+                if( searchLead( open[k], {} ) )
+                    leadWay[open[k]] = way;
             }
 
-            for( size_t lead : open )
+            aTeam.Share<std::vector<std::vector<STATE>>>( aMe, std::vector( leadWay ), [&]( const auto& aAll )
             {
+                for( size_t k = 0; k < open.size(); ++k )
+                    leadWay[open[k]] = ( *aAll[k % aTeam.Count()] )[open[k]];
+            } );
+
+            for( size_t k = aMe; k < open.size(); k += aTeam.Count() )
+            {
+                const size_t lead = open[k];
+
                 // Along its own way, or along that of any other as far as it goes
                 std::vector<std::set<int>> ways( 1 );
 
@@ -2747,12 +3428,28 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                         ways.push_back( roadBy( lead, way ) );
                 }
 
+                std::vector<std::vector<STATE>> tried;
+
                 for( const std::set<int>& road : ways )
                 {
-                    if( BUS bus = busAlong( lead, open, road ); bus.members.size() >= ROW_LINKS && bus.gain > best.gain )
+                    if( BUS bus = busAlong( lead, open, road, tried ); bus.members.size() >= ROW_LINKS && bus.gain > best.gain )
+                    {
                         best = bus;
+                        bestAt = k;
+                    }
                 }
             }
+
+            std::tie( trail, strip, seat, follow ) = was;
+
+            aTeam.Share<std::pair<BUS, size_t>>( aMe, std::pair( best, bestAt ), [&]( const auto& aAll )
+            {
+                for( const auto* other : aAll )
+                {
+                    if( other->first.gain > best.gain || ( other->first.gain == best.gain && other->second < bestAt ) )
+                        std::tie( best, bestAt ) = *other;
+                }
+            } );
 
             const std::vector<size_t>& joined = best.members;
 
@@ -2843,7 +3540,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 auto& where = laneAt[size_t( s.edge ) * layers + l];
                 where.erase( where.begin() + ( it - list.begin() ) );
                 list.erase( it );
-                widened[size_t( s.edge ) * layers + l] -= via ? std::max( 0, aVia - aLinks[aPath].width[0] ) : 0;
+                widened[size_t( s.edge ) * layers + l] -= via ? std::max( 0, viaOf[s.edge] - aLinks[aPath].width[0] ) : 0;
             }
         }
 
@@ -2892,7 +3589,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
     // one pushes planned links out, and those look for their way again.  A bus goes on and off the board as
     // one: its leader first, with room for all of it, then the others from the leader outwards.  Those that
     // find no place in it go on their own until it is laid again
-    auto settle = [&]( std::deque<size_t> aWaiting )
+    // aTogether: all planners do it at once and share the work
+    auto settle = [&]( std::deque<size_t> aWaiting, bool aTogether = false )
     {
         auto lay = [&]( size_t aIndex, double aLimit = SHUT )
         {
@@ -2916,8 +3614,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             {
                 if( crossing > 0 )
                 {
-                    ++quarrels[size_t( victim ) * count + aIndex];
-                    ++quarrels[aIndex * count + victim];
+                    fought.push_back( size_t( victim ) * count + aIndex );
+                    fought.push_back( aIndex * count + victim );
                     crossed.insert( unitOf( victim ) );
                     continue;
                 }
@@ -2957,7 +3655,20 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 {
                     busOf[i] = NONE;
                     follow[i] = FOLLOW();
-                    limit[i] = search( i ) ? ROW_DETOUR * paid : SHUT;
+                }
+
+                const int parts = aTogether ? aTeam.Count() : 1;
+
+                for( size_t k = aTogether ? aMe : 0; k < alone.size(); k += parts )
+                    limit[alone[k]] = search( alone[k] ) ? ROW_DETOUR * paid : SHUT;
+
+                if( aTogether )
+                {
+                    aTeam.Share<std::map<size_t, double>>( aMe, std::map( limit ), [&]( const auto& aAll )
+                    {
+                        for( const auto* some : aAll )
+                            limit.insert( some->begin(), some->end() );
+                    } );
                 }
 
                 for( size_t i : alone )
@@ -2997,13 +3708,85 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
     displace = true;
 
-    settle( { units.begin(), units.end() } );
+    double total = 0; ///< what the whole plan costs
+
+    auto board = std::tie( order, laneAt, chords, widened, viaOn, plans, trail, strip, follow, busOf, aboard, laned, shutOut );
+    using BOARD_STATE = decltype( std::make_tuple( order, laneAt, chords, widened, viaOn, plans, trail, strip, follow, busOf, aboard, laned, shutOut ) );
+
+    // Of so many changes, tried one after another, the first the board keeps; the end of them if it keeps none
+    auto firstKept = [&]( int aFrom, int aTo, const std::function<bool( int )>& aTry )
+    {
+        int       mine = NONE;
+        const int kept = aTeam.FirstKept( aMe, aFrom, aTo, [&]( int i )
+        {
+            if( !aTry( i ) )
+                return false;
+
+            mine = i;
+            return true;
+        } );
+
+        if( kept == aTo )
+            return kept;
+
+        struct KEPT
+        {
+            int                at;
+            double             total;
+            const BOARD_STATE* board;
+            const std::vector<int>* pushes;
+        };
+
+        BOARD_STATE    copy;
+        const std::vector ownPushed = pushed;
+
+        if( mine == kept )
+            copy = board;
+
+        aTeam.Share<KEPT>( aMe, { mine, total, &copy, &ownPushed }, [&]( const auto& aAll )
+        {
+            const KEPT& first = **std::ranges::find( aAll, kept, []( const KEPT* aKept ) { return aKept->at; } );
+            board = *first.board;
+            total = first.total;
+            pushed = *first.pushes;
+        } );
+
+        return kept;
+    };
+
+    // Tries so many changes one after another; whether the board kept any
+    auto keepsAny = [&]( size_t aCount, const std::function<bool( int )>& aTry )
+    {
+        const int end = int( aCount );
+        bool      any = false;
+
+        for( int from = 0; from < end; ++from )
+        {
+            from = firstKept( from, end, aTry );
+            any |= from < end;
+        }
+
+        return any;
+    };
+
+    settle( { units.begin(), units.end() }, true );
 
     // The first links were planned with the board empty: each looks again with all the others in place
     for( int round = 0; round < REVIEW_ROUNDS; ++round )
     {
-        for( size_t unit : units )
-            settle( { unit } );
+        keepsAny( units.size(), [&]( int i )
+        {
+            BOARD_STATE       was = board;
+            const std::vector wasPushed = pushed;
+            settle( { units[i] } );
+
+            if( order != std::get<0>( was ) || laneAt != std::get<1>( was ) || viaOn != std::get<4>( was ) || shutOut != std::get<12>( was ) )
+                return true;
+
+            board = std::move( was );
+            pushed = wasPushed;
+            return false;
+        } );
     }
 
     // Every net gets one lane of each leg for good, side by side, clear of what stands there and of the lanes of other
@@ -3275,6 +4058,16 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             return apart || !nodes[ends[aLink][aEnd]].layers.Contains( layer ) ? UNDER_COST : 1;
         };
 
+        // What it costs a net to cross a lane of a leg where it changes over to a road of its own on another layer: in the
+        // middle of the leg each gets a via in its own lane and crosses none, near an end they turn off together
+        auto underAt = [&]( size_t aRow, int aAt ) -> double
+        {
+            const LANE_ROW& row = laneRows[aRow];
+            const int       reach = int( row.road->Reach( laneWidth, aClearance ) );
+
+            return aAt >= reach && aAt <= int( row.leg->line.Length() ) - reach ? 0 : UNDER_COST;
+        };
+
         // A pad may be left at more than one point: links of a net meet there all the same
         auto padAt = [&]( size_t aLink, int aEnd ) -> const PAD*
         {
@@ -3301,25 +4094,47 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     } );
         };
 
-        // Whether another road of the net runs nearer to a pin than a leg does: then the net leaves the leg where that road does,
-        // whatever way its link found first
+        // Whether the net's other roads lead from a leg to nearer a pin than the leg itself: then the net leaves the leg where
+        // those do, whatever way its link found first
         auto branchTo = [&]( int aNet, size_t aRow, const VECTOR2I& aPin )
         {
             const LANE_ROW& row = laneRows[aRow];
             const int       reach = int( row.road->Reach( laneWidth, aClearance ) );
 
-            return std::ranges::any_of( laneRows, [&]( const LANE_ROW& aEnd )
-                    {
-                        const OWN_LEG* own = aEnd.road == row.road ? nullptr : ownOn( *aEnd.leg, aNet );
+            auto meets = [&]( const SHAPE_LINE_CHAIN& aOne, const SHAPE_LINE_CHAIN& aTwo )
+            {
+                const VECTOR2I meet = meetOf( aOne, aTwo );
+                return aOne.Distance( meet ) <= reach && aTwo.Distance( meet ) <= reach;
+            };
 
-                        return own && own->part.line.Distance( aPin ) < std::min( 2 * reach, row.leg->line.Distance( aPin ) )
-                               && std::ranges::any_of( laneRows, [&]( const LANE_ROW& aStart )
-                                       {
-                                           return aStart.road == aEnd.road && ownOn( *aStart.leg, aNet )
-                                                  && row.leg->line.Distance( meetOf( row.leg->line, aStart.leg->line ) ) <= reach
-                                                  && aStart.leg->line.Distance( meetOf( row.leg->line, aStart.leg->line ) ) <= reach;
-                                       } );
-                    } );
+            std::set<const GIVEN_ROAD*>          reached = { row.road };
+            std::vector<const SHAPE_LINE_CHAIN*> lines = { &row.leg->line };
+
+            for( size_t k = 0; k < lines.size(); ++k )
+            {
+                for( const LANE_ROW& start : laneRows )
+                {
+                    if( reached.contains( start.road ) || !ownOn( *start.leg, aNet ) || !meets( *lines[k], start.leg->line ) )
+                        continue;
+
+                    reached.insert( start.road );
+
+                    for( const LANE_ROW& leg : laneRows )
+                    {
+                        const OWN_LEG* own = leg.road == start.road ? ownOn( *leg.leg, aNet ) : nullptr;
+
+                        if( !own )
+                            continue;
+
+                        if( own->part.line.Distance( aPin ) < std::min( 2 * reach, row.leg->line.Distance( aPin ) ) )
+                            return true;
+
+                        lines.push_back( &leg.leg->line );
+                    }
+                }
+            }
+
+            return false;
         };
 
         for( size_t i = 0; i < count; ++i )
@@ -3338,19 +4153,25 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 return lineAt( aLeg ).PathLength( lineAt( aLeg ).NearestPoint( aPoint ) );
             };
 
-            // Beside a pin, but no further than the net's own road goes along: past that it takes another road of its own
+            // No further than the net's own road goes along: past that it takes another road of its own
+            auto within = [&]( size_t aLeg, int aAt )
+            {
+                const OWN_LEG* own = ownOn( *laneRows[legs[aLeg]].leg, netOf( int( i ) ) );
+
+                if( !own )
+                    return aAt;
+
+                const auto [low, high] = std::minmax( { placeOf( aLeg, own->part.line.CPoint( 0 ) ),
+                                                        placeOf( aLeg, own->part.line.CLastPoint() ) } );
+                return std::clamp( aAt, low, high );
+            };
+
             auto pinStop = [&]( size_t aLeg, int aEnd )
             {
                 const VECTOR2I& pin = aEnd == 0 ? aLinks[i].from[0] : aLinks[i].to[0];
                 const OWN_LEG*  own = ownOn( *laneRows[legs[aLeg]].leg, netOf( int( i ) ) );
-                const int       at = placeOf( aLeg, pin );
 
-                if( !own )
-                    return at;
-
-                const auto [low, high] = std::minmax( { placeOf( aLeg, own->part.line.CPoint( 0 ) ),
-                                                        placeOf( aLeg, own->part.line.CLastPoint() ) } );
-                return std::clamp( at, low, high );
+                return within( aLeg, placeOf( aLeg, own ? joinAt( i, aEnd, *own ).B : pin ) );
             };
 
             // Where it gets on and off each of them: beside its pins, and where one meets the next
@@ -3364,8 +4185,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 const SHAPE_LINE_CHAIN& two = lineAt( k );
                 const VECTOR2I          meet = meetOf( one, two );
 
-                stops[k - 1][1] = placeOf( k - 1, meet );
-                stops[k][0] = placeOf( k, meet );
+                stops[k - 1][1] = within( k - 1, placeOf( k - 1, meet ) );
+                stops[k][0] = within( k, placeOf( k, meet ) );
             }
 
             for( size_t k = 0; k < legs.size(); ++k )
@@ -3410,7 +4231,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                                            && std::ranges::count( aRow.road->nets, netOf( int( i ) ) ) > 0
                                            && aRow.leg->line.Distance( here ) <= reach
                                            && aRow.leg->line.Distance( to ) <= reach;
-                                } ) ? UNDER_COST : 1;
+                                } ) ? underAt( legs[k], stops[k][end] ) : 1;
                         next = chain[legs[other]] == chain[legs[k]] ? legs[other] : NONE;
                     }
 
@@ -3460,7 +4281,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
                     const VECTOR2I to = off.leg->line.PointAlong( std::clamp( out, 0, int( off.leg->line.Length() ) ) );
 
-                    const double   weight = lanes[off.first].layer == lanes[row.first].layer ? 1 : UNDER_COST;
+                    const double   weight = lanes[off.first].layer == lanes[row.first].layer ? 1 : underAt( w, at );
 
                     exits.push_back( { net, w, at, asideOf( w, to ), weight, chain[v] == chain[w] ? int( v ) : NONE, false, to, nullptr } );
                 }
@@ -3619,10 +4440,17 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                         || ( x.next != NONE && rides[x.next].count( other ) ) )
                         continue;
 
-                    if( rider->second.first + pitch < x.at && x.at < rider->second.second - pitch )
+                    // One that goes on in the next leg of the bus does not end here
+                    const auto onward = std::ranges::find_if( exits, [&]( const EXIT& y )
+                            {
+                                return y.net == other && y.row == x.row && y.next != NONE && std::abs( y.at - x.at ) <= pitch;
+                            } );
+
+                    if( onward != exits.end()
+                        || ( rider->second.first + pitch < x.at && x.at < rider->second.second - pitch ) )
                     {
                         // Two that end together lie as their pins do: a pin straight ahead is on neither side of the road
-                        bool out = x.aside > 0;
+                        bool out = onward != exits.end() ? outside( x, *onward ) : x.aside > 0;
 
                         for( const EXIT& y : exits )
                         {
@@ -3731,6 +4559,12 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
             std::ranges::stable_sort( here, {}, place );
 
+            // Before the nets have their lanes for good their vias move with them
+            std::set<int> mates;
+
+            if( row.leg->lanes.empty() )
+                std::ranges::transform( here, std::inserter( mates, mates.end() ), &RIDER::net );
+
             // A lane has to be free all the way from where the net gets on to where it gets off
             for( RIDER& rider : here )
             {
@@ -3835,7 +4669,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
                         const auto others = taken.find( size_t( e ) * layers + layer );
 
-                        own += lane.Blocked( e, here[r].net )
+                        own += lane.Blocked( e, here[r].net, mates )
                                || ( others != taken.end()
                                     && std::ranges::any_of( others->second, [&]( const auto& o )
                                             { return o.first != here[r].net && std::abs( o.second - at ) < ( widthOf.at( o.first ) + widthOf.at( here[r].net ) ) / 2 + aClearance; } ) );
@@ -3954,14 +4788,24 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                             return VECTOR2D( *corner - aLast.A ).Dot( VECTOR2D( aLast.B - aLast.A ) ) > 0
                                    && ( *corner - aLast.B ).EuclideanNorm() <= reach;
                         } );
+
+                // Lanes that turn square there do it on a slant, over half the way both have to the corner: then those beside
+                // each other keep their distance, and one that leaves them there on a slant of its own stays outside
+                const VECTOR2D into = VECTOR2D( one.B - one.A ).Resize( 1.0 ), away = VECTOR2D( two.B - two.A ).Resize( 1.0 );
+                const double   cut = ahead && std::abs( into.Dot( away ) ) < SQUARE_TURN
+                                             ? std::max( 0.0, std::min( into.Dot( VECTOR2D( *corner - one.B ) ),
+                                                                        away.Dot( VECTOR2D( *corner - two.B ) ) ) ) / 2
+                                             : 0.0;
+                const VECTOR2I bend[2] = { ahead ? *corner - KiROUND( into * cut ) : one.B, ahead ? *corner - KiROUND( away * cut ) : two.B };
                 LANE               on[2] = { lanes[ids[0]], lanes[ids[1]] };
 
                 for( int k = 0; k < 2; ++k )
                 {
                     if( ahead )
-                        lines[k].SetPoint( -1, *corner );
-                    else if( k == 0 )
-                        lines[k].Append( two.B );
+                        lines[k].SetPoint( -1, bend[k] );
+
+                    if( k == 0 )
+                        lines[k].Append( bend[1] );
 
                     layLane( on[k], at[k] ? lines[k] : lines[k].Reverse() );
                 }
@@ -3975,10 +4819,10 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 if( shut( on[0] ) > shut( lanes[ids[0]] ) || shut( on[1] ) > shut( lanes[ids[1]] ) )
                     continue;
 
-                SHAPE_LINE_CHAIN way( std::vector<VECTOR2I>{ one.B, two.B } );
+                SHAPE_LINE_CHAIN way;
 
-                if( ahead )
-                    way.Insert( 1, *corner );
+                for( const VECTOR2I& p : { one.B, bend[0], bend[1], two.B } )
+                    way.Append( p );
 
                 gaps[net].push_back( { { legs[join.legs[0]].leg->layer, way }, join.reach } );
 
@@ -4445,7 +5289,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 }
 
                 total += ( std::abs( step.x ) + std::abs( step.y ) )
-                         * ( 1 - ( 1 - ALONG_COST ) * beside / GROUP_FULL + ( crowded[s.edge] ? CROWD_COST : 0 ) );
+                         * ( 1 - ( 1 - ALONG_COST ) * beside / GROUP_FULL + ( amongPads( i, s.edge, s.layer ) ? CROWD_COST : 0 ) );
                 prev = midOf( s.edge );
                 cameBy = s.edge;
             }
@@ -4458,14 +5302,15 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
     // run together are taken up together, planned as if the spot they shared were dear, and settled again
     // at the true prices.  The board keeps what makes it cheaper as a whole.
     std::mt19937         dice( REGROUP_SEED );
-    double               total = spent(), now = 0;
+    total = spent();
+    double               now = 0;
     std::vector<STRETCH> taken; ///< the way the first of them took while the spot was dear
     across = false;
 
     // The board keeps a change only when that makes it cheaper as a whole
     auto keepsIf = [&]( const std::function<void()>& aChange )
     {
-        auto was = std::make_tuple( order, laneAt, chords, widened, viaOn, plans, trail, strip, follow, busOf, aboard, laned, shutOut );
+        BOARD_STATE was = board;
 
         std::fill( pushed.begin(), pushed.end(), 0 );
         aChange();
@@ -4477,7 +5322,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             return true;
         }
 
-        std::tie( order, laneAt, chords, widened, viaOn, plans, trail, strip, follow, busOf, aboard, laned, shutOut ) = std::move( was );
+        board = std::move( was );
         return false;
     };
 
@@ -4515,76 +5360,113 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         trees[netOf( int( unit ) )].push_back( unit );
 
     std::erase_if( trees, []( const auto& aTree ) { return aTree.second.size() < 2; } );
+    std::vector<std::pair<int, size_t>> branches; ///< each link of those, with its net
 
-    for( int round = 0; round < YIELD_ROUNDS && yielded; ++round )
+    for( const auto& [net, tree] : trees )
+    {
+        for( size_t unit : tree )
+            branches.emplace_back( net, unit );
+    }
+
+    for( int round = 0; round < ( draft ? 1 : YIELD_ROUNDS ) && yielded; ++round )
     {
         yielded = relane();
 
         std::map<size_t, std::vector<size_t>> wanting; ///< per bus or link, those whose way goes through it
 
-        for( size_t unit : units )
+        for( int from = 0; from < int( units.size() ); ++from )
         {
-            const bool kept = keepsIf( [&]()
+            // What each went through; whom a link went through before it goes round for more, but only from the next
+            // change of the board on, so all that are tried side by side see the same
+            std::map<int, std::pair<std::set<size_t>, std::vector<size_t>>> through;
+
+            const int kept = firstKept( from, int( units.size() ), [&]( int go )
             {
-                crossed.clear();
-                crossing = NEGOTIATE_COST;
-                settle( { unit } );
-                crossing = 0;
+                const size_t unit = units[go];
 
-                const std::vector<size_t> asked( crossed.begin(), crossed.end() );
+                const bool keeps = keepsIf( [&]()
+                {
+                    crossed.clear();
+                    fought.clear();
+                    crossing = NEGOTIATE_COST;
+                    settle( { unit } );
+                    crossing = 0;
 
-                for( size_t other : asked )
-                    lift( other );
+                    const std::vector<size_t> asked( crossed.begin(), crossed.end() );
 
-                settle( { asked.begin(), asked.end() } );
-                settle( { unit } );
+                    for( size_t other : asked )
+                        lift( other );
 
-                for( size_t other : asked )
-                    settle( { other } );
+                    settle( { asked.begin(), asked.end() } );
+                    settle( { unit } );
+
+                    for( size_t other : asked )
+                        settle( { other } );
+                } );
+
+                through[go] = { crossed, fought };
+                return keeps;
             } );
 
-            yielded |= kept;
+            yielded |= kept < int( units.size() );
 
-            for( size_t other : crossed )
-                wanting[other].push_back( unit );
+            aTeam.Share<decltype( through )>( aMe, decltype( through )( through ), [&]( const auto& aAll )
+            {
+                through.clear();
+
+                for( const auto* other : aAll )
+                    through.insert( other->begin(), other->end() );
+            } );
+
+            for( const auto& [go, met] : through )
+            {
+                if( go > kept )
+                    break;
+
+                for( size_t other : met.first )
+                    wanting[other].push_back( units[go] );
+
+                for( size_t pair : met.second )
+                    ++quarrels[pair];
+            }
+
+            from = kept;
         }
 
         // The links of a net are one tree: planned one after another, the first goes down where that suits it alone
         // and the next needs vias of its own.  Each of them in turn goes first, with an eye to where the others
         // pass, and they branch off it
-        for( const auto& [net, tree] : trees )
+        yielded |= keepsAny( branches.size(), [&]( int go )
         {
-            for( size_t first : tree )
+            const auto& [net, first] = branches[go];
+            const std::vector<size_t>& tree = trees.at( net );
+
+            return keepsIf( [&]()
             {
-                const bool kept = keepsIf( [&]()
+                for( size_t unit : tree )
                 {
-                    for( size_t unit : tree )
-                    {
-                        if( unit == first )
-                            continue;
+                    if( unit == first )
+                        continue;
 
-                        for( const TOPO_PLAN::STEP& s : plans[unit].steps )
-                            met[s.edge] = true;
-                    }
+                    for( const TOPO_PLAN::STEP& s : plans[unit].steps )
+                        met[s.edge] = true;
+                }
 
-                    for( size_t unit : tree )
-                        lift( unit );
+                for( size_t unit : tree )
+                    lift( unit );
 
-                    settle( { first } );
-                    std::fill( met.begin(), met.end(), false );
+                settle( { first } );
+                std::fill( met.begin(), met.end(), false );
 
-                    for( size_t unit : tree )
-                    {
-                        if( unit != first )
-                            settle( { unit } );
-                    }
+                for( size_t unit : tree )
+                {
+                    if( unit != first )
+                        settle( { unit } );
+                }
 
-                    settle( { first } );
-                } );
-
-                yielded |= kept;
-            }
-        }
+                settle( { first } );
+            } );
+        } );
 
         // One in the way of several looks for another way only once they all have theirs: moving it for one of them
         // leaves the others going round
@@ -4598,11 +5480,12 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
         std::sort( most.begin(), most.end() );
 
-        for( const auto& [many, blocker] : most )
+        yielded |= keepsAny( most.size(), [&]( int go )
         {
-            const std::vector<size_t>& those = wanting[blocker];
+            const size_t               blocker = most[go].second;
+            const std::vector<size_t>& those = wanting.at( blocker );
 
-            const bool kept = keepsIf( [&]()
+            return keepsIf( [&]()
             {
                 lift( blocker );
 
@@ -4615,23 +5498,25 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 for( size_t unit : those )
                     settle( { unit } );
             } );
-
-            yielded |= kept;
-        }
+        } );
     }
 
     // Where vias crowd, who was laid first decides who hops over whom, and no net can change that alone: all of
     // them are taken up and laid again in one order after another
     std::vector<VECTOR2D> untied;
 
-    while( true )
+    while( !draft )
     {
         std::vector<std::pair<VECTOR2D, int>> spots; ///< the vias of the plan, and whose they are
 
         for( size_t i : turn )
         {
             for( int at : plans[i].changeAt )
-                spots.emplace_back( midOf( plans[i].steps[at - 1].edge ), netOf( int( i ) ) );
+            {
+                // Among balls each has its via beside it, that is no knot
+                if( field[plans[i].steps[at - 1].edge] == NONE )
+                    spots.emplace_back( midOf( plans[i].steps[at - 1].edge ), netOf( int( i ) ) );
+            }
         }
 
         VECTOR2D middle;
@@ -4681,12 +5566,24 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         for( const auto& [net, those] : knot )
             order.push_back( net );
 
+        std::vector<std::vector<int>> orders;
+
         for( int go = 0; go < KNOT_ORDERS; ++go )
         {
             std::shuffle( order.begin(), order.end(), dice );
+            orders.push_back( order );
+        }
 
-            keepsIf( [&]()
+        for( int from = 0; from < KNOT_ORDERS; ++from )
+        {
+            from = firstKept( from, KNOT_ORDERS, [&]( int go )
             {
+                // The same order again comes out the same
+                if( std::find( orders.begin() + from, orders.begin() + go, orders[go] ) != orders.begin() + go )
+                    return false;
+
+                return keepsIf( [&]()
+                {
                 for( const auto& [net, those] : knot )
                 {
                     for( size_t unit : those )
@@ -4696,7 +5593,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 // Again once all are down: those laid first did not know of the others
                 for( int pass : { 0, 1 } )
                 {
-                    for( int net : order )
+                    for( int net : orders[go] )
                     {
                         for( size_t unit : knot[net] )
                         {
@@ -4705,6 +5602,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                         }
                     }
                 }
+                } );
             } );
         }
     }
@@ -4737,16 +5635,15 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             onWay[corridor[i]].push_back( i );
     }
 
-    bool better = true;
+    std::erase_if( onWay, []( const auto& aWay ) { return aWay.second.size() < ROW_LINKS; } );
+    bool better = !draft;
 
     for( int round = 0; round < ROAD_ROUNDS && better; ++round )
     {
-        better = false;
-
-        for( const auto& [lead, road] : onWay )
+        better = keepsAny( onWay.size(), [&]( int go )
         {
-            if( road.size() < ROW_LINKS )
-                continue;
+            const std::vector<size_t>& road = std::next( onWay.begin(), go )->second;
+            bool                       any = false;
 
             const size_t         first = road.front();
             const int            wide = int( road.size() ) * ( aLinks[first].width[0] + aClearance ) - aClearance;
@@ -4773,20 +5670,32 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                 const bool   kept = again( road );
 
                 avoid = taken;
-                better |= kept;
+                any |= kept;
             }
-        }
+
+            return any;
+        } );
     }
 
-    for( int go = 0; go < std::min<int>( REGROUP_TRIES, REGROUP_TRIES_EACH * plans.size() ) && !turn.empty(); ++go )
+    // One try: the links it takes up, first the seed's way, and the spot they shun
+    struct REGROUP
     {
+        std::vector<size_t> set;
+        VECTOR2D            shunAt;
+        double              shunReach = 0;
+        std::mt19937        diceAfter;
+    };
+
+    auto regroup = [&]()
+    {
+        REGROUP      next;
         const size_t seed = turn[dice() % turn.size()];
 
         if( length[seed] < LOCAL_LINK || plans[seed].steps.empty() )
-            continue;
+            return next;
 
-        const VECTOR2D shunAt = midOf( plans[seed].steps[dice() % plans[seed].steps.size()].edge );
-        const double   shunReach = SHUN_MIN + dice() % ( SHUN_MAX - SHUN_MIN );
+        next.shunAt = midOf( plans[seed].steps[dice() % plans[seed].steps.size()].edge );
+        next.shunReach = SHUN_MIN + dice() % ( SHUN_MAX - SHUN_MIN );
 
         // The links through that spot, those sharing most of the seed's way first
         std::set<int> seedEdges;
@@ -4804,7 +5713,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             for( const TOPO_PLAN::STEP& s : plans[i].steps )
             {
                 share -= int( seedEdges.count( s.edge ) );
-                near |= ( midOf( s.edge ) - shunAt ).EuclideanNorm() < shunReach;
+                near |= ( midOf( s.edge ) - next.shunAt ).EuclideanNorm() < next.shunReach;
             }
 
             if( near && length[i] >= LOCAL_LINK )
@@ -4814,26 +5723,50 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
         std::stable_sort( through.begin(), through.end(), []( const auto& p, const auto& q ) { return p.first < q.first; } );
         through.resize( std::min<size_t>( through.size(), 1 + dice() % REGROUP_LINKS ) );
 
-        std::vector<size_t> set;
-
         for( auto [share, i] : through )
-            set.push_back( i );
+            next.set.push_back( i );
 
-        if( set.empty() )
-            continue;
+        return next;
+    };
 
-        for( size_t e = 0; e < edges.size(); ++e )
-            dear[e] = ( midOf( int( e ) ) - shunAt ).EuclideanNorm() < shunReach;
+    const int goes = draft || ( aFound && !aFound->last ) || turn.empty() ? 0 : std::min<int>( REGROUP_TRIES, REGROUP_TRIES_EACH * plans.size() );
 
-        again( set );
+    for( int from = 0; from < goes; )
+    {
+        std::vector<REGROUP> next;
+
+        while( int( next.size() ) < std::min( REGROUP_AHEAD, goes - from ) )
+        {
+            next.push_back( regroup() );
+            next.back().diceAfter = dice;
+        }
+
+        const int kept = firstKept( 0, int( next.size() ), [&]( int go )
+        {
+            const REGROUP& one = next[go];
+
+            if( one.set.empty() )
+                return false;
+
+            for( size_t e = 0; e < edges.size(); ++e )
+                dear[e] = ( midOf( int( e ) ) - one.shunAt ).EuclideanNorm() < one.shunReach;
+
+            return again( one.set );
+        } );
+
+        // Those drawn after one that was kept were drawn for the board as it was
+        const int done = std::min( kept, int( next.size() ) - 1 );
+        dice = next[done].diceAfter;
+        from += done + 1;
     }
 
     relane();
 
     // Where each path crosses each edge: all pulled tight together, keeping their order and their room,
     // so paths going the same way lie side by side at track pitch
-    std::map<std::pair<int, int>, double> at; ///< (path, edge) -> distance from the edge's first node
-    std::set<std::pair<int, int>>         vias;
+    std::map<std::array<int, 3>, double> at; ///< (path, edge, layer) -> distance from the edge's first node
+    // A net may cross an edge on one layer and come back over it on another: only a via is in one place on both
+    auto passing = [&]( int aPath, int aEdge, int aLayer ) { return std::array{ aPath, aEdge, viaOn.contains( { aPath, aEdge } ) ? int( NONE ) : aLayer }; };
 
     for( size_t e = 0; e < edges.size(); ++e )
     {
@@ -4845,19 +5778,18 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
             for( size_t k = 0; k < list.size(); ++k )
             {
-                if( !at.emplace( std::make_pair( list[k], int( e ) ), length * ( k + 0.5 ) / list.size() ).second )
-                    vias.emplace( list[k], int( e ) );
+                at.emplace( passing( list[k], int( e ), l ), length * ( k + 0.5 ) / list.size() );
             }
         }
     }
 
     auto widthOn = [&]( int aPath, int aEdge ) -> double
     {
-        return vias.count( { aPath, aEdge } ) ? aVia : aLinks[aPath].width[0];
+        return viaOn.count( { aPath, aEdge } ) ? viaOf[aEdge] : aLinks[aPath].width[0];
     };
 
     // The lane each path is in where it crosses an edge
-    std::map<std::pair<int, int>, const LANE*> laneRides;
+    std::map<std::array<int, 3>, const LANE*> laneRides;
 
     for( size_t slot = 0; slot < order.size(); ++slot )
     {
@@ -4870,17 +5802,17 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             for( int lane : lanesOf[i] )
             {
                 if( laneAt[slot][k] != SHUT && lanes[lane].layer == int( slot ) % layers && lanes[lane].crosses.count( e )
-                    && lanes[lane].crosses.at( e ) == laneAt[slot][k] && laneRides.emplace( std::make_pair( i, e ), &lanes[lane] ).second )
-                    at[{ i, e }] = laneAt[slot][k];
+                    && lanes[lane].crosses.at( e ) == laneAt[slot][k] && laneRides.emplace( passing( i, e, int( slot ) % layers ), &lanes[lane] ).second )
+                    at[passing( i, e, int( slot ) % layers )] = laneAt[slot][k];
             }
         }
     }
 
-    auto pointOn = [&]( int aPath, int aEdge )
+    auto pointOn = [&]( int aPath, int aEdge, int aLayer )
     {
         VECTOR2D a( nodes[edges[aEdge].a].pos );
 
-        return a + ( VECTOR2D( nodes[edges[aEdge].b].pos ) - a ).Resize( at[{ aPath, aEdge }] );
+        return a + ( VECTOR2D( nodes[edges[aEdge].b].pos ) - a ).Resize( at[passing( aPath, aEdge, aLayer )] );
     };
 
     for( int sweep = 0; sweep < TIGHTEN_SWEEPS; ++sweep )
@@ -4892,6 +5824,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
             for( size_t j = 0; j < steps.size(); ++j )
             {
                 const int        edge = steps[j].edge;
+                const auto       self = passing( i, edge, steps[j].layer );
                 const TOPO_EDGE& e = edges[edge];
                 VECTOR2D         a( nodes[e.a].pos );
                 VECTOR2D         dir = VECTOR2D( nodes[e.b].pos ) - a;
@@ -4899,8 +5832,8 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
 
                 dir = dir.Resize( 1.0 );
 
-                VECTOR2D prev = j == 0 ? VECTOR2D( aLinks[i].from[0] ) : pointOn( i, steps[j - 1].edge );
-                VECTOR2D next = j + 1 == steps.size() ? VECTOR2D( aLinks[i].to[0] ) : pointOn( i, steps[j + 1].edge );
+                VECTOR2D prev = j == 0 ? VECTOR2D( aLinks[i].from[0] ) : pointOn( i, steps[j - 1].edge, steps[j - 1].layer );
+                VECTOR2D next = j + 1 == steps.size() ? VECTOR2D( aLinks[i].to[0] ) : pointOn( i, steps[j + 1].edge, steps[j + 1].layer );
                 VECTOR2D way = next - prev;
                 double   turn = dir.x * way.y - dir.y * way.x;
                 double   want = turn == 0 ? ( ( prev + next ) / 2 - a ).Dot( dir )
@@ -4923,7 +5856,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     return node.open || ( node.layers.any() && !node.layers.Contains( aMesh.LayerId( aLayer ) ) );
                 };
 
-                const auto   ride = laneRides.find( { i, edge } );
+                const auto   ride = laneRides.find( self );
                 const double width = widthOn( i, edge );
 
                 // Nor is a pad that its lane keeps clear of
@@ -4941,7 +5874,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     const std::vector<int>& list = order[size_t( edge ) * layers + l];
                     auto                    it = std::find( list.begin(), list.end(), i );
 
-                    if( it == list.end() )
+                    if( it == list.end() || passing( i, edge, l ) != self )
                         continue;
 
                     // A bus over a free point is wider than the edge: its links share what there is, in order
@@ -4985,7 +5918,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                                 last = netOf( list[k] );
                                 room += aClearance + widthOn( list[k], edge );
 
-                                if( laneRides.count( { list[k], edge } ) )
+                                if( laneRides.count( passing( list[k], edge, l ) ) )
                                     break;
                             }
 
@@ -4998,7 +5931,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                                 continue;
 
                             const double from = pad ? ( way < 0 ? part * ( reach( e.a, l ) + aClearance ) : length - part * ( reach( e.b, l ) + aClearance ) )
-                                                    : at[{ list[k], edge }];
+                                                    : at[passing( list[k], edge, l )];
 
                             if( way < 0 )
                                 lo = std::max( lo, from + part * ( pad ? room : room - widthOn( list[k], edge ) / 2 ) );
@@ -5014,7 +5947,7 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     {
                         --low;
                         const bool own = netOf( *low ) == netOf( i );
-                        lo = std::max( lo, at[{ *low, edge }] + ( own ? 0 : apart( *low ) ) );
+                        lo = std::max( lo, at[passing( *low, edge, l )] + ( own ? 0 : apart( *low ) ) );
 
                         if( !own )
                             break;
@@ -5023,14 +5956,30 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
                     for( auto high = it + 1; high != list.end(); ++high )
                     {
                         const bool own = netOf( *high ) == netOf( i );
-                        hi = std::min( hi, at[{ *high, edge }] - ( own ? 0 : apart( *high ) ) );
+                        hi = std::min( hi, at[passing( *high, edge, l )] - ( own ? 0 : apart( *high ) ) );
 
                         if( !own )
                             break;
                     }
                 }
 
-                at[{ i, edge }] = lo <= hi ? std::clamp( want, lo, hi ) : ( lo + hi ) / 2;
+                at[self] = lo <= hi ? std::clamp( want, lo, hi ) : ( lo + hi ) / 2;
+
+                // A via goes where there is room for one on all layers, if that is between its neighbours
+                if( ride == laneRides.end() && viaOn.contains( { i, edge } ) )
+                {
+                    const double          wish = at[self];
+                    std::optional<double> best;
+
+                    for( const VIA_SPOT& s : ( *viaSpots )[edge] )
+                    {
+                        if( ( s.net == 0 || s.net == netOf( i ) ) && s.at >= lo && s.at <= hi && ( !best || std::abs( s.at - wish ) < std::abs( *best - wish ) ) )
+                            best = s.at;
+                    }
+
+                    if( best && std::abs( *best - wish ) > VIA_STEP )
+                        at[self] = *best;
+                }
             }
         }
     }
@@ -5040,15 +5989,40 @@ std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BU
     {
         for( TOPO_PLAN::STEP& s : plans[i].steps )
         {
-            s.slotLo = int( at[{ i, s.edge }] ) - 1;
+            s.slotLo = int( at[passing( i, s.edge, s.layer )] ) - 1;
             s.slotHi = s.slotLo + 2;
 
-            const auto ride = laneRides.find( { i, s.edge } );
+            const auto ride = laneRides.find( passing( i, s.edge, s.layer ) );
 
-            if( ride != laneRides.end() && std::abs( ride->second->crosses.at( s.edge ) - at[{ i, s.edge }] ) < 1 )
+            if( ride != laneRides.end() && std::abs( ride->second->crosses.at( s.edge ) - at[passing( i, s.edge, s.layer )] ) < 1 )
                 s.lane = ride->second->pieces.at( s.edge );
         }
     }
+
+    return plans;
+}
+} // namespace
+
+
+std::vector<TOPO_PLAN> RouteSketch( const TOPO_MESH& aMesh, const std::vector<BUNDLE>& aLinks, int aClearance,
+                                    int aVia, const std::vector<bool>& aPlane,
+                                    const std::vector<std::vector<size_t>>& aRows,
+                                    const std::vector<GIVEN_ROAD>& aRoads, LANES_GIVEN* aFound, int aCrew )
+{
+    const int                crew = aCrew ? aCrew : std::max<int>( 1, GetKiCadThreadPool().get_thread_count() );
+    TEAM                     team( crew );
+    std::vector<std::thread> others;
+
+    for( int i = 1; i < crew; ++i )
+    {
+        others.emplace_back( [&, i, found = aFound ? *aFound : LANES_GIVEN()]() mutable
+                             { planSketch( aMesh, aLinks, aClearance, aVia, aPlane, aRows, aRoads, aFound ? &found : nullptr, team, i ); } );
+    }
+
+    std::vector<TOPO_PLAN> plans = planSketch( aMesh, aLinks, aClearance, aVia, aPlane, aRows, aRoads, aFound, team, 0 );
+
+    for( std::thread& other : others )
+        other.join();
 
     return plans;
 }
