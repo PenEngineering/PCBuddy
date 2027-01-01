@@ -38,6 +38,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -465,6 +466,15 @@ struct PAIR_ROUTE
 
         if( router.RoutingInProgress() )
             router.StopRouting();
+
+        // The router hands its items over in no fixed order, and what is routed later must not depend on it
+        std::ranges::sort( iface.added, {}, []( const BOARD_ITEM* aItem )
+        {
+            const PCB_TRACK* track = static_cast<const PCB_TRACK*>( aItem );
+            const VECTOR2I   from = track->GetStart(), to = track->GetEnd();
+
+            return std::make_tuple( track->GetNetCode(), track->GetLayer(), from.x, from.y, to.x, to.y );
+        } );
 
         std::vector<BOARD_CONNECTED_ITEM*> items;
         std::map<int, long long>           length;

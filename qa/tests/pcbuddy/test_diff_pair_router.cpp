@@ -94,6 +94,24 @@ BOOST_AUTO_TEST_CASE( RoutesBothNetsCoupled )
 }
 
 
+BOOST_AUTO_TEST_CASE( APairsCopperComesInOneOrder )
+{
+    pairParts();
+
+    const auto pad = [&]( const wxString& aRef ) { return m_board->FindFootprintByReference( aRef )->FindPadByNumber( wxS( "1" ) ); };
+    const auto laid = LayPair( *m_board, m_session, *pad( wxS( "U90" ) ), *pad( wxS( "U91" ) ), true );
+
+    BOOST_REQUIRE_GT( laid.size(), 6 ); // so many are not in order by luck
+
+    BOOST_CHECK( std::ranges::is_sorted( laid, {}, []( const auto& aItem )
+    {
+        const PCB_TRACK* track = static_cast<const PCB_TRACK*>( aItem.get() );
+
+        return std::make_tuple( track->GetNetCode(), track->GetLayer(), track->GetStart().x, track->GetStart().y );
+    } ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( PrunesWaypointThatOnlyBends )
 {
     pairParts();
